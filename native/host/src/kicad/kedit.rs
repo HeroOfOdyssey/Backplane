@@ -125,8 +125,16 @@ pub fn task_busy(e: &str) -> bool { e.contains("AS_BUSY") && (e.contains("a task
 pub fn busy_task(e: &str) -> &str {
     if let Some(r) = e.split("KiCad is busy with ").nth(1) { return r.split(" and answers").next().unwrap_or(r).trim() } // the hub's own words (embed::busy_words)
     e.split("a task is running: ").nth(1).map(|r| r.split(" (token ").next().unwrap_or(r).split(';').next().unwrap_or(r).trim()).filter(|s| !s.is_empty()).unwrap_or("a task") }
+// An edit ID correlates overlapping calls. Never log arguments, paths or replies.
+fn record_duration(id: u64, kind: &str, name: &str, started: std::time::Instant, status: &str) {
+    if id == 0 { return }
+    let name = if name.len() <= 80 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { name } else { "other" };
+    eprintln!("kicad_timing edit={id} kind={kind} name={name} elapsed_ms={} status={status}", started.elapsed().as_millis());
+}
+
 #[derive(Clone)]
 struct Patient<'a> {
+    edit_id: u64,
     c: &'a dyn Call,
     step: std::time::Duration,
     wait: std::time::Duration,
@@ -149,8 +157,18 @@ impl Call for Patient<'_> {
             let rem = self.deadline.saturating_duration_since(now);
             let limit = step_max.min(rem);
             let res = match tokio::time::timeout(limit, self.c.call(ty, msg.clone())).await {
-                Ok(r) => r,
-                Err(_) => return Err(format!("IPC call {short} timed out after {}", fmt_dur(limit))),
+                Ok(r) => {
+                    record_duration(self.edit_id, "ipc", short, now, match &r {
+                        Ok(_) => "ok", Err(e) if task_busy(e) => "busy",
+                        Err(e) if e.contains("timed out") || e.contains("did not answer") => "timeout",
+                        Err(_) => "error",
+                    });
+                    r
+                }
+                Err(_) => {
+                    record_duration(self.edit_id, "ipc", short, now, "timeout");
+                    return Err(format!("IPC call {short} timed out after {}", fmt_dur(limit)))
+                }
             };
             match res {
                 Err(e) if task_busy(&e) && std::time::Instant::now() < busy_until => {
@@ -1343,7 +1361,7 @@ pub fn full_type(ty: &str) -> String {
 
 // ---- the driver ------------------------------------------------------------------------------------------------------------
 
-struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
+struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
     /// The commit's name, the op (1-based) whose `find` ended a commit early, and each new symbol as KiCad itself places it (by its add entry's text).
     message: String, split: usize, templates: std::collections::HashMap<String, Value>,
     /// The root schematic's folder, the files of the sheets this call made (absolute), and whether the commit that ended early ended after
@@ -2001,7 +2019,8 @@ impl Run<'_> {
                 let budget = op["budget"].as_f64().unwrap_or(210.0).clamp(0.0, 300.0);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(budget).min(route_limit);
                 type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>)>;
-                let (res, wof, budgeted, unrouted) = tokio::time::timeout(remaining.min(route_limit + std::time::Duration::from_secs(5)), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
+                let route_started = std::time::Instant::now();
+                let route_result = tokio::time::timeout(remaining.min(route_limit + std::time::Duration::from_secs(5)), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
                     let mut best: Option<Res> = None; let mut budgeted = false; let mut attempted: std::collections::HashSet<String> = Default::default();
                     let out_of = |d: Option<std::time::Instant>| d.map_or(false, |d| std::time::Instant::now() >= d);
                     // how many nets a pass has routed, then how few it failed: a budget cut mid-pass keeps the most-routed attempt
@@ -2025,7 +2044,12 @@ impl Run<'_> {
                         if order.len() < 2 { break }
                         if n == 0 || next == order { break } order = next }
                     let unrouted: Vec<String> = all.into_iter().filter(|n| !attempted.contains(n)).collect();
-                    (best.unwrap_or_default(), wof, budgeted, unrouted) })).await
+                    (best.unwrap_or_default(), wof, budgeted, unrouted) })).await;
+                record_duration(self.edit_id, "compute", "route", route_started, match &route_result {
+                    Err(_) => "timeout", Ok(Err(_)) => "error",
+                    Ok(Ok((_, _, true, _))) => "budget_exhausted", _ => "ok",
+                });
+                let (res, wof, budgeted, unrouted) = route_result
                     .map_err(|_| format!("board routing timed out after {} (try routing fewer nets per kicad_edit call)", fmt_dur(route_limit)))?
                     .map_err(|e| format!("the router stopped: {e}"))?;
                 let (mut items, mut routed, mut failed) = (vec![], vec![], vec![]); self.touched.extend(wof.keys().cloned());
@@ -2317,7 +2341,11 @@ pub async fn run_with_timeouts(
         (timeouts.total / 4).min(std::time::Duration::from_secs(60))
     } else { std::time::Duration::ZERO };
     let deadline = finish - reserve;
-    let patient = Patient { c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, heavy: timeouts.heavy, save: timeouts.save, total: timeouts.total, deadline };
+    static NEXT_EDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let edit_id = if std::env::var("BACKPLANE_KICAD_TIMINGS").as_deref() == Ok("1") {
+        NEXT_EDIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    } else { 0 };
+    let patient = Patient { edit_id, c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, heavy: timeouts.heavy, save: timeouts.save, total: timeouts.total, deadline };
     let commit = Patient { deadline: finish - reserve * 5 / 6, ..patient.clone() };
     let refill = Patient { deadline: finish - reserve / 3, ..patient.clone() };
     let save = Patient { deadline: finish, ..patient.clone() };
@@ -2332,7 +2360,7 @@ pub async fn run_with_timeouts(
     } else {
         Run::open(c, path).await.map_err(|e| if e.contains("timed out") { format!("document open: {e}") } else { e })?
     };
-    let mut r = Run { c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board: path.ends_with(".kicad_pcb"), closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
+    let mut r = Run { edit_id, c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board: path.ends_with(".kicad_pcb"), closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
         message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split: 0, templates: Default::default(), timeouts: timeouts.clone(), deadline,
         dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![], split_incl: false };
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
@@ -2361,11 +2389,13 @@ pub async fn run_with_timeouts(
 
     let mut results = vec![];
     for (i, op) in ops.iter().enumerate() {
-        let step_res = if std::time::Instant::now() >= deadline {
+        let op_started = std::time::Instant::now();
+        let step_res = if op_started >= deadline {
             Err(format!("kicad_edit timed out after {}", fmt_dur(timeouts.total)))
         } else {
             r.op(i, op).await
         };
+        record_duration(edit_id, "operation", verb(op), op_started, if step_res.is_ok() { "ok" } else { "error" });
         match step_res {
             Ok(v) => results.push(v),
             Err(e) => {
