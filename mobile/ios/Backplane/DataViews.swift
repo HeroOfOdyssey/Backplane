@@ -1673,7 +1673,9 @@ struct DataThreadView: View {
                 }
                 .onChange(of: list.last?.id) { _, _ in if atEnd && !restoringAnchor { proxy.scrollTo("end", anchor: .bottom) } }
                 .onChange(of: list.count) { _, _ in
-                    if !atEnd, let target = anchorEntryId, list.contains(where: { $0.id == target }) {
+                    // Only restore a saved position on open. Upstream's first-ID handler
+                    // owns prepend positioning. Appends must leave the reader in place.
+                    if restoringAnchor, !atEnd, let target = anchorEntryId, list.contains(where: { $0.id == target }) {
                         var tx = Transaction(); tx.disablesAnimations = true
                         withTransaction(tx) { proxy.scrollTo(target, anchor: .top) }
                     } else if client.pendingAsk.isEmpty, atEnd && !restoringAnchor {
