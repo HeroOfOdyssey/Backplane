@@ -45,6 +45,7 @@ pub struct Timeouts {
     pub total: std::time::Duration,
     /// Timeout for a single IPC command (open, get, commit, update, create, delete, refill, etc.).
     pub ipc: std::time::Duration,
+    pub heavy: std::time::Duration,
     /// Max wait for KiCad's task gate (`AS_BUSY`) per IPC call.
     pub busy_wait: std::time::Duration,
     /// Poll interval while waiting on KiCad's task gate.
@@ -66,15 +67,17 @@ pub struct Timeouts {
 }
 impl Default for Timeouts {
     fn default() -> Self {
+        let p = super::deadlines::Policy::current();
         Self {
-            total: std::time::Duration::from_secs(210),
-            ipc: std::time::Duration::from_secs(45),
+            total: std::time::Duration::from_secs(210.max(p.heavy + 90)),
+            ipc: std::time::Duration::from_secs(p.ordinary + 15),
+            heavy: std::time::Duration::from_secs(p.heavy + 15),
             busy_wait: std::time::Duration::from_secs(45),
             busy_step: BUSY_STEP,
             lib_wait: std::time::Duration::from_secs(45),
-            route: std::time::Duration::from_secs(60),
+            route: std::time::Duration::from_secs(60.max(p.heavy)),
             check_before: std::time::Duration::from_secs(45),
-            save: std::time::Duration::from_secs(60),
+            save: std::time::Duration::from_secs(60.max(p.heavy + 15)),
             nets: std::time::Duration::from_secs(30),
             check_after: std::time::Duration::from_secs(45),
             cleanup: std::time::Duration::from_secs(5),
@@ -127,6 +130,7 @@ struct Patient<'a> {
     step: std::time::Duration,
     wait: std::time::Duration,
     ipc: std::time::Duration,
+    heavy: std::time::Duration,
     save: std::time::Duration,
     total: std::time::Duration,
     deadline: std::time::Instant,
@@ -134,7 +138,7 @@ struct Patient<'a> {
 impl Call for Patient<'_> {
     fn call<'b>(&'b self, ty: &'b str, msg: Value) -> Fut<'b> { Box::pin(async move {
         let short = ty.rsplit('.').next().unwrap_or(ty);
-        let step_max = if short == "SaveDocument" { self.save } else { self.ipc };
+        let step_max = if short == "SaveDocument" { self.save } else if super::deadlines::heavy_command(short) { self.heavy } else { self.ipc };
         let busy_until = (std::time::Instant::now() + self.wait).min(self.deadline);
         loop {
             let now = std::time::Instant::now();
@@ -2304,7 +2308,7 @@ pub async fn run_with_timeouts(
     let ops = match &a["ops"] { Value::Array(o) if !o.is_empty() => o.clone(), _ => return Err(format!("ops is a list of edits: {ALL_OPS}")) };
     if let Some((i, _)) = ops.iter().enumerate().find(|(_, o)| verb(o).is_empty()) { return Err(format!("op {}: an op is one of {ALL_OPS}", i + 1)) }
     let deadline = std::time::Instant::now() + timeouts.total;
-    let patient = Patient { c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, save: timeouts.save, total: timeouts.total, deadline };
+    let patient = Patient { c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, heavy: timeouts.heavy, save: timeouts.save, total: timeouts.total, deadline };
     let c: &dyn Call = &patient;
     // If every op is `close`, avoid opening a document that is already closed.
     let doc = if ops.iter().all(|o| verb(o) == "close") {
@@ -3610,6 +3614,7 @@ mod tests {
         let fast_timeouts = || Timeouts {
             total: std::time::Duration::from_millis(600),
             ipc: std::time::Duration::from_millis(60),
+            heavy: std::time::Duration::from_millis(60),
             busy_wait: std::time::Duration::from_millis(60),
             busy_step: std::time::Duration::from_millis(10),
             lib_wait: std::time::Duration::from_millis(60),

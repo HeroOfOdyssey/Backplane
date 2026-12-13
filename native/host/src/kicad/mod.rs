@@ -16,6 +16,7 @@ pub mod canonical;
 pub mod embed;
 pub mod remote;
 pub mod remote_embed;
+mod deadlines;
 pub mod ipc;
 pub mod kedit;
 pub mod sch_sym;
