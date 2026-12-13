@@ -2384,17 +2384,38 @@ pub async fn run_with_timeouts(
         return Ok(json!({"results": results}));
     }
     let message = r.message.clone();
-    r.end("CMA_COMMIT", &message).await.map_err(|e| if e.contains("timed out") { format!("commit: {e}") } else { e })?;
-    if r.refill_all { r.refill.clear(); r.refill_every_zone().await.map_err(|e| if e.contains("timed out") { format!("zone refill: {e}") } else { e })?; }
-    if !r.refill.is_empty() { let zs = std::mem::take(&mut r.refill); r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await.map_err(|e| if e.contains("timed out") { format!("zone refill: {e}") } else { e })?; }
+    let pending_commit = r.commit.is_some();
+    r.end("CMA_COMMIT", &message).await.map_err(|e|
+        format!("commit: {e}. Commit outcome unconfirmed. No save attempted. Inspect the live document before retrying."))?;
     let mut out = json!({"results": results});
+    let refill_result = if r.refill_all {
+        r.refill.clear();
+        r.refill_every_zone().await
+    } else if !r.refill.is_empty() {
+        let zs = std::mem::take(&mut r.refill);
+        r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await.map(|_| ())
+    } else { Ok(()) };
+    if let Err(e) = refill_result {
+        if !r.wrote { return Err(format!("zone refill: {e}")) }
+        // Never race a possibly still-running refill with SaveDocument.
+        out["committed"] = json!(pending_commit || r.split > 0);
+        out["refill_status"] = json!("unconfirmed");
+        out["save_status"] = json!("not_attempted");
+        out["saved"] = json!(false);
+        out["not_saved"] = json!(format!("Zone refill: {e}. Changes were applied in KiCad. Do not replay the edits. Verify the live board and refill before saving."));
+        cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
+        return Ok(out)
+    }
     let mut saved_texts: Option<Vec<String>> = None;
     if r.wrote && a["save"].as_bool().unwrap_or(true) {
         // the edit is committed (and its zones refilled) before the save: a refused or failed save is said with it, never as the call's
         // error, which reads as "nothing happened" and has the agent make every change a second time (#1169)
         let s = match r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc})).await {
             Ok(s) => s,
-            Err(e) => { out["saved"] = json!(false); out["not_saved"] = json!(format!("{e} The edit itself is made in the open editor: do not send this call again."));
+            Err(e) => {
+                out["committed"] = json!(pending_commit || r.split > 0);
+                out["save_status"] = json!("unconfirmed");
+                out["saved"] = json!(false); out["not_saved"] = json!(format!("{e} Save unconfirmed. Check the file and live editor. The edit itself is made in the open editor: do not send this call again."));
                 cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
                 return Ok(out) }
         };
@@ -2919,7 +2940,13 @@ mod tests {
         }
         // KiCad refuses the named fill: the call says so (never the empty list instead)
         let mut f = fake(Some("RefillZones")); f.served = Some(crate::files::kicad::ipc::EMBEDDED); f.zones = Some(json!({"items": [{"id": {"value": "z1"}, "type": "ZT_COPPER"}]}));
-        assert!(go(&f, track).is_err()); assert_eq!(tail(&f), ["EndCommit", "GetItems", "RefillZones"], "refused: no save after it, no second fill"); assert!(f.log.lock().unwrap().iter().filter(|(t, _)| t == "RefillZones").all(|(_, m)| m["zones"] != json!([])));
+        let partial = go(&f, track).unwrap();
+        assert_eq!(partial["committed"], true);
+        assert_eq!(partial["refill_status"], "unconfirmed");
+        assert_eq!(partial["save_status"], "not_attempted");
+        assert_eq!(partial["saved"], false);
+        assert!(partial["not_saved"].as_str().unwrap().contains("Do not replay"));
+        assert_eq!(tail(&f), ["EndCommit", "GetItems", "RefillZones"], "refused: no save after it, no second fill"); assert!(f.log.lock().unwrap().iter().filter(|(t, _)| t == "RefillZones").all(|(_, m)| m["zones"] != json!([])));
     }
     #[test] fn a_refused_save_is_not_the_calls_error() {
         let f = fake(Some("SaveDocument"));
@@ -3640,6 +3667,19 @@ mod tests {
         let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false}), fast_timeouts(), None)).unwrap();
         assert_eq!(out["saved"], false);
         assert!(out["not_saved"].as_str().unwrap().contains("SaveDocument timed out"), "{out}");
+
+        assert_eq!(out["save_status"], "unconfirmed");
+        assert_eq!(out["committed"], true);
+
+        let c = SlowCall { hang_ipc: Some("RefillZones"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let track = json!({"ops":[{"add":[{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}]}],"check":false});
+        let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &track, fast_timeouts(), None)).unwrap();
+        assert_eq!(out["committed"], true);
+        assert_eq!(out["refill_status"], "unconfirmed");
+        assert_eq!(out["save_status"], "not_attempted");
+        assert_eq!(out["saved"], false);
+        assert!(out["results"][0]["created"].is_array());
+        assert!(!names(&c.base).iter().any(|x| x == "SaveDocument"));
 
         // 4. Hanging check_before does not block or fail the edit; edit saves and reports check_note.
         let c = SlowCall { hang_ipc: None, hang_check_before: true, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
