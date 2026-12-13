@@ -22,6 +22,11 @@ check(kinds("ids 1700000000-1 and 20261107") == [], "no number soup")
 check(kinds("visit https://example.com/a_(b)). ok") == ["https://example.com/a_(b)|https://example.com/a_(b)"], "web \(kinds("visit https://example.com/a_(b)). ok"))")
 check(kinds("(backplane://thread/lab~t9)") == ["backplane://thread/lab~t9|backplane://thread/lab~t9"], "backplane link")
 check(kinds("backplane://conv/room%3Aabc") == ["backplane://conv/room%3Aabc|backplane://conv/room%3Aabc"], "conv link")
+check(dLinkURL("sandbox:/mnt/data/board%20image.png").flatMap(dPathFrom) == "/mnt/data/board image.png", "sandbox image")
+check(dLinkURL("sandbox:/mnt/data/view.html#panel", allowRelativePaths: false).flatMap(dPathFrom) == "/mnt/data/view.html", "sandbox HTML")
+for bad in ["sandbox://host/mnt/data/file", "sandbox:relative/file", "sandbox:/mnt/data/%2E%2E/file", "sandbox:/mnt/data/"] {
+    check(dLinkURL(bad) == nil, "reject invalid artifact " + bad)
+}
 check(dPathFrom(dPathURL("a b/c.rs:5")!) == "a b/c.rs:5", "path url round trip")
 check(dFileURLPath("file:///home/user/proj/docs/Parts%20List.pdf") == "/home/user/proj/docs/Parts List.pdf", "file url spaces")
 check(dFileURLPath("file://localhost/home/user/proj/docs/Spec%20Sheet.pdf#page=2") == "/home/user/proj/docs/Spec Sheet.pdf", "file url localhost + page fragment")
