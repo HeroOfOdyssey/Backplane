@@ -18,6 +18,7 @@ Based on [upstream main at af4265bde0](https://github.com/BackplaneWorks/Backpla
 | IOS-13 | Resolve sandbox links through the existing hub file rules | [review/sandbox-links](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/sandbox-links) | [332ddfdc76](https://github.com/HeroOfOdyssey/Backplane/commit/332ddfdc761301cf4f8de36c4a8f8f79d7261d9b) | [#2431](https://github.com/BackplaneWorks/Backplane/issues/2431) |
 | IOS-14 | Preview self-contained HTML offline | [review/html-downloads](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/html-downloads) | [f1be9234b2](https://github.com/HeroOfOdyssey/Backplane/commit/f1be9234b24816b4a1993f1713893fb0d27d575a) | [#2433](https://github.com/BackplaneWorks/Backplane/issues/2433) |
 | IOS-15 | Explain failed link taps | [review/link-errors](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/link-errors) | [cc6e394768](https://github.com/HeroOfOdyssey/Backplane/commit/cc6e394768112bd5054a6bf87deb7de9fbd9f5f6) | [#2423](https://github.com/BackplaneWorks/Backplane/issues/2423) |
+| HUB-07 | Resolve linked inline images through the shared file policy | [review/inline-image-links](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/inline-image-links) | [e00dfd9212](https://github.com/HeroOfOdyssey/Backplane/commit/e00dfd92128ca5ff947cd2e37f0ba7c8f5951513) | [#2434](https://github.com/BackplaneWorks/Backplane/issues/2434) |
 | HUB-01 | Allow opt-in command deadlines | [review/ipc-timeouts](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/ipc-timeouts) | [30ca3de726](https://github.com/HeroOfOdyssey/Backplane/commit/30ca3de72646082c58270d4efe7ba0c70bf34e87) | [#2429](https://github.com/BackplaneWorks/Backplane/issues/2429) |
 | HUB-02 | Flag ambiguous headless write timeouts | [review/ipc-outcomes](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/ipc-outcomes) | [bf6299fd41](https://github.com/HeroOfOdyssey/Backplane/commit/bf6299fd41c68a93cfebabb3e3b0769e81eed53b) | [#2422](https://github.com/BackplaneWorks/Backplane/issues/2422) |
 | HUB-03 | Reserve time for board commit, refill and save | [review/board-finalization](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/board-finalization) | [9c07dcd5ca](https://github.com/HeroOfOdyssey/Backplane/commit/9c07dcd5caaea7a6282ec10846443d6e95cb0ee8) | [#2422](https://github.com/BackplaneWorks/Backplane/issues/2422) |
@@ -50,6 +51,8 @@ Based on [upstream main at af4265bde0](https://github.com/BackplaneWorks/Backpla
 - **HUB-03** Keep the upstream route budget algorithm. Board writes reserve a quarter of the total, capped at 60 seconds. Verify reads remain unaffected.
 - **HUB-04** After commit, delay refill. Check for an unconfirmed refill and no save attempt. Check late save separately.
 - **HUB-05** Enable BACKPLANE_KICAD_TIMINGS=1 and check durations without payloads. Nested measurements overlap.
+
+- **HUB-07** Send an absolute link to a shared project image in an assistant reply. Check the image on the phone, refuse unshared destinations and verify the original snapshot after retargeting the link. The v0.17.1 backport is on [hub/inline-image-links](https://github.com/HeroOfOdyssey/Backplane/tree/hub/inline-image-links).
 
 ## Integration notes
 
