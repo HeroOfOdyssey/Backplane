@@ -6,6 +6,7 @@ Based on [upstream main at af4265bde0](https://github.com/BackplaneWorks/Backpla
 
 | ID | Change | Branch and diff | Commit |
 |---|---|---|---|
+| IOS-01 | Isolate composer actions to mitigate Debug launch stack overflow | [review/launch](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/launch) | [db14793b7a](https://github.com/HeroOfOdyssey/Backplane/commit/db14793b7ab2ddd8967f02a9218da97ea0ad3c12) |
 | IOS-02 | Retain a bounded history window with valid paging cursors | [review/history-cache](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/history-cache) | [ea4bc3168f](https://github.com/HeroOfOdyssey/Backplane/commit/ea4bc3168f356bfa78bbed1706642c2affd86426) |
 | IOS-03 | Fill an initially short conversation | [review/fill-viewport](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/fill-viewport) | [76f9ad81ce](https://github.com/HeroOfOdyssey/Backplane/commit/76f9ad81cefbd01d2ad205a1821e130bf7ed7988) |
 | IOS-04 | Page at the top edge during a scroll | [review/scroll-history](https://github.com/HeroOfOdyssey/Backplane/compare/main...review/scroll-history) | [0793601425](https://github.com/HeroOfOdyssey/Backplane/commit/0793601425cdcdf5af6036560578797e607ee91e) |
@@ -25,13 +26,14 @@ Based on [upstream main at af4265bde0](https://github.com/BackplaneWorks/Backpla
 
 ## Upstream decisions
 
-- **IOS-01** Keep the [upstream thread refactor](https://github.com/BackplaneWorks/Backplane/commit/d2aa8999d3aa75cccda8672343f29d9414a5e2aa) and original composer. [Issue 2412](https://github.com/BackplaneWorks/Backplane/issues/2412) still needs a paired-device retest. The former workaround is retired.
+- **IOS-01** The paired-device Debug build at [e359d3d235](https://github.com/HeroOfOdyssey/Backplane/commit/e359d3d23569e96d7fb4fc515709c0b81d92162e) still exhausted the main-thread stack in DataThreadView.composer after the [upstream thread refactor](https://github.com/BackplaneWorks/Backplane/commit/d2aa8999d3aa75cccda8672343f29d9414a5e2aa). Keep the upstream thread structure and isolate only the composer action row. See [issue 2412](https://github.com/BackplaneWorks/Backplane/issues/2412). Release behavior remains unverified.
 - **IOS-05, IOS-07 through IOS-09** Keep [upstream prepend anchoring](https://github.com/BackplaneWorks/Backplane/pull/1945) and native follow behavior. Retire the custom offset tracker, pan observer and momentum overrides. IOS-05 now only limits stale restoration on count changes.
 - **HUB-03** Keep [upstream cooperative routing](https://github.com/BackplaneWorks/Backplane/pull/2167). The additional router cutoff has been removed.
 - **HUB-06** Withdrawn. Project output conventions stay outside Backplane. No fallback copies, custom agent instructions or permission changes.
 
 ## Verification by proposal
 
+- **IOS-01** Cold-launch the paired Debug build with a thread open. Check composer controls and attachments. The prior mitigated build relaunched successfully after rollback. Retest the integrated version separately.
 - **IOS-02** Reopen a paged conversation. Check the 128-entry cap, deduplication and ability to reach older messages.
 - **IOS-03** On iOS 18+, open folded history. Stop once scrollable, exhausted or a request fails.
 - **IOS-04** On iOS 18+, drag to the top. Request at most one page per gesture. Keep the manual control available.
