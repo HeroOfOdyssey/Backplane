@@ -1412,6 +1412,26 @@ struct DataNewThreadSheet: View {
     }
 }
 
+private struct ConversationJump: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down.to.line")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(BackplaneDesign.accent)
+                .frame(width: 36, height: 36)
+                .background(BackplaneDesign.panel, in: Circle())
+                .overlay(Circle().strokeBorder(BackplaneDesign.line))
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                .frame(width: 52, height: 52).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Tr.k("push.card.jump"))
+        .accessibilityIdentifier("data.thread.bottom")
+        .padding(.bottom, 2)
+    }
+}
+
 // MARK: one thread
 
 // The list's one bottom anchor (it opens at the end unless restoring a saved mid-scroll anchor, and keeps the end in view as rows grow),
@@ -1658,6 +1678,15 @@ struct DataThreadView: View {
                     if let target = ThreadScrollAnchor.prependTarget(prevFirstId: prependAnchor, newIds: DataFold.rows(list, running: running).map(\.id)) {
                         prependAnchor = nil
                         proxy.scrollTo(target, anchor: .top)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if !atEnd && !restoringAnchor {
+                        ConversationJump {
+                            anchorEntryId = nil
+                            atEnd = true
+                            proxy.scrollTo("end", anchor: .bottom)
+                        }
                     }
                 }
                 .onChange(of: atEnd) { _, isAtEnd in
