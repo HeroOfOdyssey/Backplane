@@ -2,6 +2,37 @@ use super::*;
 
 fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::canonical(&format!("share-{n}")) }
 
+#[test]
+fn message_image_links_use_shared_roots_and_keep_the_original_snapshot() {
+    use crate::files::mimg;
+    let d = tmp("message-links");
+    let (home, project, extra) = (d.join("home"), d.join("project"), d.join("extra"));
+    for dir in [&home, &project, &extra] { std::fs::create_dir_all(dir).unwrap() }
+    ROOTS.write().unwrap().insert(home.clone(), Snap {
+        browser: vec![project.clone()], all: vec![project.clone(), extra.clone()], ..Default::default()
+    });
+    let image = project.join("original.gif");
+    let alias = d.join("report.gif");
+    let src = alias.to_str().unwrap();
+    let gif = b"GIF89a\x01\x00\x01\x00";
+    std::fs::write(&image, gif).unwrap();
+    crate::plat::fs::symlink(&image, &alias).unwrap();
+    let snap = mimg::snapshot(&home, "first", src, "thread").unwrap();
+    assert_eq!(snap.thread.as_deref(), Some("thread"));
+    assert!(mimg::lookup(&home, "first", image.to_str().unwrap()).is_err());
+    std::fs::write(&image, b"invalid").unwrap();
+    assert!(mimg::snapshot(&home, "second", src, "thread").is_err());
+    for target in [extra.join("native.gif"), project.join(".hidden.gif"), d.join("outside.gif")] {
+        std::fs::write(&target, gif).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        crate::plat::fs::symlink(&target, &alias).unwrap();
+        assert!(mimg::snapshot(&home, "second", src, "thread").is_err());
+    }
+    let original = mimg::snapshot(&home, "first", src, "thread").unwrap();
+    assert_eq!(std::fs::read(original.path).unwrap(), gif);
+    ROOTS.write().unwrap().remove(&home);
+}
+
 #[test] fn the_rule_is_applied_to_the_handle_opened() {
     let d = tmp("handle"); let (proj, out, home) = (d.join("proj"), d.join("out"), d.join("home"));
     for x in [&proj, &out, &home] { std::fs::create_dir_all(x).unwrap() }

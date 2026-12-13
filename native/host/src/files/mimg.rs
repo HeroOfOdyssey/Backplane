@@ -3,7 +3,7 @@
 //! effects/message_image.js, core/images): `<home>/message-images/<sha256>.<ext>` plus a ref `<sha256(entry NUL path)>.json`
 //! naming it. The route serves only a snapshot a ref names (the message's own text granted the path); the credential must be the
 //! hub's own (Conn.allowed AND Auth.credential), not a browser's cross-site request. The snapshot code is hub's, line for line:
-//! raster signatures only (no SVG/HTML renamed to .png), 24 MiB encoded, 32 megapixels decoded, no symlink anywhere on the source path,
+//! raster signatures only (no SVG/HTML renamed to .png), 24 MiB encoded, 32 megapixels decoded, links only through the shared file policy,
 //! the file read once with O_NOFOLLOW and checked unchanged. Older messages that no ref names answer 404 (hub looks their text up in
 //! store.db; this hub keeps no entry-id index) - stated limitation.
 use sha2::{Digest, Sha256};
@@ -125,9 +125,14 @@ pub fn image_type(b: &[u8]) -> Result<&'static str, &'static str> {
 pub fn read_image(file: &Path) -> Result<Vec<u8>, &'static str> {
     let before = std::fs::symlink_metadata(file).map_err(|_| "Image unavailable")?;
     if !before.is_file() || before.file_type().is_symlink() || before.len() == 0 || before.len() > MI_BYTES { return Err("Image unavailable") }
-    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(crate::plat::fs::O_NONBLOCK | crate::plat::fs::O_NOFOLLOW).open(file).map_err(|_| "Image unavailable")?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(crate::plat::fs::O_NONBLOCK | crate::plat::fs::O_NOFOLLOW).open(file).map_err(|_| "Image unavailable")?;
     let st = f.metadata().map_err(|_| "Image unavailable")?;
     if !st.is_file() || st.dev() != before.dev() || st.ino() != before.ino() || st.len() != before.len() { return Err("Image changed") }
+    read_open_image(f, &st)
+}
+
+fn read_open_image(mut f: std::fs::File, st: &std::fs::Metadata) -> Result<Vec<u8>, &'static str> {
+    if !st.is_file() || st.len() == 0 || st.len() > MI_BYTES { return Err("Image unavailable") }
     let mut b = Vec::with_capacity(st.len() as usize);
     f.by_ref().take(st.len() + 1).read_to_end(&mut b).map_err(|_| "Image truncated")?;
     if b.len() as u64 != st.len() { return Err("Image truncated") }
@@ -183,13 +188,17 @@ fn normalize_source_path(file: PathBuf) -> PathBuf {
     }
 }
 
-fn source_with(src: &str, normalize: impl FnOnce(PathBuf) -> PathBuf) -> Result<PathBuf, &'static str> {
+fn image_path(src: &str) -> Result<PathBuf, &'static str> {
     // (Windows: a backslash is a separator there, not refused)
     if src.len() > 1024 || src.contains(['\0', '\r', '\n']) || (cfg!(unix) && src.contains('\\')) || src.split(crate::plat::fs::SEPS).any(|x| x == "." || x == "..") { return Err("Invalid image path") }
     let file = match src.strip_prefix("~/") { Some(rest) => PathBuf::from(crate::plat::dirs::home_or_empty()).join(rest), None => PathBuf::from(src) };
     let l = file.to_string_lossy().to_lowercase();
     if !file.is_absolute() || !(l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".webp") || l.ends_with(".bmp")) { return Err("Invalid image path") }
-    let file = normalize(file);
+    Ok(file)
+}
+
+fn source_with(src: &str, normalize: impl FnOnce(PathBuf) -> PathBuf) -> Result<PathBuf, &'static str> {
+    let file = normalize(image_path(src)?);
     if !crate::plat::fs::no_link_on(&file).map_err(|_| "Invalid image path")? { return Err("Image symlink") }
     Ok(file)
 }
@@ -231,8 +240,20 @@ fn snapshot_with(home: &Path, entry: &str, src: &str, thread: &str, normalize: i
     if entry.is_empty() || entry.len() > 1024 { return Err("") }
     let dir = snapshot_dir(home)?; let rf = dir.join(ref_name(entry, src));
     if rf.exists() { return lookup(home, entry, src) }
-    let file = source_with(src, &normalize)?; let b = read_image(&file)?;
-    if source_with(src, &normalize)? != file { return Err("") }
+    let file = normalize(image_path(src)?);
+    let b = if crate::plat::fs::no_link_on(&file).map_err(|_| "Invalid image path")? {
+        let bytes = read_image(&file)?;
+        if source_with(src, &normalize)? != file { return Err("Image changed") }
+        bytes
+    } else {
+        // Keep the original spelling for message authorization and the snapshot key.
+        // Read the checked handle itself. Never reopen a resolved link by name.
+        let (handle, real) = super::share::open_message_image(home, src)?;
+        let st = handle.metadata().map_err(|_| "Image unavailable")?;
+        let bytes = read_open_image(handle, &st)?;
+        if crate::plat::fs::canonicalize(&file).map_err(|_| "Image changed")? != real { return Err("Image changed") }
+        bytes
+    };
     let ext = image_type(&b)?; let name = format!("{}.{ext}", sha_hex(&b)); let out = dir.join(&name);
     match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out) {
         Ok(mut f) => { use std::io::Write; f.write_all(&b).map_err(|_| "")? }

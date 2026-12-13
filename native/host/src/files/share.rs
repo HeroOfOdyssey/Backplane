@@ -222,6 +222,13 @@ pub fn open_checked(who: Who, roots: &[PathBuf], home: &Path, p: &str) -> Result
     rule(who, roots, home, &real)?; // refused before anything is opened
     open_real(who, roots, home, &real)
 }
+/// Message snapshots outlive the request and can be read by browser clients too.
+/// Use the shared subset of roots, never native-only extra roots or far copies.
+pub(super) fn open_message_image(home: &Path, src: &str) -> Result<(std::fs::File, PathBuf), &'static str> {
+    let opened = open_checked(Who::Browser, &roots_for(Who::Browser, home), home, src)?;
+    Ok((opened.file, opened.real))
+}
+
 /// `real` already canonical: opened without following a last link and without blocking on a FIFO, then checked by its handle.
 pub fn open_real(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<Opened, &'static str> {
     use crate::plat::fs::OpenOptionsExt;
