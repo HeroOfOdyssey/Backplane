@@ -125,6 +125,7 @@ pub fn task_busy(e: &str) -> bool { e.contains("AS_BUSY") && (e.contains("a task
 pub fn busy_task(e: &str) -> &str {
     if let Some(r) = e.split("KiCad is busy with ").nth(1) { return r.split(" and answers").next().unwrap_or(r).trim() } // the hub's own words (embed::busy_words)
     e.split("a task is running: ").nth(1).map(|r| r.split(" (token ").next().unwrap_or(r).split(';').next().unwrap_or(r).trim()).filter(|s| !s.is_empty()).unwrap_or("a task") }
+#[derive(Clone)]
 struct Patient<'a> {
     c: &'a dyn Call,
     step: std::time::Duration,
@@ -1990,7 +1991,9 @@ impl Run<'_> {
                 let ws: Vec<f64> = nets.iter().map(|n| width(n)).collect(); if let Some(k) = ws.iter().position(|w| *w <= 0.0) { return Err(format!("{} has no track width: give width", nets[k])) }
                 let wof: std::collections::HashMap<String, f64> = nets.iter().cloned().zip(ws).collect(); let copper = board.layers.clone();
                 let stands: Vec<kr::Item> = board.items.iter().filter(|i| matches!(i.kind, kr::Kind::Pad | kr::Kind::Via) && self.vacated.iter().any(|v| v.0 == i.net)).cloned().collect();
-                let route_limit = self.timeouts.route.min(self.deadline.saturating_duration_since(std::time::Instant::now()));
+                let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
+                // Let the router return partial tracks before the IPC that applies them.
+                let route_limit = self.timeouts.route.min(remaining - (remaining / 4).min(std::time::Duration::from_secs(15)));
                 if route_limit.is_zero() { return Err(format!("kicad_edit timed out after {} before board routing", fmt_dur(self.timeouts.total))) }
                 // the route's time budget (seconds; default 210, at most 300, bounded by route_limit): when it runs out, the copper
                 // routed by then is committed and the rest named, so a long job is never lost whole (the 2026-11-23 run's first
@@ -1998,7 +2001,7 @@ impl Run<'_> {
                 let budget = op["budget"].as_f64().unwrap_or(210.0).clamp(0.0, 300.0);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(budget).min(route_limit);
                 type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>)>;
-                let (res, wof, budgeted, unrouted) = tokio::time::timeout(route_limit + std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
+                let (res, wof, budgeted, unrouted) = tokio::time::timeout(remaining.min(route_limit + std::time::Duration::from_secs(5)), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
                     let mut best: Option<Res> = None; let mut budgeted = false; let mut attempted: std::collections::HashSet<String> = Default::default();
                     let out_of = |d: Option<std::time::Instant>| d.map_or(false, |d| std::time::Instant::now() >= d);
                     // how many nets a pass has routed, then how few it failed: a budget cut mid-pass keeps the most-routed attempt
@@ -2307,8 +2310,17 @@ pub async fn run_with_timeouts(
 ) -> Result<Value, String> {
     let ops = match &a["ops"] { Value::Array(o) if !o.is_empty() => o.clone(), _ => return Err(format!("ops is a list of edits: {ALL_OPS}")) };
     if let Some((i, _)) = ops.iter().enumerate().find(|(_, o)| verb(o).is_empty()) { return Err(format!("op {}: an op is one of {ALL_OPS}", i + 1)) }
-    let deadline = std::time::Instant::now() + timeouts.total;
+    // Keep the outer MCP deadline intact. Unspent work time rolls forward, but
+    // neither routing nor a slow refill can consume the last save window.
+    let finish = std::time::Instant::now() + timeouts.total;
+    let reserve = if path.ends_with(".kicad_pcb") && writes(&a["ops"]) {
+        (timeouts.total / 4).min(std::time::Duration::from_secs(60))
+    } else { std::time::Duration::ZERO };
+    let deadline = finish - reserve;
     let patient = Patient { c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, heavy: timeouts.heavy, save: timeouts.save, total: timeouts.total, deadline };
+    let commit = Patient { deadline: finish - reserve * 5 / 6, ..patient.clone() };
+    let refill = Patient { deadline: finish - reserve / 3, ..patient.clone() };
+    let save = Patient { deadline: finish, ..patient.clone() };
     let c: &dyn Call = &patient;
     // If every op is `close`, avoid opening a document that is already closed.
     let doc = if ops.iter().all(|o| verb(o) == "close") {
@@ -2357,6 +2369,7 @@ pub async fn run_with_timeouts(
         match step_res {
             Ok(v) => results.push(v),
             Err(e) => {
+                r.c = &save; // allow rollback and any required split-commit save after work expires
                 let _ = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
                 let ran: Vec<&str> = ops[..i].iter().map(verb).filter(|v| matches!(*v, "netclass" | "rule" | "refill" | "reload_library" | "import_netlist" | "page_settings" | "title_block" | "revert" | "close" | "ipc")).collect();
                 let ran = if ran.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran.join(", ")) };
@@ -2387,10 +2400,14 @@ pub async fn run_with_timeouts(
     if r.closed {
         return Ok(json!({"results": results}));
     }
+    let deadline = finish;
+    r.c = &commit;
     let message = r.message.clone();
     r.end("CMA_COMMIT", &message).await.map_err(|e| if e.contains("timed out") { format!("commit: {e}") } else { e })?;
+    r.c = &refill;
     if r.refill_all { r.refill.clear(); r.refill_every_zone().await.map_err(|e| if e.contains("timed out") { format!("zone refill: {e}") } else { e })?; }
     if !r.refill.is_empty() { let zs = std::mem::take(&mut r.refill); r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await.map_err(|e| if e.contains("timed out") { format!("zone refill: {e}") } else { e })?; }
+    r.c = &save;
     let mut out = json!({"results": results});
     let mut saved_texts: Option<Vec<String>> = None;
     if r.wrote && a["save"].as_bool().unwrap_or(true) {
