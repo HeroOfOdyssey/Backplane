@@ -15,6 +15,14 @@ func makeEntry(_ id: String, kind: String = "assistant", text: String = "hello",
     return e
 }
 
+let history = (0..<170).map { makeEntry("row\($0)") } + [makeEntry("pending", sending: true)]
+let starts = ["row0": "10", "row32": "72", "row64": "150", "row96": "290"]
+let window = SnapshotReconcile.historyWindow(history, older: "10", starts: starts)
+expect(window.entries.count == 128 && window.entries.first?.id == "row42" && window.entries.last?.id == "row169", "bounded committed history")
+expect(window.older == "150" && window.starts.count == 2, "resume inside retained history to avoid gaps")
+expect(SnapshotReconcile.historyWindow(window.entries, older: nil, starts: window.starts).older == nil, "complete history stays complete")
+expect(SnapshotReconcile.historyWindow(history, older: nil, starts: [:]).older == "0", "replay from newest when no ordinal survived")
+
 let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("bp-snapshot-tests-\(UUID().uuidString)", isDirectory: true)
 defer { try? FileManager.default.removeItem(at: tmpDir) }
 
