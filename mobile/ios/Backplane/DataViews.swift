@@ -1432,6 +1432,30 @@ private struct ConversationJump: View {
     }
 }
 
+private struct DFillHistory: ViewModifier {
+    let cursor: String?
+    let load: () -> Void
+    @State private var fits = false
+    @State private var attempted: String?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.onScrollGeometryChange(for: Bool.self) { g in
+                g.containerSize.height > 0 && g.contentSize.height > 0 &&
+                    g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom <= g.containerSize.height
+            } action: { _, value in fits = value }
+            .task(id: fits ? cursor : nil) {
+                guard fits, let cursor, attempted != cursor else { return }
+                // Give the incoming page a layout pass before deciding on another page.
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, fits else { return }
+                attempted = cursor
+                load()
+            }
+        } else { content }
+    }
+}
+
 // MARK: one thread
 
 // The list's one bottom anchor (it opens at the end unless restoring a saved mid-scroll anchor, and keeps the end in view as rows grow),
@@ -1673,6 +1697,9 @@ struct DataThreadView: View {
         ScrollViewReader { proxy in
             messageList
                 .modifier(DStick(atEnd: $atEnd, anchorBottom: anchorEntryId == nil, suppressAtEndUpdates: restoringAnchor))
+                .modifier(DFillHistory(cursor: fullWindowReady && atEnd && !restoringAnchor && client.conn == .online ? client.older[id] : nil) {
+                    client.loadOlder(id)
+                })
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: list.first?.id) { _, _ in
                     if let target = ThreadScrollAnchor.prependTarget(prevFirstId: prependAnchor, newIds: DataFold.rows(list, running: running).map(\.id)) {
