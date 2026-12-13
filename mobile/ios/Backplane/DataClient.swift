@@ -97,6 +97,9 @@ final class DataClient {
     private(set) var projects: [DProject] = []
     private(set) var threads: [DThread] = []
     private(set) var entries: [String: [DEntry]] = [:]
+    private var pageStarts: [String: [String: String]] = [:]
+    private(set) var loadingHistory: [String: UUID] = [:]
+    private(set) var historyFailed: Set<String> = []
     private(set) var older: [String: String] = [:]
     private(set) var loadedThreads: Set<String> = []
     private(set) var listsLoaded = false
@@ -267,7 +270,7 @@ final class DataClient {
     @ObservationIgnored private var heard = Date()
     @ObservationIgnored private var listSub = 0
     @ObservationIgnored private var threadSub = 0
-    @ObservationIgnored private var open: String?
+    @ObservationIgnored private(set) var open: String?
     @ObservationIgnored private var openBot: DBot?   // the bot whose chat is open, as last listed (a home move follows it)
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var listNext: String?
@@ -446,7 +449,7 @@ final class DataClient {
         home = nil; secondPrompt = nil; memoryConflicts = nil
         notice = HubNotice(); star = nil; telemetryNotice = nil; noProvider = nil; migration = DMigration(); migrationOpen = false; migrationError = ""
         dueThreads = []; dueProjects = []
-        projects = []; threads = []; entries = [:]; older = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
+        projects = []; threads = []; entries = [:]; older = [:]; pageStarts = [:]; loadingHistory = [:]; historyFailed = []; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
         features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
         needsSoundTracker.reset()
         mgmt = [:]; mgmtDigest = ""; mgmtProject = ""; mgmtAsked = ""; mgmtRev += 1
@@ -931,6 +934,7 @@ final class DataClient {
         threads.removeAll { $0.id == id }
         entries[id] = nil
         older[id] = nil
+        pageStarts[id] = nil; loadingHistory[id] = nil; historyFailed.remove(id)
         threadHashes[id] = nil
         threadIds[id] = nil
         threadSeqs[id] = nil
@@ -1174,6 +1178,7 @@ final class DataClient {
               let snap = snapshotStore.loadThread(hubKey: hub, threadId: id) else { return }
         entries[id] = snap.entries
         older[id] = snap.older
+        pageStarts[id] = snap.pageStarts
         if !snap.hashes.isEmpty { threadHashes[id] = snap.hashes }
         if !snap.ids.isEmpty { threadIds[id] = snap.ids }
         if snap.epoch == hubEpoch, snap.seq > 0 { threadSeqs[id] = snap.seq }
@@ -1219,6 +1224,7 @@ final class DataClient {
                 replyNext: r.next,
                 unchanged: false
             )
+            if let first = merged.ids.first, let next = r.next { pageStarts[id, default: [:]][first] = next }
             threadIds[id] = merged.ids
             if entries[id] != merged.entries { entries[id] = merged.entries }
             older[id] = merged.older
@@ -1259,11 +1265,8 @@ final class DataClient {
         Task {
             defer { prefetchBusy -= 1 }
             guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, id != open else { return }
-            let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
-            entries[id] = r.entries + pending
-            older[id] = r.next
-            loadedThreads.insert(id)
-            dirtyThreads.insert(id)
+            ensureThreadLoadedFromDisk(id)
+            mergeLatest(id, r)
             scheduleSave()
         }
     }
@@ -1307,26 +1310,45 @@ final class DataClient {
         flushText()
         let g = gen
         guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen else { return }
-        // keep what is still being sent
-        let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
-        entries[id] = r.entries + pending.filter { p in !r.entries.contains { $0.clientId != nil && $0.clientId == p.clientId } }
-        older[id] = r.next
-        loadedThreads.insert(id)
+        mergeLatest(id, r)
         if let t = r.thread { upsert(t) }
         scheduleSave()
         await loadQueue(id)
         await loadWork(id)
     }
+    private func mergeLatest(_ id: String, _ page: DEntriesPage) {
+        let ids = page.entries.map(\.id)
+        let merged = SnapshotReconcile.mergeThreadOpen(existing: entries[id] ?? [], existingOlder: older[id],
+            existingIds: nil, replyEntries: page.entries, replyIds: ids, hasNext: true,
+            replyNext: page.next, unchanged: false)
+        if let first = ids.first, let next = page.next { pageStarts[id, default: [:]][first] = next }
+        entries[id] = merged.entries
+        older[id] = merged.older
+        threadIds[id] = ids
+        threadHashes[id] = nil
+        loadedThreads.insert(id)
+        dirtyThreads.insert(id)
+    }
+
     func loadOlder(_ id: String) {
-        guard let cursor = older[id], conn == .online else { return }
-        older[id] = nil // one page in flight
-        let g = gen
+        guard let cursor = older[id], conn == .online, loadingHistory[id] == nil else { return }
+        let token = UUID(), g = gen
+        loadingHistory[id] = token
+        historyFailed.remove(id)
         Task {
-            guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40, "before": cursor]), g == gen else { older[id] = cursor; return }
+            let page: DEntriesPage? = try? await call("thread.entries", ["thread": id, "limit": 40, "before": cursor])
+            guard loadingHistory[id] == token else { return }
+            loadingHistory[id] = nil
+            guard g == gen, older[id] == cursor else { return }
+            guard let page, page.next != cursor else { historyFailed.insert(id); return }
             flushText()
-            let have = Set((entries[id] ?? []).map(\.id))
-            entries[id] = r.entries.filter { !have.contains($0.id) } + (entries[id] ?? [])
-            older[id] = r.next
+            var have = Set((entries[id] ?? []).map(\.id))
+            let added = page.entries.filter { have.insert($0.id).inserted }
+            if let first = page.entries.first, let next = page.next { pageStarts[id, default: [:]][first.id] = next }
+            if !added.isEmpty { entries[id] = added + (entries[id] ?? []) }
+            older[id] = page.next
+            dirtyThreads.insert(id)
+            scheduleSave()
         }
     }
 
@@ -2281,7 +2303,8 @@ final class DataClient {
         for tid in toWriteIds {
             guard let list = entries[tid] else { continue }
             // Strip `live = false` on disk so offline cold launch after a mid-stream kill never paints a stuck streaming bubble.
-            let committed: [DEntry] = list.filter { !$0.sending && !$0.failed }.suffix(40).map { entry in
+            let window = SnapshotReconcile.historyWindow(list, older: older[tid], starts: pageStarts[tid] ?? [:])
+            let committed = window.entries.map { entry in
                 var copy = entry
                 if copy.live { copy.live = false }
                 return copy
@@ -2292,9 +2315,10 @@ final class DataClient {
                 epoch: hubEpoch,
                 seq: threadSeqs[tid] ?? 0,
                 entries: committed,
-                older: older[tid],
+                older: window.older,
                 hashes: threadHashes[tid] ?? [:],
-                ids: threadIds[tid] ?? committed.map(\.id)
+                ids: threadIds[tid] ?? committed.map(\.id),
+                pageStarts: window.starts
             ))
         }
         let snapsToWrite = threadSnaps

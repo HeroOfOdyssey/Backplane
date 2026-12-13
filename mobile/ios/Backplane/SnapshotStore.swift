@@ -39,6 +39,7 @@ struct ThreadSnapshot: Codable, Equatable {
     var older: String?
     var hashes: [String: String]
     var ids: [String]
+    var pageStarts: [String: String]? = nil
 }
 
 /// Split, hub-isolated, atomic disk snapshot store.
@@ -190,6 +191,23 @@ enum SnapshotReconcile {
         if let active = activeThreadId, !active.isEmpty { keep.insert(active) }
         for b in botThreadIds where !b.isEmpty { keep.insert(b) }
         return keep
+    }
+
+    // The hub pages by ordinal, not entry ID. Resume from a known page
+    // boundary inside the retained window. An overlapping page is deduplicated.
+    static func historyWindow(_ entries: [DEntry], older: String?, starts: [String: String],
+                              limit: Int = 128) -> (entries: [DEntry], older: String?, starts: [String: String]) {
+        let committed = entries.filter { !$0.sending && !$0.failed }
+        let window = Array(committed.suffix(limit))
+        var retained = [String: String]()
+        var resume: String?
+        for entry in window {
+            if let cursor = starts[entry.id] {
+                retained[entry.id] = cursor
+                if resume == nil { resume = cursor }
+            }
+        }
+        return (window, window.count == committed.count ? older : (resume ?? "0"), retained)
     }
 
     /// Merges a `thread.open` reply into existing cached/loaded entries without:
