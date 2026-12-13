@@ -2470,8 +2470,23 @@ struct DataWorkPanel: View {
     private var open: Bool { chosen ?? (work.live > 0) }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button { chosen = !open } label: { HStack { Text(Tr.ios_work_head(word: Tr.t(work.word)).uppercased()).dmono(11).foregroundStyle(BackplaneDesign.dim); Spacer() } }
-                .accessibilityIdentifier("data.work.head")
+            Button { chosen = !open } label: {
+                HStack(spacing: 8) {
+                    Text(Tr.ios_work_head(word: Tr.t(work.word)).uppercased())
+                        .dmono(11).foregroundStyle(BackplaneDesign.dim)
+                    Spacer(minLength: 0)
+                    Image(systemName: open ? "chevron.down" : "chevron.forward")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(BackplaneDesign.accent)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(Text(open ? Tr.k("gpui.c.term.collapse") : Tr.k("gpui.c.term.expand")))
+            .accessibilityIdentifier("data.work.head")
             if open {
                 ForEach(work.rows, id: \.self) { r in
                     HStack(spacing: 8) {
@@ -2499,10 +2514,12 @@ struct DataWorkPanel: View {
                             Button { if r.act == "open-thread", let u = URL(string: "backplane://thread/\(r.value ?? "")") { client.openLink(u, thread: thread) } else { client.workAct(thread, r) } } label: { Text(Tr.t(label)).dmono(12) }.accessibilityIdentifier("data.work.\(r.act ?? "").\(r.value ?? "")")
                         }
                     }
+                    .padding(.horizontal, 14)
                 }
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 6).background(BackplaneDesign.panel)
+        .padding(.bottom, open ? 6 : 0)
+        .background(BackplaneDesign.panel)
     }
 }
 
