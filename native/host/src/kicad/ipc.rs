@@ -44,7 +44,11 @@ const PROBE_PING_TIMEOUT_MS: u64 = 3_000;
 
 /// Timeout in milliseconds for an IPC command (`BeginCommit` is an in-memory sub-millisecond op and gets a tighter bound).
 pub fn timeout_ms_for(ty: &str) -> u64 {
-    if ty.rsplit('.').next() == Some("BeginCommit") { BEGIN_COMMIT_TIMEOUT_MS } else { REQUEST_TIMEOUT_MS }
+    super::deadlines::Policy::current().request(ty) * 1000
+}
+
+fn ask_timeout(ty: &str) -> Duration {
+    ASK_TIMEOUT.max(Duration::from_millis(timeout_ms_for(ty)) + Duration::from_secs(60))
 }
 
 /// True when `reply` is a transport/dial connection error (not a KiCad API status refusal).
@@ -281,7 +285,7 @@ impl Actor {
         if rem_ms == 0 {
             let short = w.ty.rsplit('.').next().unwrap_or(&w.ty);
             let _ = w.reply.send(AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ASK_TIMEOUT.as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(short).as_secs())),
                 sock,
                 launch_gen,
                 dead_invalidated: false,
@@ -334,7 +338,7 @@ impl Actor {
             let short = w.ty.rsplit('.').next().unwrap_or(&w.ty);
             let launch_gen = self.launch_gen(&w.project);
             let _ = w.reply.send(AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ASK_TIMEOUT.as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(short).as_secs())),
                 sock: String::new(),
                 launch_gen,
                 dead_invalidated: false,
@@ -1241,19 +1245,30 @@ pub fn read_runtime(cli: &Path) -> Env {
 // What the hub asks ---------------------------------------------------------------------------------------------------------
 
 async fn ask_detailed(i: &Ipc, project: &str, env: &Env, ty: &str, msg: Value) -> AskOutcome {
-    let deadline = std::time::Instant::now() + ASK_TIMEOUT;
+    let started = std::time::Instant::now();
+    let budget = ask_timeout(ty);
+    let deadline = started + budget;
     let (t, r) = oneshot::channel();
     if i.tx.send(Msg::Ask { project: project.into(), env: env.clone(), ty: ty.into(), msg, deadline, reply: t }).is_err() {
         return AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false };
     }
-    match tokio::time::timeout(ASK_TIMEOUT, r).await {
-        Ok(Ok(o)) => o,
+    match tokio::time::timeout(budget, r).await {
+        Ok(Ok(mut o)) => {
+            let short = ty.rsplit('.').next().unwrap_or(ty);
+            if let Some(err) = o.reply["error"].as_str().filter(|s| s.starts_with("KiCad did not answer in ")) {
+                eprintln!("KiCad timeout command={short} elapsed_ms={}", started.elapsed().as_millis());
+                if super::deadlines::heavy_command(short) {
+                    o.reply["error"] = json!(format!("{err} ({short}). Outcome unknown. Check live and saved state before retrying edits."));
+                }
+            }
+            o
+        },
         Ok(Err(_)) => AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false },
         Err(_) => {
             let short = ty.rsplit('.').next().unwrap_or(ty);
-            let suffix = if short == "BeginCommit" { "; request outcome unknown if it had already reached KiCad" } else { "" };
+            let suffix = if short == "BeginCommit" || super::deadlines::heavy_command(short) { "; request outcome unknown if it had already reached KiCad" } else { "" };
             AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server{suffix}", ASK_TIMEOUT.as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server{suffix}", budget.as_secs())),
                 sock: String::new(),
                 launch_gen: 0,
                 dead_invalidated: false,
