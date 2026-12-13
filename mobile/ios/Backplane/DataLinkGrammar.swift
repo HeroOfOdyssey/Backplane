@@ -159,6 +159,16 @@ func dLinkURL(_ raw: String, allowRelativePaths: Bool = true) -> URL? {
         if let sp = url.firstIndex(of: " ") { url = String(url[..<sp]) }
         url = url.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
     }
+    // Treat sandbox artifact destinations as absolute paths on the paired hub.
+    // Use the normal file resolver so that roots, authorization and errors stay identical.
+    if url.lowercased().hasPrefix("sandbox:") {
+        guard let parts = URLComponents(string: url), parts.host == nil,
+              let path = parts.percentEncodedPath.removingPercentEncoding,
+              path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0"),
+              !path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+                .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
+        return dPathURL(path)
+    }
     if let p = dFileURLPath(url) { return dPathURL(p) }
     if let clean = dShareRoute(url) { return dPathURL(clean) }
     if dIsPathText(url) {
