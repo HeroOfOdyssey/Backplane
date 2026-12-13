@@ -1412,6 +1412,35 @@ struct DataNewThreadSheet: View {
     }
 }
 
+private struct DEarlierEdge: ViewModifier {
+    let load: () -> Void
+    @State private var dragging = false
+    @State private var requested = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.onScrollPhaseChange { _, phase, context in
+                dragging = phase == .interacting || phase == .decelerating
+                if phase == .interacting {
+                    requested = false
+                    let g = context.geometry
+                    if g.contentOffset.y + g.contentInsets.top <= 0 && g.contentSize.height > g.containerSize.height {
+                        requested = true
+                        load()
+                    }
+                }
+            }
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.contentOffset.y + g.contentInsets.top <= 0
+            } action: { _, top in
+                guard top, dragging, !requested else { return }
+                requested = true
+                load()
+            }
+        } else { content }
+    }
+}
+
 // MARK: one thread
 
 // The list's one bottom anchor (it opens at the end unless restoring a saved mid-scroll anchor, and keeps the end in view as rows grow),
@@ -1654,6 +1683,12 @@ struct DataThreadView: View {
         ScrollViewReader { proxy in
             messageList
                 .modifier(DStick(atEnd: $atEnd, anchorBottom: anchorEntryId == nil, suppressAtEndUpdates: restoringAnchor))
+                .modifier(DEarlierEdge {
+                    guard fullWindowReady, !restoringAnchor, client.conn == .online, client.older[id] != nil else { return }
+                    prependAnchor = DataFold.rows(list, running: running).first?.id
+                    atEnd = false
+                    client.loadOlder(id)
+                })
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: list.first?.id) { _, _ in
                     if let target = ThreadScrollAnchor.prependTarget(prevFirstId: prependAnchor, newIds: DataFold.rows(list, running: running).map(\.id)) {
