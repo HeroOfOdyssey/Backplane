@@ -4484,6 +4484,7 @@ ios.ago.d = {n}日
 ios.mic.off = Backplaneのマイクへのアクセスがオフです。設定でオンにしてから、もう一度マイクを押してください。
 ios.mic.failed = マイクを開始できませんでした。
 ios.link.update = このリンクを開くにはハブを更新してください。
+ios.link.failure = リンクを開けませんでした
 ios.link.nothere = このリンクはここでは開けません。
 ios.hub.notconnected = ハブに接続していません。
 ios.preview.none = このファイルはプレビューできません（{size}）。

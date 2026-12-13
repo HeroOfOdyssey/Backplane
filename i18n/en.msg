@@ -4461,6 +4461,7 @@ ios.ago.d = {n}d
 ios.mic.off = Microphone access is off for Backplane. Turn it on in Settings, then press the mic again.
 ios.mic.failed = The microphone could not start.
 ios.link.update = Update the hub to open this link.
+ios.link.failure = Unable to open link
 ios.link.nothere = That link does not open here.
 ios.hub.notconnected = Not connected to the hub.
 ios.preview.none = No preview for this file ({size}).

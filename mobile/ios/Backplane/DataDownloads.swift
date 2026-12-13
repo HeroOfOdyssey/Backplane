@@ -46,6 +46,7 @@ final class DDownloads {
             guard let self, !Task.isCancelled else { return }
             self.tasks[key] = nil; self.put(out)
             if out.state == .done, let f = out.file { DDownloads.open(f) }
+            else if out.state == .fail { DataClient.shared.linkFailed(out.note, name: out.name) }
         }
     }
     @ObservationIgnored private var stopping: [String: Task<Void, Never>] = [:]
