@@ -1240,6 +1240,12 @@ pub fn read_runtime(cli: &Path) -> Env {
 
 // What the hub asks ---------------------------------------------------------------------------------------------------------
 
+// A delayed reply does not tell us whether KiCad applied the mutation.
+fn uncertain_write(command: &str) -> bool {
+    matches!(command, "BeginCommit" | "EndCommit" | "CreateItems" | "UpdateItems" |
+        "DeleteItems" | "RefillZones" | "SaveDocument")
+}
+
 async fn ask_detailed(i: &Ipc, project: &str, env: &Env, ty: &str, msg: Value) -> AskOutcome {
     let deadline = std::time::Instant::now() + ASK_TIMEOUT;
     let (t, r) = oneshot::channel();
@@ -1247,11 +1253,18 @@ async fn ask_detailed(i: &Ipc, project: &str, env: &Env, ty: &str, msg: Value) -
         return AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false };
     }
     match tokio::time::timeout(ASK_TIMEOUT, r).await {
-        Ok(Ok(o)) => o,
+        Ok(Ok(mut o)) => {
+            let short = ty.rsplit('.').next().unwrap_or(ty);
+            if uncertain_write(short) && is_timeout_error(&o.reply) {
+                let err = o.reply["error"].as_str().unwrap_or_default();
+                o.reply["error"] = json!(format!("{err} ({short}). Outcome unknown. Check live and saved state before retrying edits."));
+            }
+            o
+        },
         Ok(Err(_)) => AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false },
         Err(_) => {
             let short = ty.rsplit('.').next().unwrap_or(ty);
-            let suffix = if short == "BeginCommit" { "; request outcome unknown if it had already reached KiCad" } else { "" };
+            let suffix = if uncertain_write(short) { "; request outcome unknown if it had already reached KiCad" } else { "" };
             AskOutcome {
                 reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server{suffix}", ASK_TIMEOUT.as_secs())),
                 sock: String::new(),
