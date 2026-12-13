@@ -1513,8 +1513,7 @@ struct DataThreadView: View {
     @State private var contextOpen = false
     @State private var usageOpen = false
     @State private var finding = false     // Search in thread
-    @State private var findGo: String?     // the message to go to (Search in thread, the find bar, a search hit), read older pages until it is held
-    @State private var mark: String?       // the message marked there, until the find bar closes
+    @State private var messageFocus = ThreadMessageFocus()
     @State private var findOpen = false    // the find bar (feature find)
     @State private var findQ = ""
     @State private var findRes: DFind?
@@ -1546,14 +1545,14 @@ struct DataThreadView: View {
         client.touch(id)
     }
     /// the find bar's current match: marked, and gone to
-    private func findGoTo() { guard let i = findAt, let r = findRes, r.matches.indices.contains(i) else { return }; mark = r.matches[i].msg; findGo = r.matches[i].msg }
+    private func findGoTo() { guard let i = findAt, let r = findRes, r.matches.indices.contains(i) else { return }; messageFocus.show(.message(r.matches[i].msg)) }
     private func findStep(_ by: Int) { findAt = ThreadFind.step(findAt, count: findRes?.matches.count ?? 0, by: by); findGoTo() }
     /// the review bar's button: the hub's `thread.review {on}`, then the bar as it is after it
     private func press(_ r: DReviewBar) {
         guard !reviewing else { return }; reviewing = true
         Task { do { review = try await client.review(id, on: r.value) } catch { notice = error.localizedDescription }; reviewing = false }
     }
-    private func findClose() { findOpen = false; findFocus = false; findQ = ""; findRes = nil; findAt = nil; mark = nil }
+    private func findClose() { findOpen = false; findFocus = false; findQ = ""; findRes = nil; findAt = nil; messageFocus.clearMessage() }
 
     private var thread: DThread? { client.threads.first { $0.id == id } }
     private var projectRoute: DProjectRoute? {
@@ -1629,9 +1628,9 @@ struct DataThreadView: View {
                     switch r {
                     // a thought: folded to its first line, opened with a tap, kept open or shut as a run of tool calls is
                     case .entry(let e) where e.folds: DataThoughtRow(client: client, thread: id, entry: e, open: Binding(get: { openRuns.contains(e.id) }, set: { if $0 { openRuns.insert(e.id) } else { openRuns.remove(e.id) } })).id(e.id)
-                    case .entry(let e): DataEntryRow(client: client, thread: id, entry: e, goTo: { mark = $0; findGo = $0 }, reply: { client.startReply(id, $0) })
+                    case .entry(let e): DataEntryRow(client: client, thread: id, entry: e, goTo: { messageFocus.show(.message($0)) }, reply: { client.startReply(id, $0) })
                         // the message a find or a search hit went to
-                        .background { if mark == e.id { Rectangle().fill(BackplaneDesign.accent.opacity(0.12)).overlay(alignment: .leading) { Rectangle().fill(BackplaneDesign.accent).frame(width: 2) }.padding(-4).accessibilityElement().accessibilityLabel(Tr.k("ios.thread.marked")).accessibilityIdentifier("data.thread.marked") } }
+                        .background { if messageFocus.highlighted == e.id { Rectangle().fill(BackplaneDesign.accent.opacity(0.12)).overlay(alignment: .leading) { Rectangle().fill(BackplaneDesign.accent).frame(width: 2) }.padding(-4).accessibilityElement().accessibilityLabel(Tr.k("ios.thread.marked")).accessibilityIdentifier("data.thread.marked") } }
                         .id(e.id)
                         .onAppear {
                             if !atEnd && !restoringAnchor {
@@ -1695,14 +1694,16 @@ struct DataThreadView: View {
                 }
                 .onChange(of: list.last?.text.count) { _, _ in if atEnd && !restoringAnchor { proxy.scrollTo("end", anchor: .bottom) } }
                 // Search in thread: to the message, loading earlier pages until it is here (a few at most)
-                .task(id: findGo) {
-                    guard let m = findGo else { return }
+                .task(id: messageFocus.pending) {
+                    guard let target = messageFocus.pending else { return }
+                    let m = target.id
                     for _ in 0..<30 {
-                        if list.contains(where: { $0.id == m }) { atEnd = false; mark = m; withAnimation { proxy.scrollTo(m, anchor: .center) }; break }
+                        guard !Task.isCancelled, messageFocus.pending == target else { return }
+                        if list.contains(where: { $0.id == m }) { atEnd = false; withAnimation { proxy.scrollTo(m, anchor: .center) }; break }
                         if client.older[id] == nil { notice = "That message is no longer in this thread."; break }
                         client.loadOlder(id); try? await Task.sleep(for: .milliseconds(400))
                     }
-                    findGo = nil
+                    messageFocus.finish(target)
                 }
         }
     }
@@ -1751,6 +1752,7 @@ struct DataThreadView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in hintsDismissed = true }
         .onChange(of: mentionSelection) { _, _ in hintsDismissed = false }
         .onChange(of: client.draftBack) { _, b in if b.thread == id { text = client.drafts[id] ?? ""; caret = (text.utf16.count, -b.rev) } }
+        .onChange(of: client.replying[id]?.id) { _, target in messageFocus.replyChanged(to: target) }
         // Reply picked on a message: the box takes the keyboard
         .onChange(of: client.replyFocus) { _, f in if f.thread == id { DispatchQueue.main.async { ComposerHandle.view?.becomeFirstResponder() } } }
         .onChange(of: client.voice.caret.rev) { _, rev in
@@ -1896,7 +1898,7 @@ struct DataThreadView: View {
             if let t = thread { DataViewerView(client: client, thread: t) }
             else { DLoading(text: Tr.t("Loading…")) }
         }
-        .sheet(isPresented: $finding) { DataFindInThread(client: client, thread: id) { m in finding = false; findGo = m } }
+        .sheet(isPresented: $finding) { DataFindInThread(client: client, thread: id) { m in finding = false; messageFocus.show(.message(m)) } }
         .modifier(DataThreadDialogs(client: client, renaming: $renaming, deleting: $deleting, deleted: { dismiss() }))
         .sheet(isPresented: $modelSheet) { DataPickerSheet(client: client, thread: id, choice: $noChoice) }
     }
@@ -1915,13 +1917,13 @@ struct DataThreadView: View {
             threadAppeared()
         }
         .onDisappear { client.closeThread(id); client.voice.open("") }
-        .task(id: at) { if let at { try? await Task.sleep(for: .milliseconds(300)); findGo = at } }
+        .task(id: at) { if let at { try? await Task.sleep(for: .milliseconds(300)); if !Task.isCancelled { messageFocus.show(.message(at)) } } }
         // the find bar: the hub's `find` a moment after typing stops, the newest match first
         .task(id: findOpen ? findQ : "") {
             guard findOpen, ThreadFind.asks(findQ) else { findRes = nil; findAt = nil; return }
             try? await Task.sleep(for: .milliseconds(250)); if Task.isCancelled { return }
             let r = await client.find(id, findQ.trimmingCharacters(in: .whitespacesAndNewlines)); if Task.isCancelled { return }
-            findRes = r; findAt = ThreadFind.first(count: r?.matches.count ?? 0); if findAt == nil { mark = nil }; findGoTo()
+            findRes = r; findAt = ThreadFind.first(count: r?.matches.count ?? 0); if findAt == nil { messageFocus.clearMessage() }; findGoTo()
         }
         .task(id: id) { await client.refreshSecretAsks(id) }
     }
@@ -2195,13 +2197,13 @@ struct DataThreadView: View {
     private func replyStrip(_ r: DReplyRef) -> some View {
         HStack(spacing: 6) {
             Rectangle().fill(BackplaneDesign.accent).frame(width: 2)
-            Button { mark = r.id; findGo = r.id } label: {
+            Button { messageFocus.show(.reply(r.id)) } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(Tr.t(ReplyDraft.who(r))).dmono(11, bold: true).foregroundStyle(BackplaneDesign.accent)
                     Text(Tr.gpui_b_replying_to(line: ReplyDraft.firstLine(r.text))).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).truncationMode(.tail)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("data.reply.strip")
-            Button { client.dropReply(id) } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 32, height: 32) }
+            Button { messageFocus.replyChanged(to: nil); client.dropReply(id) } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 32, height: 32) }
                 .buttonStyle(.plain).accessibilityLabel(Tr.t("Cancel reply")).accessibilityIdentifier("data.reply.drop")
         }.fixedSize(horizontal: false, vertical: true).padding(.trailing, 2).dbox(fill: BackplaneDesign.panel)
     }
