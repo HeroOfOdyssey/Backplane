@@ -17,6 +17,11 @@ check(ReplyDraft.firstLine(String(repeating: "é", count: 300)).count == 200, "2
 check(ReplyDraft.who(a!) == "Agent" && ReplyDraft.who(DReplyRef(id: "m", text: "t", role: "user")) == "You", "the sender", "")
 check(ReplyDraft.param(a!) == ["id": "msg_A:0:aa", "text": "\n  All done:  \n- merged"], "replyTo carries the id and the text as shown", ReplyDraft.param(a!))
 check(ReplyDraft.chip(a!) == ("msg_A:0:aa", "All done:"), "the sent bubble's chip", ReplyDraft.chip(a!))
+for dy in [21.0, 34, 37, 50, 57, 62, -62] {
+    check(!ReplyDraft.isReplyDirection(dx: 6, dy: dy), "vertical flick must yield to scrolling", dy)
+}
+check(ReplyDraft.isReplyDirection(dx: 28, dy: 5), "rightward drag can begin before reply threshold", "")
+check(!ReplyDraft.isReplyDirection(dx: -28, dy: 5), "leftward drag does not start reply", "")
 check(ReplyDraft.swipe(dx: 80, dy: 10), "a swipe right replies", "")
 check(!ReplyDraft.swipe(dx: 40, dy: 0) && !ReplyDraft.swipe(dx: 80, dy: 60) && !ReplyDraft.swipe(dx: -90, dy: 0), "short, scrolling or leftward: no", "")
 // a reply waits in the outbox like any message, with what it answers

@@ -2749,21 +2749,75 @@ struct DataEntryRow: View {
 }
 
 /// Reply by a swipe right, as messaging apps do: the arrow shows as the message is pulled; let go past it, Reply (ReplyDraft.swipe). The list still scrolls.
+@available(iOS 18, *)
+private struct ReplyPan: UIGestureRecognizerRepresentable {
+    let changed: (CGSize) -> Void
+    let finished: (CGSize) -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let pan = gesture as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: nil)
+            return ReplyDraft.isReplyDirection(dx: velocity.x, dy: velocity.y)
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other.view is UIScrollView
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        pan.maximumNumberOfTouches = 1
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let d = pan.translation(in: nil)
+        let size = CGSize(width: d.x, height: d.y)
+        switch pan.state {
+        case .began, .changed: changed(size)
+        case .ended: finished(size)
+        case .cancelled, .failed: finished(.zero)
+        default: break
+        }
+    }
+}
+
 struct DReplySwipe: ViewModifier {
     let ref: DReplyRef?
     let reply: (DReplyRef) -> Void
     @State private var pull: CGFloat = 0
     func body(content: Content) -> some View {
-        content.offset(x: pull).overlay(alignment: .leading) {
+        let row = content.offset(x: pull).overlay(alignment: .leading) {
             if pull > 0 { Image(systemName: "arrowshape.turn.up.left").font(.system(size: 14)).foregroundStyle(pull >= 60 ? BackplaneDesign.accent : BackplaneDesign.faint).opacity(min(1, pull / 60)).offset(x: pull / 2 - 14) }
         }
-        .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { g in
-            guard ref != nil, g.translation.width > 0, abs(g.translation.height) < g.translation.width / 2 else { if pull != 0 { pull = 0 }; return }
-            pull = min(80, g.translation.width)
-        }.onEnded { g in
-            if let r = ref, ReplyDraft.swipe(dx: g.translation.width, dy: g.translation.height) { UIImpactFeedbackGenerator(style: .light).impactOccurred(); reply(r) }
-            withAnimation(.easeOut(duration: 0.15)) { pull = 0 }
-        })
+        // Reject vertical drags before recognition. Filtering in onChanged
+        // is too late when the first touch sample already exceeds 20 points.
+        if ref == nil {
+            row
+        } else if #available(iOS 18, *) {
+            row.gesture(ReplyPan(changed: changed, finished: finished))
+        } else {
+            row.simultaneousGesture(DragGesture(minimumDistance: 20)
+                .onChanged { changed($0.translation) }.onEnded { finished($0.translation) })
+        }
+    }
+
+    private func changed(_ d: CGSize) {
+        pull = ReplyDraft.isReplyDirection(dx: d.width, dy: d.height) ? min(80, d.width) : 0
+    }
+
+    private func finished(_ d: CGSize) {
+        if let r = ref, ReplyDraft.swipe(dx: d.width, dy: d.height) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            reply(r)
+        }
+        withAnimation(.easeOut(duration: 0.15)) { pull = 0 }
     }
 }
 

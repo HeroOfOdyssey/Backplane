@@ -29,5 +29,6 @@ enum ReplyDraft {
     /// The chip a sent reply shows until the hub's entry replaces it.
     static func chip(_ r: DReplyRef) -> (id: String, quote: String) { (r.id, firstLine(r.text)) }
     /// A swipe right far enough, and more right than down, is a Reply.
-    static func swipe(dx: Double, dy: Double) -> Bool { dx >= 60 && abs(dy) < dx / 2 }
+    static func isReplyDirection(dx: Double, dy: Double) -> Bool { dx > 0 && abs(dy) < dx / 2 }
+    static func swipe(dx: Double, dy: Double) -> Bool { dx >= 60 && isReplyDirection(dx: dx, dy: dy) }
 }
