@@ -115,6 +115,7 @@ ios.ago.d	{n}d	{n}日	{n}d
 ios.mic.off	Microphone access is off for Backplane. Turn it on in Settings, then press the mic again.	Backplaneのマイクへのアクセスがオフです。設定でオンにしてから、もう一度マイクを押してください。	El acceso al micrófono está desactivado para Backplane. Actívalo en Ajustes y pulsa el micrófono de nuevo.
 ios.mic.failed	The microphone could not start.	マイクを開始できませんでした。	El micrófono no pudo iniciar.
 ios.link.update	Update the hub to open this link.	このリンクを開くにはハブを更新してください。	Actualiza el hub para abrir este enlace.
+ios.link.failure	Unable to open link	リンクを開けませんでした	No se pudo abrir el enlace
 ios.link.nothere	That link does not open here.	このリンクはここでは開けません。	Ese enlace no se abre aquí.
 ios.hub.notconnected	Not connected to the hub.	ハブに接続していません。	Sin conexión al hub.
 ios.preview.none	No preview for this file ({size}).	このファイルはプレビューできません（{size}）。	Sin vista previa para este archivo ({size}).

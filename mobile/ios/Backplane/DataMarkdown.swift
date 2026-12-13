@@ -360,9 +360,15 @@ func dMdLayout(_ text: String, images: [String]) -> ReplyImages.Layout {
     DataClient.shared.lastLink = url.absoluteString
     #endif
     switch url.scheme?.lowercased() {
-    case "http", "https", "mailto", "tel": return .systemAction
+    case "http", "https", "mailto", "tel":
+        UIApplication.shared.open(url, options: [:]) { opened in
+            if !opened { DataClient.shared.linkFailed("That link does not open here.") }
+        }
+        return .handled
     case "backplane", AppIdentity.scheme.lowercased(), dPathScheme, "file": DataClient.shared.openLink(url, thread: thread); return .handled
-    default: return .discarded
+    default:
+        DataClient.shared.linkFailed("That link does not open here.")
+        return .handled
     }
 }
 
