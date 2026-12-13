@@ -2093,6 +2093,44 @@ struct DataQuickEdit: View {
     }
 }
 
+/// Self-contained HTML downloads. No hub URL, credentials, local file access,
+/// message handlers or persistent site data are exposed to the document.
+struct DOfflineExport: UIViewRepresentable {
+    let data: Data
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var loaded: Data?
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            let local = url?.scheme == "about" && url?.path == "blank"
+            decisionHandler(local && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let web = WKWebView(frame: .zero, configuration: cfg)
+        web.navigationDelegate = context.coordinator
+        web.allowsLinkPreview = false
+        return web
+    }
+    func updateUIView(_ web: WKWebView, context: Context) {
+        guard context.coordinator.loaded != data else { return }
+        context.coordinator.loaded = data
+        let policy = """
+        <!doctype html><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'">
+        """
+        web.loadHTMLString(policy + String(decoding: data, as: UTF8.self), baseURL: nil)
+    }
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        web.stopLoading()
+        web.navigationDelegate = nil
+    }
+}
+
 struct DataFilePreview: View {
     let client: DataClient
     let thread: DThread
@@ -2126,6 +2164,11 @@ struct DataFilePreview: View {
                     DPictureView(image: dec.image, animated: dec.animated, contentMode: .fit).padding(8).accessibilityIdentifier("data.preview.image")
                 }
                 else if ext(path) == "pdf" { DataPDFView(data: d).accessibilityIdentifier("data.preview.pdf") }
+                // Keep editable HTML and line links in the source viewer. Larger reports
+                // would otherwise only display the unsupported-preview message.
+                else if ["html", "htm"].contains(ext(path)), d.count >= 200_000, d.count <= 8_000_000, !d.contains(0) {
+                    DOfflineExport(data: d).accessibilityIdentifier("data.preview.html")
+                }
                 else if d.count < 200_000, !d.contains(0) {
                     let t = String(decoding: d, as: UTF8.self)
                     if line > 0 { DataLinedText(text: t, line: line).accessibilityIdentifier("data.preview.text") }
