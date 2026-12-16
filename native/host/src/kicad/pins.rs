@@ -181,6 +181,17 @@ pub fn start(hub: &Arc<Hub>) {
     // after a read that failed (offline at start), the next comes in NUDGE seconds, not six hours
     tokio::spawn(async move { loop { let ok = refresh(&h).await; tokio::time::sleep(std::time::Duration::from_secs(if ok { EVERY } else { NUDGE })).await } });
 }
+/// Coalesce the hourly check with startup, offline retries and editor nudges.
+/// A refresh already in flight will run the upgrade with its verified pin.
+pub async fn check_for_upgrade(hub: &Arc<Hub>) {
+    let last = STATE.lock().unwrap().last_try;
+    let now = now_s();
+    if on() && (now < last || now - last >= NUDGE) {
+        refresh(hub).await;
+    } else if !BUSY.load(Ordering::SeqCst) {
+        install::upgrade(hub).await;
+    }
+}
 /// An editor opening at Edit, where the update row is: read the feed again unless it was read in the last NUDGE seconds.
 pub fn nudge(hub: &Arc<Hub>) {
     if !on() || now_s().saturating_sub(STATE.lock().unwrap().last_try) < NUDGE { return }
@@ -220,11 +231,12 @@ pub async fn refresh(hub: &Arc<Hub>) -> bool {
         Ok((changed, w)) => { eprintln!("kicad: pins: {w}"); if changed { super::ipc::publish_cad(hub).await; hub.bump_views(); } }
         Err(e) => eprintln!("kicad: pins: {e}"),
     }
+    if crate::update::bundles::enabled(hub).await { install::upgrade(hub).await; }
     BUSY.store(false, Ordering::SeqCst);
     read
 }
 fn write_cache(d: &Path, raw: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(d)?; let t = d.join("pins.json.new"); std::fs::write(&t, raw)?; std::fs::rename(&t, d.join("pins.json"))
+    std::fs::create_dir_all(d)?; let t = d.join("pins.json.new"); std::fs::write(&t, raw)?; crate::plat::fs::rename(&t, d.join("pins.json"))
 }
 
 #[cfg(test)]

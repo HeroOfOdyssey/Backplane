@@ -1165,6 +1165,9 @@ fn rt_note_session(s: &Session) {
         super::remote_embed::on_session_stopped(&s.pro);
     }
 }
+pub(super) fn any_session_live() -> bool {
+    rt().lock().unwrap().entries.values().any(|e| e.session.as_ref().is_some_and(|s| matches!(s.session, "live" | "starting")))
+}
 /// Whether an embedded KiCad session for `pro` is currently starting or live.
 pub fn is_session_live(pro: &str) -> bool {
     let r = rt().lock().unwrap();
@@ -2220,15 +2223,66 @@ fn live_pids() -> &'static Mutex<std::collections::HashSet<u32>> {
     P.get_or_init(Default::default)
 }
 
-/// End every KiCad session this hub spawned when the hub itself exits on a signal.
+/// Whether `pid` is a KiCad this hub spawned whose exit has not been reaped yet (its pid cannot name another process until then).
+fn spawned_unreaped(pid: u32) -> bool { live_pids().lock().unwrap_or_else(|e| e.into_inner()).contains(&pid) }
+/// Whether the KILL that follows a TERM after its grace may still be sent: a pid tracked at the TERM (`tracked`) and reaped since
+/// (`still_tracked` false) is free for the system to hand to another program, and is never signalled again.
+pub fn delayed_kill_allowed(tracked: bool, still_tracked: bool) -> bool { !tracked || still_tracked }
+/// Whether a KiCad just spawned for generation `gen` has no session to belong to: the project's session is gone, at another generation, or
+/// no longer starting (closed, restarted, retried or failed while the launch waited before its spawn). Such a KiCad is ended at once.
+pub fn spawn_orphaned(s: Option<&Session>, gen: u64) -> bool { !s.is_some_and(|s| s.gen == gen && s.state == "starting") }
+
+/// How long the hub's exit lets its KiCads end on TERM before KILL: KiCad's own exit (its lock files removed, its settings written) takes
+/// a moment, and a KILL in the same instant as the TERM left every project's `~*.lck` behind for the next start to sweep.
+pub const EXIT_GRACE: Duration = Duration::from_millis(1500);
+/// End every KiCad session this hub spawned when the hub itself exits on a signal: TERM to all at once, up to `EXIT_GRACE` for them to
+/// go (returning as soon as they have), then KILL to what is left.
 pub fn shutdown_all() {
     let pids: Vec<u32> = live_pids().lock().map_or_else(|e| e.into_inner().drain().collect(), |mut g| g.drain().collect());
-    for pid in pids {
-        crate::agents::proc::unwatch_group(pid);
-        crate::plat::proc::kill_group(pid, crate::plat::proc::TERM);
-        crate::plat::proc::kill_group(pid, crate::plat::proc::KILL);
-        crate::plat::proc::kill(pid, crate::plat::proc::KILL);
+    if pids.is_empty() { return }
+    let killed = end_kicads(&pids, EXIT_GRACE);
+    // Removed from the out-of-process reaper only AFTER termination finishes so a SIGKILL to the hub mid-grace still reaps stragglers.
+    for &pid in &pids { crate::agents::proc::unwatch_group(pid); }
+    eprintln!("kicad embed: shutdown ended {} KiCad(s) ({killed} needed SIGKILL)", pids.len());
+}
+/// Whether a KiCad pid has exited after TERM: on Unix, an exited-but-unreaped direct child is a zombie whose pgid still answers
+/// `kill(-p, 0)`, so poll non-reapingly with `WNOWAIT` (keeping its pid/pgid reserved) before falling back to `group_alive`.
+fn kicad_gone(pid: u32) -> bool {
+    #[cfg(unix)]
+    match crate::plat::proc::poll_child_nowait(pid) {
+        crate::plat::proc::ChildWait::Running => false,
+        crate::plat::proc::ChildWait::Exited => true,
+        crate::plat::proc::ChildWait::NotChild => !crate::plat::proc::group_alive(pid),
     }
+    #[cfg(not(unix))]
+    { !crate::plat::proc::group_alive(pid) }
+}
+/// TERM to each KiCad's group, up to `grace` for all to go, KILL to the rest; returns how many needed the KILL.
+fn end_kicads(pids: &[u32], grace: Duration) -> usize {
+    use crate::plat::proc::{kill, kill_group, KILL, TERM};
+    let pids: Vec<u32> = pids.iter().copied().filter(|&p| p > 1).collect();
+    if pids.is_empty() { return 0 }
+    for &p in &pids { kill_group(p, TERM); kill(p, TERM); }
+    let end = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < end && !pids.iter().all(|&p| kicad_gone(p)) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut killed = 0;
+    for &p in &pids {
+        if !kicad_gone(p) {
+            killed += 1;
+            kill_group(p, KILL);
+            kill(p, KILL);
+        } else {
+            // Leader exited cleanly as an unreaped zombie: sweep any straggler sub-child in its process group while the zombie still
+            // pins pid/pgid (cannot hit a recycled pid, and leaves the zombie's own exit status intact).
+            #[cfg(unix)]
+            if crate::plat::proc::poll_child_nowait(p) == crate::plat::proc::ChildWait::Exited {
+                let _ = kill_group(p, KILL);
+            }
+        }
+    }
+    killed
 }
 
 #[derive(Clone, Debug)]
@@ -2311,6 +2365,7 @@ fn discover_desc(home: &Path, env: &Env) -> (String, bool) {
                 let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
                 dirs.sort(); dirs.reverse();
                 for d in dirs {
+                    if !crate::update::bundles::visible(&d) { continue }
                     let cand = d.join("share/backplane/api.desc");
                     if cand.is_file() { return (cand.to_string_lossy().into(), false) }
                 }
@@ -2658,14 +2713,20 @@ impl Actor {
 
     fn kill_pid(pid: u32) {
         if pid == 0 { return }
+        // a KiCad this hub spawned is in live_pids until its exit is reaped; one that is not there at the TERM (a test's stand-in) is
+        // never fenced below
+        let tracked = spawned_unreaped(pid);
         if !crate::plat::proc::kill_group(pid, crate::plat::proc::TERM) {
             let _ = crate::plat::proc::kill(pid, crate::plat::proc::TERM);
         }
         tokio::spawn(async move {
             for _ in 0..15 {
-                if !crate::plat::proc::alive(pid) { return }
+                if !delayed_kill_allowed(tracked, spawned_unreaped(pid)) || !crate::plat::proc::alive(pid) { return }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // reaped meanwhile (its watcher ended what was left of its group): a process alive under this pid now is another program
+            // the system gave the number to, never this hub's to kill
+            if !delayed_kill_allowed(tracked, spawned_unreaped(pid)) { eprintln!("kicad embed: pid {pid} was reaped before its kill was due: the pid is not signalled again"); return }
             if !crate::plat::proc::kill_group(pid, crate::plat::proc::KILL) {
                 let _ = crate::plat::proc::kill(pid, crate::plat::proc::KILL);
             }
@@ -3621,7 +3682,14 @@ impl Actor {
                 if let Some(tx) = self.pend.remove(&id) { let _ = tx.send(o); }
             }
             Msg::Spawned { pro, gen, pid } => {
-                if let Some(s) = self.sessions.get_mut(&pro).filter(|s| s.gen == gen && s.state == "starting") {
+                if spawn_orphaned(self.sessions.get(&pro), gen) {
+                    // the start this KiCad was spawned for is over (closed, restarted, retried or failed while the launch still waited on
+                    // the headless KiCad, a lock or the geometry guard): no session will ever name this pid, so nothing else would end it.
+                    // It held the project's lock and its memory until the hub exited; ended here, as the start that replaced it expects
+                    eprintln!("kicad embed: {pro}: KiCad pid {pid} was spawned for generation {gen}, which is over (now {}): ended, never left running unowned",
+                        self.sessions.get(&pro).map_or("no session".to_string(), |s| format!("generation {} {}", s.gen, s.state)));
+                    Self::kill_pid(pid);
+                } else if let Some(s) = self.sessions.get_mut(&pro) {
                     *s = s.clone().spawned(pid);
                     let snap = s.clone();
                     self.publish(&snap, None);
@@ -3954,6 +4022,8 @@ impl Actor {
                 if windows_lost { s.container = 0; s.reason = "KiCad lost its window and is starting again to offer back the unsaved changes".into(); }
                 let snap = s.clone();
                 self.cleanup_session_sockets(&old);
+                // Only this generation has exited. A pending or refused Close still owns its conflicts.
+                super::reload::clear_project(&pro);
                 if reply.is_none() && !windows_lost && old.mode == "fork" && !old.version.is_empty() && !self.sessions.values().any(|o| o.is_live()) {
                     let epoch = super::geomguard::epoch();
                     let (v, h) = (old.version.clone(), self.hub.cfg.home.clone());
@@ -6887,6 +6957,95 @@ mod tests {
     fn seq_session(pid: u32) -> Session {
         let fr = Frame { kind: "PCB".into(), doc: "/p/a.kicad_pcb".into(), title: String::new(), modified: false, shown: true, realized: true, xid: 1, min_w: 0, min_h: 0 };
         let mut s = Session::new("/p/a.kicad_pro", "/p", "fork", "PCB", 3, 0).ready("/no/sock", "", 0).spawned(pid); s.frames = vec![fr]; s
+    }
+    #[tokio::test] async fn only_the_current_session_exit_clears_reload_conflicts() {
+        use super::super::reload;
+        let (mut a, home) = test_actor().await;
+        let pro = home.join("board.kicad_pro").to_string_lossy().into_owned();
+        let mut s = Session::new(&pro, "", "fork", "PCB", 3, 0).ready("", "", 0);
+        assert!(s.close_sent("closeAsked"));
+        a.sessions.insert(pro.clone(), s);
+        reload::on_event(&pro, &json!({"type":"ET_RELOAD_CONFLICT", "detail":"board.kicad_pcb"}));
+        let exit = |gen| Msg::ChildExited { pro: pro.clone(), gen, pid: 0, code: 0, how: String::new(), tail: String::new(), reply: None };
+        a.handle(exit(2));
+        assert!(reload::pending_for_test(&pro).conflicts.contains("board.kicad_pcb"));
+        a.handle(exit(3));
+        assert_eq!(reload::pending_for_test(&pro), reload::Pending::default());
+    }
+    /// A launch waits (the headless KiCad's handover, a lock, the geometry guard) before it spawns: a KiCad spawned for a start that ended
+    /// meanwhile belongs to no session and was left running until the hub exited. It is ended when its spawn is reported.
+    #[tokio::test] async fn a_kicad_spawned_for_a_start_that_is_over_is_ended_not_left_unowned() {
+        let gone = |c: &mut SleepChild| { let t = std::time::Instant::now(); loop {
+            if c.0.as_mut().unwrap().try_wait().ok().flatten().is_some() { return true }
+            if t.elapsed() > Duration::from_secs(5) { return false }
+            std::thread::sleep(Duration::from_millis(20)); } };
+        let starting = |gen: u64| Session::new("/p/a.kicad_pro", "/p", "fork", "PCB", gen, 0);
+        assert!(starting(3).state == "starting" && starting(3).pid == 0);
+        // the start it was spawned for: taken as the session's KiCad, and left alone
+        let mut mine = sleep_child();
+        let (mut a, _h) = test_actor().await;
+        a.sessions.insert("/p/a.kicad_pro".into(), starting(3));
+        a.handle(Msg::Spawned { pro: "/p/a.kicad_pro".into(), gen: 3, pid: mine.id() });
+        assert_eq!(a.sessions["/p/a.kicad_pro"].pid, mine.id());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(mine.0.as_mut().unwrap().try_wait().unwrap().is_none(), "the current start's KiCad runs on");
+        // restarted meanwhile (another generation), closed meanwhile (same generation, stopped), and its session gone altogether
+        for case in ["another generation", "stopped", "no session"] {
+            let mut stale = sleep_child();
+            let (mut a, _h) = test_actor().await;
+            match case {
+                "another generation" => { a.sessions.insert("/p/a.kicad_pro".into(), starting(4)); }
+                "stopped" => { a.sessions.insert("/p/a.kicad_pro".into(), starting(3).stopped("closeAsked")); }
+                _ => {}
+            }
+            a.handle(Msg::Spawned { pro: "/p/a.kicad_pro".into(), gen: 3, pid: stale.id() });
+            assert!(a.sessions.get("/p/a.kicad_pro").is_none_or(|s| s.pid == 0 && s.last_pid == 0), "{case}: never the session's KiCad");
+            assert!(gone(&mut stale), "{case}: the unowned KiCad is ended");
+        }
+        mine.stop();
+        assert!(!spawn_orphaned(Some(&starting(3)), 3) && spawn_orphaned(Some(&starting(4)), 3) && spawn_orphaned(None, 3));
+        assert!(spawn_orphaned(Some(&starting(3).ready("/s", "", 0)), 3), "a session ready already has its KiCad: a second spawn for it is not its");
+    }
+    /// The KILL after a TERM's grace is never sent to a pid reaped meanwhile: the number may be another program's by then.
+    #[test] fn a_pid_reaped_during_the_term_grace_is_never_killed_later() {
+        assert!(delayed_kill_allowed(true, true), "spawned by the hub and still not reaped: its KILL goes");
+        assert!(!delayed_kill_allowed(true, false), "reaped meanwhile: the pid is not this hub's any more");
+        assert!(delayed_kill_allowed(false, false), "never tracked (a stand-in): as before");
+    }
+    /// The hub's exit lets a KiCad finish its own exit on TERM (a KILL in the same instant cut it off, its lock files left behind), and
+    /// still ends one that ignores TERM once the grace is over.
+    #[cfg(unix)]
+    #[test] fn the_hubs_exit_gives_kicad_its_term_grace_and_kills_only_what_stays() {
+        let dir = crate::plat::tmp::dir("ke-exit-grace");
+        let group = |script: &str| { let mut c = std::process::Command::new("sh"); c.arg("-c").arg(script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); crate::plat::proc::own_group(&mut c); c.spawn().unwrap() };
+        let ready = |f: &Path| { let t = std::time::Instant::now(); while !f.exists() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(10)); } assert!(f.exists(), "the stand-in started"); };
+        // ends itself 300 ms after the TERM, leaving a mark that it did (KiCad removing its locks), while a TERM-deaf sub-child stays in its group
+        let (up, sub_up, sub_pid_file, mark) = (dir.join("up1"), dir.join("sub_up"), dir.join("sub_pid"), dir.join("clean-exit"));
+        let mut polite = group(&format!(
+            "(trap '' TERM; : > {}; exec sleep 30) & printf '%s' \"$!\" > {}; trap 'sleep 0.3; : > {}; exit 0' TERM; : > {}; while :; do sleep 0.05; done",
+            sub_up.display(), sub_pid_file.display(), mark.display(), up.display()
+        ));
+        ready(&up);
+        ready(&sub_up);
+        let sub_pid: u32 = std::fs::read_to_string(&sub_pid_file).unwrap().trim().parse().unwrap();
+        assert!(crate::plat::proc::alive(sub_pid), "sub-child started");
+        let t = std::time::Instant::now();
+        assert_eq!(end_kicads(&[polite.id()], Duration::from_secs(5)), 0, "it went on the TERM: no KILL");
+        assert!(mark.exists(), "its own exit ran to its end");
+        assert!(t.elapsed() < Duration::from_secs(4), "returned when it had gone (even while unreaped), not after the whole grace: {:?}", t.elapsed());
+        assert!(polite.wait().unwrap().success(), "polite child kept its clean exit status and was not reaped out from under Child");
+        let t_sub = std::time::Instant::now();
+        while crate::plat::proc::alive(sub_pid) && t_sub.elapsed() < Duration::from_secs(3) { std::thread::sleep(Duration::from_millis(20)); }
+        assert!(!crate::plat::proc::alive(sub_pid), "TERM-deaf sub-child in polite's process group was swept");
+        // ignores the TERM: killed when the grace is over
+        let up2 = dir.join("up2");
+        let mut deaf = group(&format!("trap '' TERM; : > {}; while :; do sleep 0.05; done", up2.display()));
+        ready(&up2);
+        assert_eq!(end_kicads(&[deaf.id()], Duration::from_millis(300)), 1, "still there after the grace: killed");
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(deaf.wait().unwrap().signal(), Some(9));
+        // 0 and 1 are never signalled
+        assert_eq!(end_kicads(&[0, 1], Duration::from_millis(50)), 0);
     }
     #[tokio::test] async fn kicads_own_quit_during_a_pending_close_is_not_undone_by_the_failed_close() {
         let mut child = sleep_child(); let pid = child.id();

@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Pinned `solidcraft-web` release asset from `tangency-labs/solidcraft` v0.56.0.
+/// Pinned `solidcraft-web` release asset from `tangency-labs/solidcraft` v0.64.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebPin {
     pub version: &'static str,
@@ -28,13 +28,13 @@ pub struct WebPin {
 
 pub const WEB_PIN: WebPin = WebPin {
     version: runtime::VERSION,
-    asset: "solidcraft-web-0.56.0.zip",
-    root: "solidcraft-web-0.56.0",
-    sha256: "58823554e1df0fa5a3abadc6e9b329b48821259a688b5b149b8b648f1d727242",
-    size: 95_209_131,
+    asset: "solidcraft-web-0.64.0.zip",
+    root: "solidcraft-web-0.64.0",
+    sha256: "bc4d073736ed448d3a3ff8fd1316cdfcf9010a344756d82b77327a1a8480e26a",
+    size: 108_226_609,
 };
 
-/// Unpacked bundle cap (the 0.56.0 bundle unpacks well under 768 MiB).
+/// Unpacked bundle cap (the 0.64.0 bundle unpacks well under 768 MiB).
 pub const WEB_UNZIP_CAP: u64 = 768 << 20;
 
 /// Where managed web bundles live: `<home>/solidcraft/web` (or `%LOCALAPPDATA%\Backplane\solidcraft\web` on Windows).
@@ -133,6 +133,18 @@ pub fn discover_assets(dir: &Path) -> Option<(String, String, String)> {
 pub(crate) fn test_over() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
     static OVER: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
     OVER.get_or_init(Default::default)
+}
+
+fn serving() -> &'static Mutex<HashMap<PathBuf, WebBundle>> {
+    static SERVING: OnceLock<Mutex<HashMap<PathBuf, WebBundle>>> = OnceLock::new();
+    SERVING.get_or_init(Default::default)
+}
+fn serving_bundle(home: &Path) -> Option<WebBundle> {
+    let mut serving = serving().lock().unwrap();
+    if let Some(bundle) = serving.get(home) { return Some(bundle.clone()) }
+    let bundle = find(home)?;
+    serving.insert(home.to_owned(), bundle.clone());
+    Some(bundle)
 }
 
 /// Resolves an installed `solidcraft-web` bundle for `home` (`BACKPLANE_SOLIDCRAFT_WEB`, then `<web_parent>/<version>`).
@@ -353,6 +365,7 @@ pub async fn fetch(
     mut say: impl FnMut(&str, u64, u64),
 ) -> Result<PathBuf, String> {
     check_pin(p)?;
+    let _lock = crate::update::bundles::lock(parent)?;
     let t = ki::tools().map_err(sc)?;
     std::fs::create_dir_all(parent.join(".partial"))
         .map_err(|e| format!("Could not make {}: {e}", parent.display()))?;
@@ -457,6 +470,7 @@ async fn say_install(hub: &Arc<Hub>, running_now: bool, state: &str, note: &str,
     )
     .await;
     publish(hub).await;
+    hub.bump_views();
 }
 
 pub async fn install(hub: &Arc<Hub>, consent: bool) -> Result<Value, String> {
@@ -530,7 +544,10 @@ pub async fn install(hub: &Arc<Hub>, consent: bool) -> Result<Value, String> {
                     })
                     .await;
                 }
-                say_install(&hub2, false, "done", "", WEB_PIN.size, WEB_PIN.size).await;
+                let note = if serving().lock().unwrap().get(&hub2.cfg.home).is_some_and(|b| b.dir != dir) {
+                    "Verified. Available after Backplane restarts"
+                } else { "" };
+                say_install(&hub2, false, "done", note, WEB_PIN.size, WEB_PIN.size).await;
             }
             Err(why) => {
                 eprintln!("solidcraft-web: install failed: {why}");
@@ -565,7 +582,8 @@ fn html_escape(s: &str) -> String {
         .collect()
 }
 
-/// Self-hosted HTML shell for `solidcraft-web`: zero `solidcraft.io` calls, no upstream `sw.js`, no inline script.
+/// Self-hosted HTML shell for `solidcraft-web`: zero `solidcraft.io` calls, no upstream `sw.js`, no inline script. The app (0.64+)
+/// finds its own glue and wasm through the `modulepreload` and `preload` links to hand them to its Form CAD worker (`compute-worker.js`).
 pub fn render_index_html(b: &WebBundle) -> String {
     let css_link = if b.css.is_empty() {
         String::new()
@@ -584,6 +602,7 @@ pub fn render_index_html(b: &WebBundle) -> String {
         )
     };
     let js_esc = html_escape(&b.js);
+    let wasm_esc = html_escape(&b.wasm);
     format!(
         "<!DOCTYPE html>\n\
 <html lang=\"en\">\n\
@@ -598,6 +617,7 @@ pub fn render_index_html(b: &WebBundle) -> String {
     #solidcraft_canvas {{ width: 100%; height: 100%; display: block; touch-action: none; }}\n\
   </style>\n\
   <link rel=\"modulepreload\" href=\"./{js_esc}\">\n\
+  <link rel=\"preload\" href=\"./{wasm_esc}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">\n\
 {worker_meta}\
 </head>\n\
 <body>\n\
@@ -1515,7 +1535,9 @@ pub async fn serve_asset_with<W: AsyncWrite + Unpin>(
         return w.flush().await;
     }
     let home = hub.cfg.home.clone();
-    let Some(bundle) = tokio::task::spawn_blocking(move || find(&home))
+    // The page requests its hashed JS, worker and WASM separately. Once a
+    // page has been served keep its asset tree stable until hub restart.
+    let Some(bundle) = tokio::task::spawn_blocking(move || serving_bundle(&home))
         .await
         .ok()
         .flatten()
@@ -1840,19 +1862,14 @@ impl RpcHandler for WebRpc {
 pub fn start(hub: &Arc<Hub>) {
     hub.register_rpc(Arc::new(WebRpc));
     let hub = hub.clone();
-    tokio::spawn(async move {
-        publish(&hub).await;
-        if !cfg!(test) && !crate::copy::on() && std::env::var_os("BACKPLANE_NO_AUTO_UPGRADE").is_none() {
-            let h = hub.cfg.home.clone();
-            let old = tokio::task::spawn_blocking(move || {
-                find(&h).filter(|b| needs_upgrade(Some(b), WEB_PIN.version)).map(|b| b.version)
-            }).await.ok().flatten();
-            if let Some(v) = old {
-                eprintln!("solidcraft-web: upgrading managed bundle {v} -> {}", WEB_PIN.version);
-                let _ = install(&hub, true).await;
-            }
-        }
-    });
+    tokio::spawn(async move { publish(&hub).await; });
+}
+
+pub(crate) async fn upgrade(hub: &Arc<Hub>) {
+    let home = hub.cfg.home.clone();
+    if running(&home) || std::env::var_os("BACKPLANE_SOLIDCRAFT_WEB").is_some_and(|v| !v.is_empty()) { return }
+    let old = tokio::task::spawn_blocking(move || needs_upgrade(find(&home).as_ref(), WEB_PIN.version)).await;
+    if matches!(old, Ok(true)) { let _ = install(hub, true).await; }
 }
 
 #[cfg(test)]
@@ -1871,11 +1888,23 @@ mod tests {
     }
 
     #[test]
+    fn an_open_page_keeps_its_own_asset_tree() {
+        let home = crate::plat::tmp::dir("web-session");
+        let base = web_parent(&home);
+        make_bundle(&base.join("0.9.0"));
+        let original = serving_bundle(&home).unwrap();
+        make_bundle(&base.join(WEB_PIN.version));
+        assert_eq!(find(&home).unwrap().version, WEB_PIN.version);
+        assert_eq!(serving_bundle(&home).unwrap(), original);
+        assert_eq!(original.version, "0.9.0");
+    }
+
+    #[test]
     fn pin_and_refusals_and_discovery() {
         check_pin(&WEB_PIN).unwrap();
         let bad = WebPin { sha256: "xyz", ..WEB_PIN.clone() };
         assert!(check_pin(&bad).is_err());
-        let bad2 = WebPin { asset: "../x-0.56.0.zip", ..WEB_PIN.clone() };
+        let bad2 = WebPin { asset: "../x-0.64.0.zip", ..WEB_PIN.clone() };
         assert!(check_pin(&bad2).is_err());
         assert!(refusal(false, false, false, false).unwrap().contains("consent"));
         assert!(refusal(true, true, false, false).unwrap().contains("already being"));
@@ -1907,7 +1936,7 @@ mod tests {
         let found = find(&home).unwrap();
         assert_eq!(
             (found.source, found.version.as_str(), found.js.as_str(), found.wasm.as_str(), found.worker.as_str()),
-            ("managed", "0.56.0", "solidcraft-web-abc123.js", "solidcraft-web-abc123_bg.wasm", "workers/c0683560cb48ff374ffb63ed8fd299e9f564acf5659db19c2c5edc9469457cc0/solidcraft-compute-worker_loader.js")
+            ("managed", "0.64.0", "solidcraft-web-abc123.js", "solidcraft-web-abc123_bg.wasm", "workers/c0683560cb48ff374ffb63ed8fd299e9f564acf5659db19c2c5edc9469457cc0/solidcraft-compute-worker_loader.js")
         );
         assert!(!needs_upgrade(Some(&found), WEB_PIN.version));
         let older = WebBundle { version: "0.50.0".into(), ..found.clone() };
@@ -1929,7 +1958,7 @@ mod tests {
     fn self_hosted_html_and_boot_have_zero_external_calls() {
         let mut b = WebBundle {
             dir: PathBuf::from("/tmp/none"),
-            version: "0.56.0".into(),
+            version: "0.64.0".into(),
             source: "managed",
             js: "solidcraft-web-abc123.js".into(),
             wasm: "solidcraft-web-abc123_bg.wasm".into(),
@@ -1938,6 +1967,7 @@ mod tests {
         };
         let html_no_worker = render_index_html(&b);
         assert!(!html_no_worker.contains("solidcraft-compute-worker"));
+        assert!(html_no_worker.contains("<link rel=\"preload\" href=\"./solidcraft-web-abc123_bg.wasm\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">"), "the app finds its wasm for the Form CAD worker");
         b.worker = "workers/c0683560cb48ff374ffb63ed8fd299e9f564acf5659db19c2c5edc9469457cc0/solidcraft-compute-worker_loader.js".into();
         let html = render_index_html(&b);
         let boot = render_boot_js(&b);

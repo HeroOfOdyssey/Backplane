@@ -6,7 +6,7 @@ use crate::i18n::{tr, trs};
 use gpui::{actions, prelude::*, *};
 use serde_json::Value;
 
-actions!(keys, [NewThread, NewChat, OpenDiff, OpenFiles, StopTurn, ModelPicker, PrevThread, NextThread, GoBack, GoForward, UberChat, AlwaysOn, SettleThread, FocusComposer, CycleLayers, PerfOverlay,
+actions!(keys, [NewThread, NewChat, OpenDiff, OpenFiles, StopTurn, ModelPicker, PrevThread, NextThread, GoBack, GoForward, UberChat, AlwaysOn, SettleThread, StreamerToggle, FocusComposer, CycleLayers, PerfOverlay,
     AccountMenu, Account1, Account2, Account3, Account4, Account5, Account6, Account7, Account8, Account9,
     PickUp, PickDown, PickLeft, PickRight, PickTab, PickBackTab, PickEnter, MenuUp, MenuDown, MenuHome, MenuEnd, MenuEnter,
     Project1, Project2, Project3, Project4, Project5, Project6, Project7, Project8, Project9,
@@ -36,8 +36,8 @@ actions!(keys, [NewThread, NewChat, OpenDiff, OpenFiles, StopTurn, ModelPicker, 
 /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ const NOT_SHELL: &str = "!Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage";
 /// Where F2 renames the open thread: no small text field, no shell, no web page has the keyboard. The message box may: it keeps the keyboard
 /// nearly always (a click on the timeline leaves it there) and F2 types nothing in it.
-/// Where Ctrl+=/-/0 change the text size: as `NOT_SHELL`, and not over a picture's lightbox (its own zoom, images.rs).
-/* i18n-ok: key contexts */ const ZOOM: &str = "!Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage && !Lightbox";
+/// Where Ctrl+=/-/0 change the text size: as `NOT_SHELL`, and not over a picture's lightbox (images.rs) or Files image preview (filesui/picture.rs).
+/* i18n-ok: key contexts */ const ZOOM: &str = "!Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage && !Lightbox && !FileImagePreview";
 /* i18n-ok: key contexts */ const NO_FIELD: &str = "!TextInput && !PickInput && !FindInput && !AskInput && !ImpInput && !Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage";
 /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ const NOT_FIELD: &str = "!TextInput && !PickInput && !FindInput && !AskInput && !ImpInput && !Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage";
 /// The open model menu has its keys wherever the keyboard is: the window says `Picker` while it is open, and these bind at the depth of each text field, after the field's own keys, so they come first.
@@ -89,6 +89,7 @@ pub const TABLE: &[Entry] = &[
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("always", "Always-on dictation: listen or mute", "Window", "secondary-shift-m", Rebind),
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("new", "New thread", "Timeline", "secondary-n", Rebind),
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("new-chat", "New chat (no project)", "Sidebar", "secondary-shift-n", Rebind),
+    /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("streamer", "Streamer mode", "Privacy", "secondary-alt-shift-s", Rebind),
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("settle", "Settle or unsettle the thread", "Timeline", "secondary-shift-s", Rebind),
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("rename", "Rename the open thread", "Sidebar", "f2", Fixed),
     /* i18n-ok: key contexts, and the table's words are drawn by Settings through trs */ e("stop", "Stop the running turn", "Timeline", "ctrl-.", Rebind),
@@ -222,6 +223,14 @@ pub fn bindings(l: &Local) -> Vec<KeyBinding> {
     v.extend(crate::screens::composer::bindings());
     v.extend(crate::screens::improvements::bindings());
     v.extend(crate::screens::images::bindings());
+    /* i18n-ok: key names and a key context */ const FILE_IMG: Option<&str> = Some("FileImagePreview");
+    /* i18n-ok: key names and a key context */ v.extend([
+        KeyBinding::new("secondary-=", crate::screens::images::ZoomIn, FILE_IMG),
+        KeyBinding::new("secondary-+", crate::screens::images::ZoomIn, FILE_IMG),
+        KeyBinding::new("secondary-shift-=", crate::screens::images::ZoomIn, FILE_IMG),
+        KeyBinding::new("secondary--", crate::screens::images::ZoomOut, FILE_IMG),
+        KeyBinding::new("secondary-0", crate::screens::images::ZoomFit, FILE_IMG),
+    ]);
     let k = |id: &str| l.key(id);
     v.extend([KeyBinding::new(&k("send"), crate::Send, Some("Composer")), KeyBinding::new("ctrl-enter", crate::Send, Some("Composer")),
         KeyBinding::new(&k("close"), crate::ClosePopup, None), KeyBinding::new("secondary-c", crate::CopySelection, Some(NOT_MAC_COMPOSER)),
@@ -271,6 +280,9 @@ pub fn bindings(l: &Local) -> Vec<KeyBinding> {
     v.extend(pad_bindings(&v, &k("close")));
     let term = term_bindings(&v, &k("term"));
     v.extend(term);
+    // Keep the privacy switch available while a shell or drawing pad owns focus.
+    // Register it after both sets of NoAction bindings so rebindings work too.
+    v.push(KeyBinding::new(&k("streamer"), StreamerToggle, None));
     v.extend(window_bindings(mac()));
     // last: a copy button's keys win over the window's Ctrl+C at the same depth, and nothing above is derived from them (pad_bindings, term_bindings)
     v.extend(crate::screens::copyable::bindings());
@@ -603,6 +615,7 @@ pub fn attach(el: Div, picker: bool, menu: bool, cx: &mut Context<Backplane>) ->
     let el = on!(el, OpenDiff, |this: &mut Backplane, _, cx: &mut Context<Backplane>| this.key_rail("diff", "", cx));
     let el = on!(el, OpenFiles, |this: &mut Backplane, _, cx: &mut Context<Backplane>| this.key_rail("view-kind", "files", cx));
     let el = on!(el, StopTurn, |this: &mut Backplane, _, cx: &mut Context<Backplane>| if has_tool(&this.data, "interrupt") { let _ = this.tx.try_send(Command::Action("interrupt".into(), String::new())); cx.notify(); });
+    let el = on!(el, StreamerToggle, |this: &mut Backplane, _, cx: &mut Context<Backplane>| this.streamer_toggle(cx));
     let el = on!(el, SettleThread, |this: &mut Backplane, _, cx: &mut Context<Backplane>| for a in ["settle", "unsettle"] { if has_tool(&this.data, a) { let _ = this.tx.try_send(Command::Action(a.into(), String::new())); cx.notify(); break } });
     let el = on!(el, ModelPicker, |this: &mut Backplane, w: &mut Window, cx: &mut Context<Backplane>| this.combo_model(w, cx));
     let el = on!(el, AccountMenu, |this: &mut Backplane, w: &mut Window, cx: &mut Context<Backplane>| this.combo_account(w, cx));
@@ -779,6 +792,7 @@ mod tests {
         assert_eq!(d("s", &["Viewer Plot"]), "keys::RailSchematic"); assert_eq!(d("3", &["Viewer Plot"]), "keys::Rail3d"); assert_eq!(d("b", &["Viewer Plot"]), "keys::RailBoard"); assert_eq!(d("f", &["Viewer Plot"]), "keys::RailFiles");
         assert_eq!(d("/", &["Viewer Plot"]), "keys::FocusComposer"); assert_eq!(d("s", &["Viewer Plot", "TextInput"]), "", "a field over the plot keeps its typing");
         assert_eq!(d("/", &["Viewer", "FilesPage"]), "", "the Files page's filter"); assert_eq!(d("/", &["Viewer", "Terminal"]), "", "the shell's");
+        assert_eq!(d("ctrl-alt-shift-s", &[]), "keys::StreamerToggle");
         assert_eq!(d("ctrl-shift-s", &[]), "keys::SettleThread");
     }
     #[test] fn ctrl_l_puts_the_keyboard_in_the_message_box_from_anywhere_but_the_shell_and_the_browser() {
@@ -837,6 +851,15 @@ mod tests {
             if mac() && k == "ctrl-c" { continue } // Cmd+C copies in the terminal on a Mac (the secondary chord is its own)
             assert_eq!(d(k, &["Terminal"]), "", "{k} must reach the shell");
         }
+    }
+    #[test] fn streamer_shortcut_survives_focused_surfaces_and_rebinding() {
+        let mut l = Local::default();
+        assert!(l.set("shortcut", "streamer\u{1f}ctrl-alt-y"));
+        for ctx in ["Composer", "Terminal", "DrawPad", "BrowserBar", "Viewer"] {
+            assert_eq!(d("ctrl-alt-shift-s", &[ctx]), "keys::StreamerToggle", "{ctx}");
+            assert_eq!(does(&l, "ctrl-alt-y", &[ctx]), "keys::StreamerToggle", "{ctx}");
+        }
+        assert_eq!(does(&l, "ctrl-alt-shift-s", &["Terminal"]), "");
     }
     #[test] fn a_rebound_terminal_key_moves_and_the_old_one_reaches_the_shell() {
         let mut l = Local::default(); assert!(l.set("shortcut", "term\u{1f}ctrl-alt-j"));
@@ -959,6 +982,9 @@ mod tests {
         }
         assert_eq!(d("ctrl-=", &["Terminal"]), ""); assert_eq!(d("ctrl-=", &["Viewer", "CefPage"]), "");
         assert_eq!(d("ctrl-=", &["Lightbox"]), "lightbox::ZoomIn", "the lightbox zooms its picture");
+        for k in ["ctrl-=", "ctrl-+", "ctrl-shift-="] { assert_eq!(d(k, &["Viewer", "FileImagePreview"]), "lightbox::ZoomIn", "Files image preview zooms its picture ({k})"); }
+        assert_eq!(d("ctrl--", &["Viewer", "FileImagePreview"]), "lightbox::ZoomOut");
+        assert_eq!(d("ctrl-0", &["Viewer", "FileImagePreview"]), "lightbox::ZoomFit");
         // the steps are the slider's: a stop of 5 at a time, kept between 80% and 160%, Ctrl+0 back to 100%
         let mut l = Local::default(); for _ in 0..30 { l.set("text", "+"); } assert_eq!(l.text_pct, crate::local::TEXT_PCT.1);
         l.set("text-reset", ""); assert_eq!(l.text_pct, 100); l.set("text", "-"); assert_eq!(l.text_pct, 95);

@@ -31,7 +31,7 @@ const HEAD: f32 = 28.;
 
 /// A screen this client holds: the panel's shells and the chat terminals' cards share them (a popped-out card is the same screen).
 /// `state` is the hub's word for it (running, done N, exited N, stopped; "" before the hub said), `focus` a card's keyboard.
-struct Screen { vt: Vt, pid: i32, used: u64, state: String, focus: Option<FocusHandle>, open: bool, home: (u16, u16), title: String }
+struct Screen { vt: Vt, pid: i32, used: u64, state: String, focus: Option<FocusHandle>, open: bool, home: (u16, u16), title: String, scroll: usize }
 /// A selection by the mouse: (absolute row, column) at each end; rows count from the top of the scrollback.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Sel { pub a: (usize, usize), pub b: (usize, usize) }
@@ -219,7 +219,15 @@ pub fn extend(origin: Sel, unit: Option<Sel>, cell: (usize, usize)) -> Sel {
     if u0 < o0 { Sel { a: o1, b: u0 } } else if u1 > o1 { Sel { a: o0, b: u1 } } else { Sel { a: o0, b: o1 } }
 }
 
-pub struct CardView<'a> { pub vt: &'a Vt, pub state: &'a str, pub focus: Option<&'a FocusHandle>, pub open: bool, pub home: (u16, u16) }
+pub struct CardView<'a> { pub vt: &'a Vt, pub state: &'a str, pub focus: Option<&'a FocusHandle>, pub open: bool, pub home: (u16, u16), pub scroll: usize }
+
+/// All text currently in a terminal screen (scrollback + active rows), trailing blank lines stripped.
+pub fn card_text(vt: &Vt) -> String {
+    let total = vt.history() + vt.rows();
+    let mut lines: Vec<String> = (0..total).map(|r| row_text(vt, r).trim_end().to_string()).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
+    lines.join("\n")
+}
 /// The rows of a screen a card shows: (first row, how many). Collapsed, the CARD_ROWS that end at the cursor or the last written row,
 /// whichever is lower (a full-screen program shows its top); expanded, all of them.
 pub fn card_window(vt: &Vt, open: bool) -> (usize, usize) {
@@ -240,13 +248,21 @@ pub fn state_word(state: &str) -> String {
 }
 /// A terminal whose program still runs (a done command's shell still takes keys).
 pub fn live(state: &str) -> bool { state.is_empty() || state == "running" || state.starts_with("done ") }
-/// A row's runs as drawn: in streamer mode the row is masked as one text (an identifier split over two colours is still found), one `*` per
+/// A row's runs as drawn: in streamer mode the row is masked as one text (an identifier split over two colours is still found), one `•` per
 /// hidden cell, and cut back into the runs by their cell counts, so nothing moves on the grid.
 pub fn shown_runs(runs: &[vt::VRun]) -> std::borrow::Cow<'_, [vt::VRun]> {
+    if !crate::streamer::is_on() { return std::borrow::Cow::Borrowed(runs) }
     let whole: String = runs.iter().map(|r| r.text.as_str()).collect();
     let Some(masked) = crate::streamer::same_width(&whole, true) else { return std::borrow::Cow::Borrowed(runs) };
+    std::borrow::Cow::Owned(masked_runs(runs, &masked))
+}
+
+fn masked_runs(runs: &[vt::VRun], masked: &str) -> Vec<vt::VRun> {
     let mut chars = masked.chars();
-    std::borrow::Cow::Owned(runs.iter().map(|r| vt::VRun { text: chars.by_ref().take(r.text.chars().count()).collect(), ..r.clone() }).collect())
+    runs.iter().map(|r| vt::VRun { text: r.text.chars().zip(chars.by_ref()).flat_map(|(raw, shown)| {
+        let cells = if shown == '•' && shown != raw { vt::width(raw as u32) as usize } else { 1 };
+        std::iter::repeat(shown).take(cells)
+    }).collect(), ..r.clone() }).collect()
 }
 
 impl Term {
@@ -267,7 +283,7 @@ impl Term {
             let Some(old) = self.screens.iter().filter(|(k, _)| *k != &self.key && !self.signin_conns.contains_key(*k)).min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
             self.screens.remove(&old);
         }
-        self.screens.insert(key.into(), Screen { vt: Vt::new(self.size.0 as usize, self.size.1 as usize), pid: 0, used: tick, state: String::new(), focus: None, open: false, home: (0, 0), title: String::new() });
+        self.screens.insert(key.into(), Screen { vt: Vt::new(self.size.0 as usize, self.size.1 as usize), pid: 0, used: tick, state: String::new(), focus: None, open: false, home: (0, 0), title: String::new(), scroll: 0 });
         true
     }
     /// A card's screen: made at the entry's size when this client holds none (True: ask the hub for a snapshot). Its keyboard is made once.
@@ -279,8 +295,15 @@ impl Term {
         if s.focus.is_none() { s.focus = Some(focus()) }
         fresh
     }
-    pub fn card(&self, key: &str) -> Option<CardView<'_>> { self.screens.get(key).map(|s| CardView { vt: &s.vt, state: &s.state, focus: s.focus.as_ref(), open: s.open, home: s.home }) }
-    pub fn card_toggle(&mut self, key: &str) { if let Some(s) = self.screens.get_mut(key) { s.open = !s.open } }
+    pub fn card(&self, key: &str) -> Option<CardView<'_>> { self.screens.get(key).map(|s| CardView { vt: &s.vt, state: &s.state, focus: s.focus.as_ref(), open: s.open, home: s.home, scroll: s.scroll.min(s.vt.history()) }) }
+    pub fn card_toggle(&mut self, key: &str) { if let Some(s) = self.screens.get_mut(key) { s.open = !s.open; if !s.open { s.scroll = 0; } } }
+    pub fn card_scroll(&mut self, key: &str, delta: i64) -> bool {
+        let Some(s) = self.screens.get_mut(key) else { return false };
+        let next = (s.scroll as i64 + delta).clamp(0, s.vt.history() as i64) as usize;
+        if next == s.scroll { return false }
+        s.scroll = next;
+        true
+    }
     pub fn card_focus(&self, key: &str) -> Option<FocusHandle> { self.screens.get(key).and_then(|s| s.focus.clone()) }
     fn card_keys(&self) -> impl Iterator<Item = (&String, &FocusHandle)> { self.screens.iter().filter_map(|(k, s)| s.focus.as_ref().map(|f| (k, f))) }
     pub fn has_card(&self, key: &str) -> bool { self.screens.get(key).map_or(false, |s| s.focus.is_some()) }
@@ -712,6 +735,19 @@ impl Backplane {
         if n == 0 { return }
         t.scroll = (t.scroll as i64 + n).clamp(0, hist as i64) as usize; cx.notify();
     }
+    /// Copy an inline terminal card's screen and scrollback text to the clipboard.
+    fn card_copy(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(cv) = self.screens.term.card(key) else { return };
+        let text = card_text(cv.vt);
+        if !text.is_empty() { cx.write_to_clipboard(ClipboardItem::new_string(text)); }
+    }
+    /// Scroll an expanded inline terminal card through its scrollback history.
+    fn card_wheel(&mut self, key: &str, e: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let lines = match e.delta { ScrollDelta::Pixels(p) => f32::from(p.y) / LINE_PX, ScrollDelta::Lines(l) => l.y * 3. };
+        let n = lines.round() as i64;
+        if n == 0 { return }
+        if self.screens.term.card_scroll(key, n) { cx.notify(); }
+    }
 }
 
 impl Backplane {
@@ -736,11 +772,13 @@ impl Backplane {
         let cw = self.screens.term.cell.0;
         let Some(cv) = self.screens.term.card(&key) else { return div().into_any_element() };
         let (top, n) = card_window(cv.vt, cv.open);
-        let lines = cv.vt.lines(0); let cur = cv.vt.cursor(); let vcols = cv.vt.cols();
+        let scroll = if cv.open { cv.scroll } else { 0 };
+        let lines = cv.vt.lines(scroll); let cur = cv.vt.cursor(); let vcols = cv.vt.cols();
         let (state, open, focus) = (cv.state.to_string(), cv.open, cv.focus.cloned());
         let name = cv.vt.title().to_string();
         let running = live(&state);
-        /* i18n-ok: names, no words */ let label = if name.is_empty() || name == title { title.clone() } else { format!("{title} · {name}") };
+        /* i18n-ok: names, no words */ let label = if crate::streamer::is_on() { crate::streamer::shown(&title) } else if name.is_empty() || name == title { title.clone() } else { format!("{title} · {name}") };
+        /* i18n-ok: a translated count */ let label = if scroll > 0 { format!("{label} · {}", tf("gpui.c.term.back", &[("n", scroll.into())])) } else { label };
         let fg = |x: u32| rgb(x);
         let mut body = div().relative().font(crate::art::mono_font()).text_size(px(FONT_PX)).line_height(px(LINE_PX)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden()
             .w(px(vcols as f32 * cw)).max_w_full().h(px(n as f32 * LINE_PX));
@@ -749,24 +787,26 @@ impl Backplane {
             for r in shown_runs(&line.runs).iter() { row = row.child(div().text_color(fg(r.fg)).when(r.bg != vt::DEFAULT_BG, |d| d.bg(fg(r.bg))).when(r.bold, |d| d.font_weight(FontWeight::BOLD)).when(r.underline, |d| d.underline()).child(r.text.clone())); }
             body = body.child(row);
         }
-        if running && cur.visible && cur.y >= top && cur.y < top + n {
+        if running && scroll == 0 && cur.visible && cur.y >= top && cur.y < top + n {
             let k = div().absolute().left(px(cur.x as f32 * cw)).top(px((cur.y - top) as f32 * LINE_PX)).w(px(cw)).h(px(LINE_PX));
             body = body.child(if focused { k.bg(rgba(0xd9dce4aa)) } else { k.border_1().border_color(rgb(0x5a6070)) });
         }
         let btn = |tag: &str, text: String| div().id(SharedString::from(format!("{tag}-{id}"))).px_1().cursor_pointer().text_color(rgb(0x8a90a0)).hover(|s| s.text_color(rgb(vt::DEFAULT_FG))).child(text);
         let state_color = if running { c("ok") } else if state == "stopped" || state == "failed to start" || state.starts_with("exited ") && state != "exited 0" { c("bad") } else { rgb(0x8a90a0).into() };
-        let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+        let (k0, k1, k2, k3, kw) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
         let head = div().h(crate::scale::tpx(26.)).px_2().flex().items_center().gap_3().border_b_1().border_color(rgb(0x2a2f3a)).text_size(crate::scale::tpx(11.))
             .child(div().flex_shrink_0().child(crate::ui::ic(light, "terminal", 12., "dim")))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(vt::DEFAULT_FG)).child(label))
             .when(focused, |d| d.child(div().whitespace_nowrap().text_color(rgb(0x8a90a0)).child(trs("Shift+Esc back to the message"))))
             .child(div().whitespace_nowrap().text_color(state_color).child(if popped { tf("gpui.c.term.inpanel", &[("state", state_word(&state).into())]) } else { state_word(&state) }))
+            .child(btn("tcopy", trs("Copy")).on_click(cx.listener(move |this, _, _, cx| { this.card_copy(&k0, cx); cx.stop_propagation(); })))
             .child(btn("tstop", if running { trs("Stop") } else { trs("Run again") }).on_click(cx.listener(move |this, _, _, cx| { this.card_stop(&k1, cx); cx.stop_propagation(); })))
             .when(rows as usize > CARD_ROWS || open, |d| d.child(btn("texp", if open { trs("Collapse") } else { trs("Expand") }).on_click(cx.listener(move |this, _, _, cx| { this.card_expand(&k2, cx); cx.stop_propagation(); }))))
             .child(btn("tpop", trs("Pop out")).on_click(cx.listener(move |this, _, window, cx| { this.card_pop(&k3, Some(window), cx); cx.stop_propagation(); })));
         let (kk, kp, kf) = (key.clone(), key.clone(), key.clone());
         let mut card = div().id(SharedString::from(format!("term-card-{id}"))).flex().flex_col().max_w_full().bg(rgb(vt::DEFAULT_BG)).border_1()
             .border_color(if focused { c("accent") } else { c("line") }).child(head).child(div().p(px(6.)).child(body))
+            .when(open, |d| d.on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| { this.card_wheel(&kw, ev, cx); })))
             .when(!running, |d| d.opacity(0.85));
         if let Some(f) = focus {
             card = card.track_focus(&f).key_context("Terminal")
@@ -1040,7 +1080,20 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
     let hint = tf("gpui.c.term.hint", &[("hide", crate::keys::hint(l, "term").into()), ("copy", crate::keys::show("secondary-shift-c", crate::keys::mac()).into()), ("paste", crate::keys::show("secondary-shift-v", crate::keys::mac()).into())]);
     // a card popped out says its own title, not its thread's
     let card = t.screens.get(&t.key).map(|s| s.title.clone()).filter(|x| !x.is_empty());
-    /* i18n-ok: names around a translated word */ let label = if t.remote.is_some() { format!("{} · {} · {}", trs("Terminal"), t.remote_name, t.remote_status) } else if !name.is_empty() { name } else if let Some(ct) = card { format!("{} · {ct}", trs("Terminal")) } else if title.is_empty() { trs("Terminal") } else { format!("{} · {title}", trs("Terminal")) };
+    let terminal = trs("Terminal");
+    let label = if crate::streamer::is_on() {
+        if t.remote.is_some() || title.is_empty() { terminal } else { format!("{} · {}", terminal, crate::streamer::shown(title)) }
+    } else if t.remote.is_some() {
+        format!("{} · {} · {}", terminal, t.remote_name, t.remote_status)
+    } else if !name.is_empty() {
+        name
+    } else if let Some(ct) = card {
+        format!("{} · {}", terminal, ct)
+    } else if title.is_empty() {
+        terminal
+    } else {
+        format!("{} · {}", terminal, title)
+    };
     /* i18n-ok: a translated count */ let label = if scroll > 0 { format!("{label} · {}", tf("gpui.c.term.back", &[("n", scroll.into())])) } else { label };
     Some(div().id("floating-terminal").absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).flex().flex_col()
         .bg(rgb(vt::DEFAULT_BG)).border_1().border_color(if focused { c("accent") } else { c("line") }).shadow_lg()
@@ -1079,9 +1132,87 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
         .into_any_element())
 }
 
+/// Interactive terminal rendered full-bleed inside a right-docked side viewer pane (sharing the exact same `Term` session state).
+pub fn docked_view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &crate::local::Local, title: &str, t: &Term) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let (cw, lh) = t.cell;
+    let focused = t.focused(window);
+    let Some(focus) = t.focus.clone() else { return div().size_full().into_any_element() };
+    let grid = t.grid.clone();
+    let (lines, cursor, rows_on, hist, scroll, sel, name) = match t.vt() {
+        Some(vt) => (vt.lines(t.scroll), vt.cursor(), vt.rows(), vt.history(), t.scroll.min(vt.history()), t.sel, vt.title().to_string()),
+        None => (vec![], vt::VCur { x: 0, y: 0, visible: false }, 0, 0, 0, None, String::new()),
+    };
+    let fg = |x: u32| rgb(x);
+    let mut body = div().relative().font(crate::art::mono_font()).text_size(px(FONT_PX)).line_height(px(lh)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden().size_full();
+    body = body.child(canvas(move |b, _, _| grid.set(b), |_, _, _, _| {}).absolute().size_full());
+    if let Some(s) = sel {
+        let ((r0, c0), (r1, c1)) = s.span(); let top = hist - scroll;
+        for r in r0.max(top)..=r1.min(top + rows_on.saturating_sub(1)) {
+            if r1 < top { break }
+            let (from, to) = (if r == r0 { c0 } else { 0 }, if r == r1 { c1 + 1 } else { t.size.0 as usize });
+            body = body.child(div().absolute().left(px(from as f32 * cw)).top(px((r - top) as f32 * lh)).w(px((to.saturating_sub(from)) as f32 * cw)).h(px(lh)).bg(rgba(0x5b8cff55)));
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let mut row = div().absolute().left_0().top(px(i as f32 * lh)).h(px(lh)).flex();
+        for r in shown_runs(&line.runs).iter() {
+            row = row.child(div().text_color(fg(r.fg)).when(r.bg != vt::DEFAULT_BG, |d| d.bg(fg(r.bg))).when(r.bold, |d| d.font_weight(FontWeight::BOLD)).when(r.underline, |d| d.underline()).child(r.text.clone()));
+        }
+        body = body.child(row);
+    }
+    if cursor.visible && scroll == 0 && rows_on > 0 {
+        let cur = div().absolute().left(px(cursor.x as f32 * cw)).top(px(cursor.y as f32 * lh)).w(px(cw)).h(px(lh));
+        body = body.child(if focused { cur.bg(rgba(0xd9dce4aa)) } else { cur.border_1().border_color(rgb(vt::DEFAULT_FG)) });
+    }
+    let hint = tf("gpui.c.term.hint", &[("hide", crate::keys::hint(l, "term").into()), ("copy", crate::keys::show("secondary-shift-c", crate::keys::mac()).into()), ("paste", crate::keys::show("secondary-shift-v", crate::keys::mac()).into())]);
+    let card = t.screens.get(&t.key).map(|s| s.title.clone()).filter(|x| !x.is_empty());
+    /* i18n-ok: names around a translated word */ let label = if !name.is_empty() { name } else if let Some(ct) = card { format!("{} · {ct}", trs("Terminal")) } else if title.is_empty() { trs("Terminal") } else { format!("{} · {title}", trs("Terminal")) };
+    /* i18n-ok: a translated count */ let label = if scroll > 0 { format!("{label} · {}", tf("gpui.c.term.back", &[("n", scroll.into())])) } else { label };
+    div().id("docked-terminal").size_full().flex().flex_col()
+        .bg(rgb(vt::DEFAULT_BG)).border_t_1().border_color(if focused { c("accent") } else { c("line") })
+        .track_focus(&focus).key_context("Terminal")
+        .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.term_key(e, cx)))
+        .on_action(cx.listener(|this, _: &Copy, _, cx| this.term_copy(cx)))
+        .on_action(cx.listener(|this, _: &Paste, _, cx| this.term_paste(cx)))
+        .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| this.term_wheel(e, cx)))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+            let t = &mut this.screens.term; t.take_keys(window);
+            match t.cell_at(e.position) { Some(p) => t.press(p, e.click_count, e.modifiers.shift), None => t.sel = None }
+            cx.stop_propagation(); cx.notify();
+        }))
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            let t = &mut this.screens.term; if !t.dragging { return }
+            if let Some(p) = t.cell_at(e.position) { if t.drag(p) { cx.notify(); } }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.term_released(cx)))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.term_released(cx)))
+        .on_mouse_down(MouseButton::Middle, cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            #[cfg(target_os = "linux")]
+            { cx.stop_propagation(); this.screens.term.take_keys(window); if let Some(text) = cx.read_from_primary().and_then(|c| c.text()) { this.term_paste_text(&text, cx); } }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (this, window, cx);
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| { cx.stop_propagation(); this.term_menu(e.position, cx); }))
+        .child(div().h(crate::scale::tpx(HEAD)).flex_shrink_0().px_3().flex().items_center().gap_3().border_b_1().border_color(rgb(0x2a2f3a)).text_size(crate::scale::tpx(11.))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(vt::DEFAULT_FG)).child(label))
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(rgb(0x8a90a0)).whitespace_nowrap().child(hint))
+            .child(div().id("docked-term-copy").cursor_pointer().px_1().text_color(rgb(0x8a90a0)).hover(|s| s.text_color(rgb(vt::DEFAULT_FG))).child(trs("Copy"))
+                .on_click(cx.listener(|this, _, _, cx| this.term_copy(cx)))))
+        .child(div().flex_1().min_h_0().p(px(PAD)).child(body))
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn streamer_preserves_wide_cells_across_colors() {
+        let run = |text: &str, fg| vt::VRun { text: text.into(), fg, bg: 0, bold: false, underline: false };
+        let rows = masked_runs(&[run("x=漢", 1), run("字!", 2)], "x=••!");
+        assert_eq!(rows[0].text, "x=••");
+        assert_eq!(rows[1].text, "••!");
+        assert_eq!(rows[1].fg, 2);
+    }
     #[test] fn remote_identity_is_required() {
         for r in [json!({"ok":false}),json!({"ok":true,"key":"local"}),json!({"ok":true,"on":"desk","key":"other~rterm:12"}),json!({"ok":true,"on":"other","key":"desk~rterm:12"})] { assert_eq!(remote_key("desk",&r), None); }
         assert_eq!(remote_key("desk",&json!({"ok":true,"on":"desk","key":"desk~rterm:12"})),Some("desk~rterm:12"));
@@ -1089,6 +1220,24 @@ mod tests {
     use core::prelude::v1::test;
     #[test] fn a_cards_state_reads_in_japanese() {
         crate::i18n::with_lang("ja", || { assert_eq!(state_word("running"), "実行中"); assert_eq!(state_word("done 0"), "完了 · 終了コード 0"); assert_eq!(state_word("exited 3"), "終了 3"); assert_eq!(state_word("failed to start"), "起動に失敗"); });
+    }
+    #[test] fn card_text_and_scroll_clamp_cleanly() {
+        let mut t = Term::new_detached();
+        t.ensure("card-1");
+        let mut payload = String::new();
+        for i in 1..=30 { payload.push_str(&format!("line {i}\r\n")); }
+        t.frame("card-1", None, payload.as_bytes(), Some((40, 8)), None);
+        let txt = card_text(t.card("card-1").unwrap().vt);
+        assert!(txt.contains("line 1") && txt.contains("line 30"));
+        assert!(!t.card_scroll("card-1", -5), "cannot scroll below 0");
+        assert!(t.card_scroll("card-1", 4), "scrolls into scrollback");
+        assert_eq!(t.card("card-1").unwrap().scroll, 4);
+        assert!(t.card_scroll("card-1", 10_000), "clamps to history length");
+        let max_h = t.card("card-1").unwrap().vt.history();
+        assert_eq!(t.card("card-1").unwrap().scroll, max_h);
+        t.card_toggle("card-1"); // open
+        t.card_toggle("card-1"); // collapse resets scroll
+        assert_eq!(t.card("card-1").unwrap().scroll, 0);
     }
 
     fn ks(s: &str) -> Keystroke { Keystroke::parse(s).unwrap() }

@@ -29,44 +29,5 @@ enum ReplyDraft {
     /// The chip a sent reply shows until the hub's entry replaces it.
     static func chip(_ r: DReplyRef) -> (id: String, quote: String) { (r.id, firstLine(r.text)) }
     /// A swipe right far enough, and more right than down, is a Reply.
-    static func isReplyDirection(dx: Double, dy: Double) -> Bool { dx > 0 && abs(dy) < dx / 2 }
-    static func swipe(dx: Double, dy: Double) -> Bool { dx >= 60 && isReplyDirection(dx: dx, dy: dy) }
-}
-
-/// A composer preview borrows the highlight until it is dismissed. Keep
-/// any existing search mark separate, even when it is on the same row.
-struct ThreadMessageFocus {
-    enum Target: Equatable {
-        case message(String), reply(String)
-        var id: String {
-            switch self { case .message(let id), .reply(let id): return id }
-        }
-    }
-    private(set) var pending: Target?
-    private var message: String?
-    private var reply: String?
-    var highlighted: String? { reply ?? message }
-
-    mutating func show(_ target: Target) {
-        pending = target
-        switch target {
-        case .message(let id): message = id; reply = nil
-        case .reply(let id): reply = id
-        }
-    }
-
-    mutating func finish(_ target: Target) {
-        if pending == target { pending = nil }
-    }
-
-    mutating func clearMessage() {
-        message = nil
-        if case .message = pending { pending = nil }
-    }
-
-    mutating func replyChanged(to id: String?) {
-        guard reply != id else { return }
-        reply = nil
-        if case .reply = pending { pending = nil }
-    }
+    static func swipe(dx: Double, dy: Double) -> Bool { dx >= 60 && abs(dy) < dx / 2 }
 }

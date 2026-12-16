@@ -96,6 +96,12 @@ pub fn should_prefetch_older(top_ix: usize, item_count: usize, y: f32, max: f32,
 
 fn id(row: &Value) -> &str { row["id"].as_str().unwrap_or("") }
 
+/// An older hub can still send a temporary reply beside the Working row.
+/// Filter the displayed picture without changing the base for wire deltas.
+pub fn visible_row(row: &Value) -> bool {
+    !id(row).starts_with("@stream:") && !(row["kind"] == "assistant" && row["streaming"] == true)
+}
+
 /// A row that names a place in the thread. The hub's live rows (`@working:<thread>`, `@stream:<thread>`) keep one id whatever the thread
 /// has become, so they say nothing about where a page sits: a picture of the newest page found its place at the "Working" row of an old
 /// stretch, every newer row above that row in the picture went as a "cut head", and Bub's thread stayed at 01:47 for hours (Nov 11).
@@ -113,7 +119,18 @@ pub const CUT_HEAD: usize = 2;
 /// shares further up (a run's fold id seen again, a row an older page brought back above) is not where it starts. Matching it there cut every
 /// row read for history away, the list asked for those pages again, the next picture cut them again: the thread flashed between its newest
 /// page and its history many times a second (Nov 10, both recordings of opening Bub).
-pub fn tail_from(rows: &[Value], fresh: &[Value]) -> usize { rows.len().saturating_sub(fresh.len() * 2 + 16) }
+pub fn tail_from(rows: &[Value], fresh: &[Value]) -> usize {
+    // Closing a large drawer can shrink a whole page to two rows. Its open
+    // children must not push the fold header out of the overlap search.
+    let mut budget = fresh.len() * 2 + 16;
+    for (i, row) in rows.iter().enumerate().rev() {
+        if !row["run"].is_string() {
+            budget -= 1;
+            if budget == 0 { return i }
+        }
+    }
+    0
+}
 /// The first row of `fresh` that the tail of `rows` (from `tail_from`) also holds: (its index in `rows`, its index in `fresh`).
 /// None too when the page's first shared row comes after more than CUT_HEAD rows the tail does not hold: merging there would drop them.
 fn first_shared_tail(rows: &[Value], fresh: &[Value]) -> Option<(usize, usize)> {
@@ -143,12 +160,23 @@ pub fn without(mut rows: Vec<Value>, gone: &str) -> (Vec<Value>, Option<usize>) 
 /// Those belong to the newest page the rows held already end with; matched as shared rows they made a page replace every row held from its
 /// first shared row to the end, so two pages in, the newest rows were gone, the next picture shared nothing and the list started over, reading
 /// the same two pages again and again (Nov 12, after a restart resumed every thread's turn: Bub's chat stuck at its last dozen rows).
-fn page_rows(mut page: Vec<Value>) -> Vec<Value> { page.retain(anchor); page }
+fn page_rows(rows: &[Value], mut page: Vec<Value>) -> Vec<Value> {
+    page.retain(anchor);
+    // A run at the older page's boundary may end mid-fold. Its ID names the
+    // first tool, so the same closed fold on the newer page covers at least
+    // that much. Keep its label and live flag without parsing localized text.
+    if let Some(edge) = page.last_mut().filter(|e| e["kind"] == "fold" && e["open"] == false) {
+        if let Some(held) = rows.iter().find(|r| id(r) == id(edge) && r["kind"] == "fold" && r["open"] == false) {
+            edge.clone_from(held);
+        }
+    }
+    page
+}
 /// A page read for history laid into the rows held. Rows it shares are replaced by the page's, its rows above them go on top, and the rows held below
 /// the last row it shares stay. A top row held before the first shared one is the cut head of a run the older page has whole. A page with nothing
 /// shared sits above everything: it is the page just older than the rows held.
 pub fn splice(rows: Vec<Value>, page: Vec<Value>) -> Vec<Value> {
-    let page = page_rows(page);
+    let page = page_rows(&rows, page);
     let Some((first, j)) = first_shared(&rows, &page) else { return page.into_iter().chain(rows).collect() };
     let (keep_top, last, last_in_page) = splice_plan(&rows, &page, first, j);
     let tail = rows[last + 1..].to_vec();
@@ -167,7 +195,7 @@ fn splice_plan(rows: &[Value], page: &[Value], first: usize, j: usize) -> (usize
 /// `splice` and what it changed (as `changed(&rows, &spliced, 0)` says), without copying the rows held: they are moved, and only the stretch the
 /// page replaces is compared. A long thread read far back holds thousands of rows; each page that lands used to copy and compare all of them.
 pub fn splice_changed(mut rows: Vec<Value>, page: Vec<Value>) -> (Vec<Value>, Range<usize>, Range<usize>) {
-    let page = page_rows(page);
+    let page = page_rows(&rows, page);
     let Some((first, j)) = first_shared(&rows, &page) else {
         let (n, held) = (page.len(), rows.len());
         let (a, b) = if n == 0 { (held..held, held..held) } else { (0..0, 0..n) };
@@ -188,8 +216,12 @@ pub fn merge_changed(mut rows: Vec<Value>, fresh: Vec<Value>) -> Result<(Vec<Val
     let Some((i, j)) = first_shared_tail(&rows, &fresh) else { return Err(fresh); };
     let new_tail = &fresh[j..];
     let had: HashSet<&str> = rows[i..].iter().filter_map(|r| r["id"].as_str()).collect();
-    let new_ids: Vec<String> = new_tail.iter().filter_map(|r| r["id"].as_str()).filter(|id| !had.contains(id)).map(str::to_string).collect();
-    let has_stale_live = rows[..i].iter().any(|r| !anchor(r));
+    // Revealing existing tool details is not message arrival. Animating the
+    // margin of each revealed row moves the entire bottom-aligned list.
+    let new_ids: Vec<String> = new_tail.iter().filter(|r| r["kind"] != "fold" && !r["run"].is_string()).filter_map(|r| r["id"].as_str()).filter(|id| !had.contains(id)).map(str::to_string).collect();
+    // History pages discard live rows in page_rows. Only the overlapping
+    // newest page can still contain one above the shared anchor.
+    let has_stale_live = rows[tail_from(&rows, &fresh)..i].iter().any(|r| !anchor(r));
     if !has_stale_live {
         let (a, b) = changed(&rows[i..], new_tail, 0);
         rows.truncate(i);
@@ -206,6 +238,9 @@ pub fn merge_changed(mut rows: Vec<Value>, fresh: Vec<Value>) -> Result<(Vec<Val
 }
 
 fn same_row(a: &Value, b: &Value) -> bool {
+    // The fold header is one clipped line. Replace its data for painting and
+    // keyboard actions, but keep its measured height and the reader's offset.
+    if a["kind"] == "fold" && b["kind"] == "fold" && id(a) == id(b) { return true }
     match (a.as_object(), b.as_object()) {
         (Some(x), Some(y)) => {
             // Fast-reject on cheap scalar fields before deep-comparing `blocks` (which sorts alphabetically first in BTreeMap).
@@ -271,6 +306,13 @@ mod tests {
     use serde_json::json;
     fn rows(ids: &[&str]) -> Vec<Value> { ids.iter().map(|i| json!({"id": i, "text": i})).collect() }
     fn ids(r: &[Value]) -> Vec<&str> { r.iter().map(id).collect() }
+    #[test] fn old_hub_partials_are_hidden_while_working_and_posted_rows_remain() {
+        let mut picture = rows(&["m", "fold:t", "@stream:t", "@working:t"]);
+        picture.push(json!({"id":"temp", "kind":"assistant", "streaming":true}));
+        picture.retain(visible_row);
+        assert_eq!(ids(&picture), ["m", "fold:t", "@working:t"]);
+        assert_eq!(ids(&merge(picture, rows(&["m", "fold:t", "reply"]))), ["m", "fold:t", "reply"]);
+    }
     #[test] fn a_stale_live_row_above_a_picture_does_not_stay() {
         assert_eq!(ids(&merge(rows(&["a", "@working:t", "b", "@working:t"]), rows(&["b", "c", "@working:t"]))), ["a", "b", "c", "@working:t"]);
         assert_eq!(ids(&merge(rows(&["a", "b", "@working:t", "c"]), rows(&["c", "d", "@working:t"]))), ["a", "b", "c", "d", "@working:t"]);
@@ -294,6 +336,18 @@ mod tests {
     }
     #[test] fn an_older_page_replaces_the_cut_head_of_a_run() {
         assert_eq!(ids(&splice(rows(&["fold:7", "m", "n"]), rows(&["a", "fold:1", "m"]))), ["a", "fold:1", "m", "n"]);
+    }
+    #[test] fn older_page_keeps_the_newer_closed_fold_at_its_boundary() {
+        let held = json!({"id":"fold:s","kind":"fold","text":"52 tool calls","open":false,"live":false});
+        let cut = json!({"id":"fold:s","kind":"fold","text":"12 tool calls","open":false,"live":true});
+        let rows = vec![json!({"id":"m"}), held.clone(), json!({"id":"@working:t"})];
+        let page = vec![json!({"id":"a"}), json!({"id":"m"}), cut, json!({"id":"@working:t"})];
+        let expected = splice(rows.clone(), page.clone());
+        let (merged, old, new) = splice_changed(rows, page);
+        assert_eq!(merged, expected);
+        assert_eq!(ids(&merged), ["a", "m", "fold:s", "@working:t"]);
+        assert_eq!(merged[2], held);
+        assert_eq!((old, new), (0..0, 0..1));
     }
     #[test] fn splice_changed_says_what_splice_and_changed_say() {
         let row = |id: &str, t: &str| serde_json::json!({"id": id, "text": t});
@@ -386,6 +440,27 @@ mod tests {
         assert_eq!(ids(&got)[..2], ["m", "h0"]); assert_eq!(ids(&got)[got.len() - 3..], ["y", "z", "n"]);
         assert_eq!(merge_point(&rows(&held), &rows(&["m", "y", "z", "n"])), Some(202));
     }
+    #[test] fn streaming_a_fold_repaints_without_remeasuring_or_replaying_arrival() {
+        let head = |n| json!({"kind":"fold","id":"fold:a","text":format!("{n} calls"),"open":false});
+        let mut held = rows(&["prompt"]);
+        held.push(head(1));
+        for n in 2..100 {
+            let (next, _, old, new, born) = merge_changed(held, vec![head(n)]).unwrap();
+            assert!(old.is_empty() && new.is_empty() && born.is_empty());
+            assert_eq!(next[1], head(n));
+            held = next;
+        }
+        let mut opened = vec![head(99)];
+        opened[0]["open"] = json!(true);
+        opened.extend((0..99).map(|i| json!({"id":format!("t{i}"),"run":"a","kind":"act"})));
+        let (held, _, old, new, born) = merge_changed(held, opened).unwrap();
+        assert_eq!((old, new), (2..2, 2..101));
+        assert!(born.is_empty());
+        let (closed, _, old, new, _) = merge_changed(held, vec![head(99)]).unwrap();
+        assert_eq!((old, new), (2..101, 2..2));
+        assert_eq!(ids(&closed), ["prompt", "fold:a"]);
+    }
+
     #[test] fn merge_changed_reports_exact_tail_diff_and_new_ids_without_cloning_history() {
         let held = rows(&["a", "b", "c", "d"]);
         // streaming update on last row only

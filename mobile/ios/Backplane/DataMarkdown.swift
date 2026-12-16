@@ -173,7 +173,11 @@ private func inl(_ s: [Character], _ f: Fmt, _ size: CGFloat, _ out: inout Attri
                 flush(); var inner = String(s[(i + n)..<e]); if inner.hasPrefix(" "), inner.hasSuffix(" "), !inner.trimmed.isEmpty { inner = inner.trimmed }
                 var g = f
                 if f.link == nil {
-                    if let p = dFileURLPath(inner), let u = dPathURL(p) {
+                    let innerChars = Array(inner)
+                    if let (we, wu) = dWebLink(innerChars, 0), we == innerChars.count,
+                       !(wu.scheme == "http" || wu.scheme == "https") || !(wu.host ?? "").isEmpty {
+                        g.link = wu; g.showLink = true
+                    } else if let p = dFileURLPath(inner), let u = dPathURL(p) {
                         g.link = u; g.showLink = true
                     } else if dIsPathText(inner), (f.allowRelativePaths || dIsAbsoluteOrSelfRootedPath(inner)), let u = dPathURL(inner) {
                         g.link = u; g.showLink = true
@@ -360,15 +364,9 @@ func dMdLayout(_ text: String, images: [String]) -> ReplyImages.Layout {
     DataClient.shared.lastLink = url.absoluteString
     #endif
     switch url.scheme?.lowercased() {
-    case "http", "https", "mailto", "tel":
-        UIApplication.shared.open(url, options: [:]) { opened in
-            if !opened { DataClient.shared.linkFailed("That link does not open here.") }
-        }
-        return .handled
-    case "backplane", AppIdentity.scheme.lowercased(), dPathScheme, "file": DataClient.shared.openLink(url, thread: thread); return .handled
-    default:
-        DataClient.shared.linkFailed("That link does not open here.")
-        return .handled
+    case "http", "https", "mailto", "tel": return .systemAction
+    case "backplane", AppIdentity.scheme.lowercased(), dPathScheme, "file", "sandbox": DataClient.shared.openLink(url, thread: thread); return .handled
+    default: return .discarded
     }
 }
 

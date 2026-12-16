@@ -608,6 +608,42 @@ pub const CORNER_ROOM: f32 = 182.0;
 pub const BOARDS_ROOM: f32 = 266.0;
 /// The pane's own controls, at the end of the page's toolbar row: where the page comes from (another machine's thread: "desktop: boards/x.kicad_pcb"),
 /// Open in KiCad (while there is a board or schematic) and Close. They were the tab bar's; the rail picks the page now.
+/// Explicit two-segment `[ Viewer | KiCad ]` mode switcher so the user always sees both modes and which one is active
+/// (instead of a single button whose label flipped from "Open in KiCad" to "View"). Preserves `ui:Edit` and `ui:View` probe IDs.
+pub(crate) fn kicad_mode_labels(editing: bool, pending: bool) -> (&'static str, &'static str, &'static str) {
+    let kicad = if !editing && pending { "Opening…" } else { "KiCad" }; // i18n-ok: translated via trs() at call site
+    let log_kind = if editing { "view" } else if pending { "opening" } else { "edit" };
+    ("Viewer", kicad, log_kind) // i18n-ok: translated via trs() at call site
+}
+
+fn kicad_mode_switcher(cx: &mut Context<Backplane>, light: bool, editing: bool, pending: bool) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let (v_lbl, k_lbl, log_kind) = kicad_mode_labels(editing, pending);
+    crate::viewers::kicad_pane::log_edit_label(log_kind);
+    let active_bg = c("panel");
+    let idle_bg = c("raise");
+    let view_seg = crate::ui::with_rect(div().id("kicad-mode-view"), || "ui:View".to_string());
+    let edit_seg = crate::ui::with_rect(div().id("kicad-edit"), || "ui:Edit".to_string());
+    let view_el = tall(view_seg.px_2().text_size(crate::scale::tpx(12.))
+        .bg(if !editing { active_bg } else { idle_bg })
+        .text_color(if !editing { c("text") } else { c("dim") })
+        .when(editing, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))))
+        .tooltip(crate::keys::tip(&if editing { format!("{}\n{}", trs("Back to Backplane's viewer (KiCad stays open)"), t("viewer.tile.embedded")) } else { trs("View") }, "", light))
+        .child(trs(v_lbl))
+        .when(editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.kicad_view(cx); }))));
+    let kicad_el = tall(edit_seg.px_2().border_l_1().border_color(c("line")).text_size(crate::scale::tpx(12.))
+        .bg(if editing { active_bg } else { idle_bg })
+        .text_color(if editing { c("accent") } else { c("dim") })
+        .when(!editing, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))))
+        .tooltip(crate::keys::tip(&trs("Edit in the real KiCad, here in the pane"), "", light))
+        .child(trs(k_lbl))
+        .when(!editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.kicad_edit(cx); }))));
+    div().id("kicad-mode-switch").flex().flex_shrink_0().items_center().border_1().border_color(if editing { c("accent") } else { c("line") }).bg(idle_bg)
+        .child(view_el)
+        .child(kicad_el)
+        .into_any_element()
+}
+
 fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool, editing: bool) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let viewer = &thread["viewer"];
@@ -647,22 +683,42 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
     // Follow agent: the thread's setting (the hub's), on Backplane's own viewer and over the embedded KiCad (host kicad/follow.rs `pane`)
     if viewer["follow"].is_object() && !diff_on && !gerbers {
         let f = &viewer["follow"]; let on = f["on"] == true;
-        let say = super::follow::line(f);
+        let fmode = super::follow::mode();
+        let say = if on && fmode == super::follow::Mode::Layer {
+            trs("Following layer · view locked")
+        } else {
+            super::follow::line(f)
+        };
         let toggle = btn(cx, light, "follow-agent".into(), t("gpui.follow.button"), on, Command::Action("follow".into(), (if on { "off" } else { "on" }).into()));
         row = row.child(crate::ui::with_rect(div().id("follow-agent-wrap").child(toggle), || "follow-agent".to_string()).tooltip(crate::keys::tip(&t("gpui.follow.button.tip"), "", light)));
+        if on {
+            let (mlabel, mtip) = match fmode {
+                super::follow::Mode::Zoom => (trs("Zoom"), trs("Follow zooms to each edit. Click to keep your view and only switch layers.")),
+                super::follow::Mode::Layer => (trs("Lock view"), trs("Follow keeps your view and only switches layers. Click to zoom to each edit.")),
+            };
+            let mc = c(if fmode == super::follow::Mode::Layer { "accent" } else { "line" });
+            row = row.child(tall(div().id("follow-mode").px_2().border_1().border_color(mc).bg(c("raise")).cursor_pointer().hover(|s| s.bg(c("panel"))).text_size(crate::scale::tpx(11.))
+                .text_color(c(if fmode == super::follow::Mode::Layer { "accent" } else { "text" }))
+                .tooltip(crate::keys::tip(&mtip, "", light))
+                .child(mlabel)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    let next = super::follow::toggle_mode();
+                    if next == super::follow::Mode::Layer && this.data["thread"]["viewer"]["follow"]["paused"] == true {
+                        let _ = this.tx.try_send(Command::Action("follow".into(), "resume".into()));
+                    }
+                    cx.notify();
+                }))));
+        }
         if !say.is_empty() {
-            row = row.child(div().id("follow-line").min_w_0().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(crate::scale::tpx(11.)).text_color(c(if f["paused"] == true { "warn" } else { "dim" })).child(say));
-            if f["paused"] == true { row = row.child(btn(cx, light, "follow-resume".into(), t("gpui.follow.resume"), false, Command::Action("follow".into(), "resume".into()))); }
+            let paused = f["paused"] == true && fmode == super::follow::Mode::Zoom;
+            row = row.child(div().id("follow-line").min_w_0().max_w(px(240.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(crate::scale::tpx(11.)).text_color(c(if paused { "warn" } else { "dim" })).child(say));
+            if paused { row = row.child(btn(cx, light, "follow-resume".into(), t("gpui.follow.resume"), false, Command::Action("follow".into(), "resume".into()))); }
         }
     }
     let offer = kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, editing, crate::viewers::kicad_pane::can_embed(target.map(|t| t.addr.as_str()), thread));
     if offer == KicadOffer::Pane {
-        let c2 = c(if editing { "accent" } else { "line" });
-        /* i18n-ok: ctl labels and ui: ids are what drivers press */ let edit_div = crate::ui::with_rect(div().id("kicad-edit"), move || if editing { "ui:View".to_string() } else { "ui:Edit".to_string() });
-        row = row.child(tall(edit_div.px_2().border_1().border_color(c2).bg(c("raise")).cursor_pointer().hover(|s| s.bg(c("panel"))).text_size(crate::scale::tpx(12.))
-            .tooltip(crate::keys::tip(&if editing { format!("{}\n{}", trs("Back to Backplane's viewer (KiCad stays open)"), t("viewer.tile.embedded")) } else { trs("Edit in the real KiCad, here in the pane") }, "", light))
-            .child({ let (l, k) = if editing { (trs("View"), "view") } else if crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or(""))) { (trs("Opening…"), "opening") } else { (trs("Open in KiCad"), "edit") }; crate::viewers::kicad_pane::log_edit_label(k); l })
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if editing { this.kicad_view(cx); } else { this.kicad_edit(cx); } }))).into_any_element());
+        let pending = crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or("")));
+        row = row.child(kicad_mode_switcher(cx, light, editing, pending));
     }
     // a window that cannot hold it (the hub on another machine, another machine's thread): KiCad opens there, and the button says on whose screen
     if offer == KicadOffer::There { row = row.child(btn(cx, light, "kicad-open".into(), kicad_open_label(target.map(|t| t.addr.as_str()), thread["mark"]["name"].as_str()), false, kicad_open(viewer))); }
@@ -685,11 +741,11 @@ pub(crate) fn browser_header(app: &Backplane, cx: &mut Context<Backplane>, light
 fn make_header(cx: &mut Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, page: &str, diff: bool) -> Header {
     let facts = &thread["viewer"]["identity"];
     let identity = Identity::new(page, if facts["page"] == page { facts } else { &Value::Null });
-    Header { identity, controls: Controls { tools: header_actions(cx, light, thread, target, diff),
+    Header { identity, controls: Controls { tools: header_actions(cx, light, thread, target, diff, page),
         close: viewer_close(cx, light, Some(page)).into_any_element() } }
 }
 
-fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool) -> Vec<Tool> {
+fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool, page: &str) -> Vec<Tool> {
     let viewer = &thread["viewer"];
     let gerbers = viewer["gerbers"] == true;
     let addr = target.map(|t| t.addr.as_str());
@@ -701,6 +757,8 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
     if super::badge::place_text(&thread["mark"], "").is_some() {
         tools.push(status("viewer-from", super::badge::from_machine(&thread["mark"], &source(viewer, diff_on)), "dim"));
     }
+    // Keep the remote machine attribution, but never offer design actions on a web page.
+    if page == "browser" { return tools }
     if is_altium(viewer) {
         if has_design(viewer) && !gerbers && !diff_on {
             tools.push(hint(command(cx, "altium-open", t("gpui.c.altium.open"), false, "kicad-open", shown_key(viewer)), t("gpui.c.altium.open.tip"), ""));
@@ -724,11 +782,26 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
     let f = &viewer["follow"];
     if f.is_object() && !diff_on && !gerbers {
         let on = f["on"] == true;
+        let fmode = super::follow::mode();
         tools.push(hint(command(cx, "follow-agent", t("gpui.follow.button"), on, "follow", if on { "off" } else { "on" }.into()), t("gpui.follow.button.tip"), ""));
-        let say = super::follow::line(f);
+        if on {
+            let (mlabel, mtip) = match fmode {
+                super::follow::Mode::Zoom => (trs("Zoom"), trs("Follow zooms to each edit. Click to keep your view and only switch layers.")),
+                super::follow::Mode::Layer => (trs("Lock view"), trs("Follow keeps your view and only switches layers. Click to zoom to each edit.")),
+            };
+            let mut mbtn = button(cx, "follow-mode", mlabel, Press::FollowMode);
+            mbtn.active = fmode == super::follow::Mode::Layer;
+            tools.push(hint(mbtn, mtip, ""));
+        }
+        let say = if on && fmode == super::follow::Mode::Layer {
+            trs("Following layer · view locked")
+        } else {
+            super::follow::line(f)
+        };
         if !say.is_empty() {
-            tools.push(status("follow-line", say, if f["paused"] == true { "warn" } else { "dim" }));
-            if f["paused"] == true { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
+            let paused = f["paused"] == true && fmode == super::follow::Mode::Zoom;
+            tools.push(status("follow-line", say, if paused { "warn" } else { "dim" }));
+            if paused { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
         }
     }
     // the rail's rare views, offered here instead of as rows of their own (the hub's `under`): Gerbers on the Board page (lit while the
@@ -745,7 +818,8 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
     match kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, false, crate::viewers::kicad_pane::can_embed(addr, thread)) {
         KicadOffer::Pane => {
             let pending = crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or("")));
-            crate::viewers::kicad_pane::log_edit_label(if pending { "opening" } else { "edit" });
+            let (_, _, log_kind) = kicad_mode_labels(false, pending);
+            crate::viewers::kicad_pane::log_edit_label(log_kind);
             tools.push(hint(button(cx, "kicad-edit", if pending { trs("Opening…") } else { trs("Open in KiCad") }, Press::Edit), trs("Edit in the real KiCad, here in the pane"), ""));
         }
         KicadOffer::There => tools.push(command(cx, "kicad-open", kicad_open_label(addr, thread["mark"]["name"].as_str()), false, "kicad-open", shown_key(viewer))),
@@ -755,7 +829,7 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
 }
 
 /// The pane's last controls: Pop out (or, in its own window, Dock back: detach.rs) and Close.
-fn viewer_close(cx: &mut Context<Backplane>, light: bool, page: Option<&str>) -> AnyElement {
+pub(crate) fn viewer_close(cx: &mut Context<Backplane>, light: bool, page: Option<&str>) -> AnyElement {
     // in its own window: no Close (it would leave the window blank) and no second Dock back (the window's bar has it)
     if super::detach::is_detached() { return div().into_any_element() }
     div().flex().flex_shrink_0().items_center().gap_1().child(super::detach::header_button(cx, light)).child(close_only(cx, light, page)).into_any_element()
@@ -945,8 +1019,12 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
     let mut want = string(viewer, "key");
     // a comparison on show is its own source: `diff\n<old>\n<live>` after the key; another page puts it away
     if let Some(cmp) = pv.compare.clone() { if cmp.base == want { want = format!("{want}{}", super::histbar::shown(&cmp)); } else { pv.compare = None; } }
-    // (another version of the same file keeps the last one on the canvas until it comes, as 0.14 did: stepping does not blink to "Loading")
-    if !want.is_empty() && !frame.key.is_empty() && frame.key != want && !super::histbar::same_file(&vkey, &frame.key, &want) { let el = plot_loading(cx, light, slot, viewer, pv, layers, actions, &say, &load_key, editing, clock); return super::histbar::under(cx, light, pv, &vkey, hb, el) }
+    // (another version of the same file, or toggling Net-Color on the same board, keeps the last frame on the canvas until the new one arrives: no Loading blink)
+    let same_board_mode = match (frame.key.strip_prefix("0|").or_else(|| frame.key.strip_prefix("5|")), want.strip_prefix("0|").or_else(|| want.strip_prefix("5|"))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if !want.is_empty() && !frame.key.is_empty() && frame.key != want && !same_board_mode && !super::histbar::same_file(&vkey, &frame.key, &want) { let el = plot_loading(cx, light, slot, viewer, pv, layers, actions, &say, &load_key, editing, clock); return super::histbar::under(cx, light, pv, &vkey, hb, el) }
     if !frame.none.is_empty() {
         if editing {
             let row = if actions.is_some() { bar(light) } else { div().flex().items_center().gap_2().px_3().py_2() };
@@ -1006,6 +1084,8 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         present.entry(ch.layer).or_insert_with(|| crate::viewers::ae_theme::layer_swatch_rgb(light, &frame.key, ch.layer, ch.color));
     }
     let strip = crate::viewers::layers::strip(viewer, &present);
+    let net_color = viewer["netColor"] == true || crate::viewers::layers::is_net_color(&frame.key);
+    let show_net_toggle = crate::viewers::layers::supports_net_color(&frame.key, gerbers);
     pv.present = strip.present;
     // Sheets: a schematic of several sheets opens a menu of them under the button (screens::sheets: the tree indented by depth, a search
     // field for a long list); a press shows that sheet, the root first
@@ -1061,8 +1141,9 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         col = col.child(div().px_3().py_2().bg(c("panel")).text_color(c("warn"))
             .text_size(crate::scale::tpx(12.)).child(frame.note.clone()));
     }
-    let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, frame, view, crate::viewers::layers::masks(viewer)));
-    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
+    let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, gerbers, frame, view, crate::viewers::layers::masks(viewer)));
+    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, show_net_toggle, net_color, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
+    if slot == 0 && crate::viewers::layers::is_net_color(&frame.key) { area = area.child(crate::viewers::layers::net_legend_el()); }
     // the card of the piece last tapped (Insp.card): what it is, then key = value rows; a tap on nothing, or Close, puts it away
     // a probed part placed on another sheet of the design: where it is, and a press to open that sheet (0.14's probe-away)
     if open == "schematic" {
@@ -1075,23 +1156,58 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
                     .on_click(cx.listener(move |this, _, _, cx| { let _ = this.tx.try_send(Command::Action("view-sheet".into(), file.clone())); cx.notify(); }))));
         }
     }
-    // (Split's panes, slots 1 and 2, name it in their bar instead: a card there covered the drawing beside it)
-    if let Some(card) = pv.card.clone().filter(|_| slot == 0) {
-        // compact (0.14's probe chip spirit): the part or net in the head, then the few rows that say what it is; every row in the tooltip
-        let words = probe_words(&card);
-        let full = std::iter::once(trs(&card.title)).chain(card.rows.iter().map(|(k, v)| format!("{}: {v}", trs(k)))).collect::<Vec<_>>().join("\n");
-        let mut box_ = div().id(SharedString::from(format!("pick-card-{slot}"))).absolute().left_2().bottom_2().max_w(px(280.)).flex().flex_col().gap(px(2.)).px_2().py_1().text_size(crate::scale::tpx(11.)).border_1().border_color(c("accent")).bg(c("panel")).occlude()
-            .tooltip(crate::keys::tip(&full, "", light))
-            .child(div().flex().items_center().gap_2().child(div().id(SharedString::from(format!("pick-name-{slot}"))).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(12.)).font_weight(FontWeight::BOLD).cursor_pointer().child(words.join(" · ")).tooltip(crate::keys::tip(&trs("Bring it into view"), "", light))
-                    .on_click(cx.listener(move |this, _, _, cx| { super::plotview::bring_into_view(this, slot); cx.notify(); })))
-                /* i18n-ok: Esc is a key name */ .child(div().id(SharedString::from(format!("pick-close-{slot}"))).flex_none().p(px(2.)).cursor_pointer().hover(|s| s.bg(c("raise"))).tooltip(crate::keys::tip(&trs("Clear"), "Esc", light)).child(crate::art::icon("x", 12., c("dim")))
-                    .on_click(cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.card = None; pv.picked = None; pv.lit.clear(); super::plotview::keep_probe(this, None); cx.notify(); }))));
-        for (k, v) in card_rows(&card) { box_ = box_.child(div().flex().gap_2().child(div().w(crate::scale::tpx(58.)).flex_none().text_color(c("dim")).child(trs(&k))).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(v))); }
-        area = area.child(box_);
+    // Legacy Split's panes (slots 1 and 2) show the probe chip in their top bar; standalone (slot 0) and docked tiles (slot >= 3) show the bottom-left inspector card.
+    if let Some(card) = pv.card.clone().filter(|_| shows_pick_card(slot)) {
+        area = area.child(pick_card_overlay(cx, light, &slot.to_string(), Some(slot), &card));
     }
     col = col.child(area.when(slot == 0 && !editing, |d| main_body(d)));
     if hb { col = col.child(super::histbar::bar_el(cx, light, pv, &vkey)); }
     col.into_any_element()
+}
+
+/// Whether plot canvas `slot` renders its own floating bottom-left part/net inspector card.
+/// Standalone pages (slot 0) and docked/tiled side-by-side panes (slot >= 3) show it; legacy Split panes (1, 2) use `split_bar`.
+pub(super) fn shows_pick_card(slot: usize) -> bool { slot == 0 || slot >= 3 }
+
+/// Resolve the part/net inspector card to overlay on a 3D board view (preferring a richer 2D card matching the probed ref when available).
+pub(super) fn solid_probe_card(viewer: &Value, mounted_cards: impl IntoIterator<Item = super::plot::Card>) -> Option<super::plot::Card> {
+    fn card_ref(c: &super::plot::Card) -> Option<&str> {
+        c.rows.iter().find(|r| r.0 == "ref" || r.0 == "symbol").map(|r| r.1.as_str())
+    }
+    let base = super::plotview::probed_card(viewer)?;
+    let want_ref = card_ref(&base).map(str::to_owned);
+    let mut best = base;
+    for cand in mounted_cards {
+        if want_ref.as_deref().is_some() && card_ref(&cand) == want_ref.as_deref() && cand.rows.len() > best.rows.len() {
+            best = cand;
+        }
+    }
+    Some(best)
+}
+
+/// Shared bottom-left part/net inspector overlay for 2D board/schematic panes and 3D board panes.
+pub(super) fn pick_card_overlay(cx: &mut Context<Backplane>, light: bool, id_suffix: &str, slot: Option<usize>, card: &super::plot::Card) -> Stateful<Div> {
+    let c = |n: &str| theme::color(light, n);
+    let words = probe_words(card);
+    let full = std::iter::once(trs(&card.title)).chain(card.rows.iter().map(|(k, v)| format!("{}: {v}", trs(k)))).collect::<Vec<_>>().join("\n");
+    let mut name = div().id(SharedString::from(format!("pick-name-{id_suffix}"))).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(12.)).font_weight(FontWeight::BOLD).child(words.join(" · "));
+    if let Some(s) = slot {
+        name = name.cursor_pointer().tooltip(crate::keys::tip(&trs("Bring it into view"), "", light))
+            .on_click(cx.listener(move |this, _, _, cx| { super::plotview::bring_into_view(this, s); cx.notify(); }));
+    }
+    let mut box_ = div().id(SharedString::from(format!("pick-card-{id_suffix}"))).absolute().left_2().bottom_2().max_w(px(280.)).flex().flex_col().gap(px(2.)).px_2().py_1().text_size(crate::scale::tpx(11.)).border_1().border_color(c("accent")).bg(c("panel")).occlude()
+        .tooltip(crate::keys::tip(&full, "", light))
+        .child(div().flex().items_center().gap_2().child(name)
+            /* i18n-ok: Esc is a key name */ .child(div().id(SharedString::from(format!("pick-close-{id_suffix}"))).flex_none().p(px(2.)).cursor_pointer().hover(|s| s.bg(c("raise"))).tooltip(crate::keys::tip(&trs("Clear"), "Esc", light)).child(crate::art::icon("x", 12., c("dim")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    for pv in this.screens.plots.mounted() { pv.card = None; pv.picked = None; pv.lit.clear(); }
+                    super::plotview::keep_probe(this, None);
+                    cx.notify();
+                }))));
+    for (k, v) in card_rows(card) {
+        box_ = box_.child(div().flex().gap_2().child(div().w(crate::scale::tpx(58.)).flex_none().text_color(c("dim")).child(trs(&k))).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(v)));
+    }
+    box_
 }
 
 /// Board or schematic: the plot the hub sent for this file.
@@ -1596,6 +1712,12 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, light: bool, files_ui: &supe
             let bar = if open == "mech" { tools.insert(0, mech_view_tool(cx, true)); mech_header(cx, light, viewer, pv, h, tools) } else {
                 if let Some(board) = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards) { tools.insert(0, board); }
                 pane_header(light, h.identity, tools, h.controls)
+            };
+            let probe_card = (open == "3d" && ready).then(|| solid_probe_card(viewer, pv.card.clone())).flatten();
+            let model = if let Some(card) = probe_card {
+                div().relative().flex_1().min_h_0().flex().flex_col().child(model).child(pick_card_overlay(cx, light, "3d", None, &card)).into_any_element()
+            } else {
+                model
             };
             div().size_full().flex().flex_col().child(bar).child(measured_body(model)).into_any_element()
         }
@@ -2288,5 +2410,26 @@ mod tests {
         }
         assert_eq!(shown("", "/p/x.kicad_sch").map(|x| x.0), Some("schematic".into()));
         assert_eq!(shown("nonsense", "/p/readme.txt"), None);
+    }
+
+    #[test] fn kicad_mode_switcher_labels_show_both_modes_and_keep_log_kind() {
+        assert_eq!(kicad_mode_labels(false, false), ("Viewer", "KiCad", "edit"));
+        assert_eq!(kicad_mode_labels(false, true), ("Viewer", "Opening…", "opening"));
+        assert_eq!(kicad_mode_labels(true, false), ("Viewer", "KiCad", "view"));
+        assert_eq!(kicad_mode_labels(true, true), ("Viewer", "KiCad", "view"));
+    }
+    #[test] fn pick_card_shows_in_docked_tiles_and_3d_prefers_richer_card() {
+        assert!(shows_pick_card(0), "standalone board/schematic shows inspector card");
+        assert!(!shows_pick_card(1) && !shows_pick_card(2), "legacy split uses top bar chip");
+        assert!(shows_pick_card(3) && shows_pick_card(7), "docked side-by-side tiles show inspector card");
+
+        let viewer = j(r#"{"probe":"footprint R6;ref=R6"}"#);
+        let bare = solid_probe_card(&viewer, std::iter::empty()).expect("3D click yields card");
+        assert_eq!(probe_words(&bare), vec!["R6"]);
+
+        let rich = super::super::plot::card("pad 1;ref=R6;value=220kR;net=VBAT;footprint=R_0402").unwrap();
+        let got = solid_probe_card(&viewer, [rich]).expect("richer mounted card wins for matching ref");
+        assert!(got.rows.iter().any(|(k, v)| k == "value" && v == "220kR"));
+        assert!(solid_probe_card(&j("{}"), std::iter::empty()).is_none());
     }
 }

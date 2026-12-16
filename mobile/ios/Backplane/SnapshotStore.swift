@@ -39,13 +39,17 @@ struct ThreadSnapshot: Codable, Equatable {
     var older: String?
     var hashes: [String: String]
     var ids: [String]
-    var pageStarts: [String: String]? = nil
 }
 
 /// Split, hub-isolated, atomic disk snapshot store.
 /// Reads of `shell.json` and the single active thread are tiny and synchronous for zero-flash first paint;
 /// all writes encode and flush atomically on a dedicated background serial queue (zero main-thread I/O stalls).
 final class SnapshotStore: @unchecked Sendable {
+    /// Maximum committed entries persisted per conversation window across launches (#2432).
+    static let maxSavedEntriesPerThread = 128
+    /// Maximum total bytes retained across cached thread snapshot files per hub (#2432).
+    static let maxTotalThreadBytes = 12 * 1024 * 1024
+
     private let baseDir: URL
     private let ioQueue = DispatchQueue(label: "dev.backplane.snapshot-store", qos: .utility)
 
@@ -120,28 +124,60 @@ final class SnapshotStore: @unchecked Sendable {
         }
     }
 
-    /// Atomic background write of one or more thread snapshots, plus pruning of stale thread files.
-    /// Always pins `pinnedThreadIds` (e.g. active thread + Mailroom/bot threads) so they are never evicted.
+    /// Atomic background write of one or more thread snapshots, plus pruning of stale thread files
+    /// and enforcement of a total storage cap (`maxTotalBytes`, evicting oldest non-pinned files first).
     func saveThreadsAsync(
         hubKey: String,
         snapshots: [ThreadSnapshot],
         keepIds: Set<String>,
+        pinnedIds: Set<String> = [],
+        maxTotalBytes: Int = SnapshotStore.maxTotalThreadBytes,
         onComplete: (@Sendable () -> Void)? = nil
     ) {
         let dir = threadsDir(for: hubKey)
         let items: [(URL, ThreadSnapshot)] = snapshots.map { (threadURL(for: hubKey, threadId: $0.threadId), $0) }
         let keepFiles = Set(keepIds.map { "\(Self.safeName($0)).json" })
+        let pinnedFiles = Set(pinnedIds.map { "\(Self.safeName($0)).json" })
         ioQueue.async {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let enc = JSONEncoder()
             for (url, snap) in items {
                 if let data = try? enc.encode(snap) {
                     try? data.write(to: url, options: .atomic)
                 }
             }
-            if !keepFiles.isEmpty, let existing = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            if !keepFiles.isEmpty, let existing = try? fm.contentsOfDirectory(atPath: dir.path) {
                 for file in existing where file.hasSuffix(".json") && !keepFiles.contains(file) {
-                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
+                    try? fm.removeItem(at: dir.appendingPathComponent(file))
+                }
+            }
+            if maxTotalBytes > 0, let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                var records: [(url: URL, name: String, size: Int, mtime: Date)] = []
+                var total = 0
+                for url in urls where url.pathExtension == "json" {
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    let sz = vals?.fileSize ?? 0
+                    let mt = vals?.contentModificationDate ?? .distantPast
+                    total += sz
+                    records.append((url, url.lastPathComponent, sz, mt))
+                }
+                if total > maxTotalBytes {
+                    let evictable = records
+                        .filter { !pinnedFiles.contains($0.name) }
+                        .sorted { a, b in
+                            if a.mtime != b.mtime { return a.mtime < b.mtime }
+                            return a.name < b.name
+                        }
+                    for rec in evictable where total > maxTotalBytes {
+                        if (try? fm.removeItem(at: rec.url)) != nil {
+                            total -= rec.size
+                        }
+                    }
                 }
             }
             onComplete?()
@@ -179,6 +215,42 @@ enum SnapshotReconcile {
         let ids: [String]
     }
 
+    /// A known page start and the hub `before` cursor immediately preceding it, so trimming a
+    /// long in-memory conversation window down to `maxSavedEntriesPerThread` snaps cleanly to a
+    /// valid pagination boundary without losing intermediate entries.
+    struct PageBoundary: Equatable, Sendable {
+        let firstEntryId: String
+        let cursorBefore: String?
+    }
+
+    /// Trims a committed conversation window to at most `limit` newest entries while keeping
+    /// a consistent `older` resume cursor (#2432).
+    static func trimWindowForDisk(
+        entries: [DEntry],
+        older: String?,
+        boundaries: [PageBoundary] = [],
+        limit: Int = SnapshotStore.maxSavedEntriesPerThread
+    ) -> (entries: [DEntry], older: String?) {
+        guard limit > 0 else { return ([], older) }
+        guard entries.count > limit else { return (entries, older) }
+        var indexById: [String: Int] = [:]
+        indexById.reserveCapacity(entries.count)
+        for (i, e) in entries.enumerated() {
+            if indexById[e.id] == nil { indexById[e.id] = i }
+        }
+        var best: (idx: Int, cursor: String?)? = nil
+        for b in boundaries {
+            guard let idx = indexById[b.firstEntryId], entries.count - idx <= limit else { continue }
+            if best == nil || idx < best!.idx {
+                best = (idx, b.cursorBefore)
+            }
+        }
+        if let best {
+            return (Array(entries[best.idx...]), best.cursor)
+        }
+        return (Array(entries.suffix(limit)), older)
+    }
+
     /// Computes the set of thread IDs whose snapshots should be retained on disk:
     /// active thread + all bot/Mailroom threads + top `limit` recent threads.
     static func pinnedThreadIds(
@@ -191,23 +263,6 @@ enum SnapshotReconcile {
         if let active = activeThreadId, !active.isEmpty { keep.insert(active) }
         for b in botThreadIds where !b.isEmpty { keep.insert(b) }
         return keep
-    }
-
-    // The hub pages by ordinal, not entry ID. Resume from a known page
-    // boundary inside the retained window. An overlapping page is deduplicated.
-    static func historyWindow(_ entries: [DEntry], older: String?, starts: [String: String],
-                              limit: Int = 128) -> (entries: [DEntry], older: String?, starts: [String: String]) {
-        let committed = entries.filter { !$0.sending && !$0.failed }
-        let window = Array(committed.suffix(limit))
-        var retained = [String: String]()
-        var resume: String?
-        for entry in window {
-            if let cursor = starts[entry.id] {
-                retained[entry.id] = cursor
-                if resume == nil { resume = cursor }
-            }
-        }
-        return (window, window.count == committed.count ? older : (resume ?? "0"), retained)
     }
 
     /// Merges a `thread.open` reply into existing cached/loaded entries without:

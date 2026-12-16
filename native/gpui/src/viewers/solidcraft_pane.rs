@@ -641,6 +641,13 @@ pub fn sync_banner(info: &Value) -> Option<SyncBanner> {
     }
 }
 
+/// Whether an explicit `viewer_show` / reload follow should send `editor.solidcraft.open`
+/// even when targeting the same path currently open (the hub queues during `starting` and
+/// compares on-disk content/stat when `ready`, fast-pathing unchanged files while reloading updated ones).
+pub fn needs_follow_open(attached: bool, state: &str, wanted_file: &str) -> bool {
+    attached && matches!(state, "ready" | "starting") && !wanted_file.is_empty()
+}
+
 /// Whether `editor.solidcraft.open` should be sent for live file-follow without respawning.
 pub fn needs_file_open(
     attached: bool,
@@ -1107,8 +1114,8 @@ impl SolidCraftPane {
         cx.notify();
     }
 
-    pub fn open_file(&mut self, file: &str, cx: &mut Context<Self>) {
-        let resolved = if self.remote.is_some() {
+    fn resolve_target_file(&self, file: &str) -> String {
+        if self.remote.is_some() {
             let f = norm_path(file);
             if f.is_empty() {
                 String::new()
@@ -1119,13 +1126,43 @@ impl SolidCraftPane {
             }
         } else {
             resolve_file_path(&self.root, file)
-        };
+        }
+    }
+
+    pub fn open_file(&mut self, file: &str, cx: &mut Context<Self>) {
+        let resolved = self.resolve_target_file(file);
         if resolved.is_empty() || norm_path(&resolved) == norm_path(&self.file) {
             return;
         }
         self.file = resolved;
         if matches!(self.info["state"].as_str(), Some("stopped" | "failed")) {
             self.reattach();
+        } else {
+            self.sync_open_file();
+        }
+        cx.notify();
+    }
+
+    /// Open `file` or ask the hub to reload it if it is already the active file and changed on disk.
+    /// Used by explicit `viewer_show` follow so updating the same `.step`/`.sc` path never leaves stale geometry.
+    pub fn open_or_reload_file(&mut self, file: &str, cx: &mut Context<Self>) {
+        let resolved = self.resolve_target_file(file);
+        if resolved.is_empty() {
+            return;
+        }
+        let same = norm_path(&resolved) == norm_path(&self.file);
+        self.file = resolved;
+        if matches!(self.info["state"].as_str(), Some("stopped" | "failed")) {
+            self.reattach();
+        } else if same {
+            let state = self.info["state"].as_str().unwrap_or("");
+            if needs_follow_open(self.attached, state, &self.file) {
+                self.sent_file = self.file.clone();
+                self.rpc(
+                    "editor.solidcraft.open",
+                    self.with_remote(json!({"project": self.root, "file": self.file})),
+                );
+            }
         } else {
             self.sync_open_file();
         }
@@ -1355,8 +1392,7 @@ impl SolidCraftPane {
             return;
         };
         if let Some(pid) = self.info["pid"].as_u64().filter(|p| *p > 0) {
-            #[cfg(not(windows))]
-            if !nc::adopt(pid as u32, c, self.toplevel).is_empty() {
+            if !nc::adopt_window(pid as u32, c, self.toplevel).is_empty() {
                 self.placed = None;
                 cx.notify();
             }
@@ -2394,6 +2430,11 @@ pub struct SolidCraftWindow {
 
 impl Render for SolidCraftWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::streamer::is_on() {
+            return div().size_full().flex().items_center().justify_center()
+                .bg(crate::theme::color(self.light, "bg")).text_color(crate::theme::color(self.light, "text"))
+                .child(crate::i18n::t("gpui.streamer.cover"));
+        }
         let light = self.pane.read(cx).light;
         self.light = light;
         let c = |n: &str| crate::theme::color(light, n);
@@ -2469,6 +2510,7 @@ impl Render for SolidCraftWindow {
 }
 
 pub(crate) fn window_title(root: &str) -> String {
+    if crate::streamer::is_on() { return /* i18n-ok: product name */ "SolidCraft — Backplane".into() }
     let name = std::path::Path::new(root)
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -2808,7 +2850,7 @@ impl Backplane {
                 Some(ref base) if is_abs_path(path) => new_part_rel(base, path),
                 _ => path.to_string(),
             };
-            pane.update(cx, |p, cx| p.open_file(&next, cx));
+            pane.update(cx, |p, cx| p.open_or_reload_file(&next, cx));
         }
     }
 
@@ -3032,8 +3074,8 @@ mod tests {
 
     #[test]
     fn the_install_words_say_the_size_as_settings_does() {
-        let rt = json!({"installed": false, "offer": {"available": true, "version": "0.56.0", "size": 174770849u64}});
-        assert_eq!(crate::i18n::with_lang("en", || install_words(&rt)), "Install SolidCraft 0.56.0 (about 167 MB) to view and edit STEP, SolidCraft, STL, and mesh files.");
+        let rt = json!({"installed": false, "offer": {"available": true, "version": "0.64.0", "size": 208110782u64}});
+        assert_eq!(crate::i18n::with_lang("en", || install_words(&rt)), "Install SolidCraft 0.64.0 (about 198 MB) to view and edit STEP, SolidCraft, STL, and mesh files.");
         assert_eq!(crate::i18n::with_lang("en", || install_words(&json!({"installed": false}))), "Install SolidCraft to view and edit STEP, SolidCraft, STL, and mesh files.");
     }
     #[test]
@@ -3064,6 +3106,13 @@ mod tests {
         assert!(!needs_file_open(true, "ready", "/p/a.step", "/p/a.step", ""));
         assert!(!needs_file_open(true, "ready", "/p/a.step", "", "/p/a.step"));
         assert!(needs_file_open(true, "ready", "/p/b.sc", "/p/a.step", "/p/a.step"));
+        // Explicit `viewer_show` follow (`needs_follow_open`) does NOT short-circuit on same path,
+        // and queues cleanly while `starting` as well as reloading when `ready`.
+        assert!(!needs_follow_open(false, "ready", "/p/a.step"));
+        assert!(!needs_follow_open(true, "stopped", "/p/a.step"));
+        assert!(needs_follow_open(true, "starting", "/p/a.step"));
+        assert!(!needs_follow_open(true, "ready", ""));
+        assert!(needs_follow_open(true, "ready", "/p/a.step"));
     }
 
     #[test]

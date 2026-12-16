@@ -43,6 +43,10 @@ fn quote_tool() -> Value {
         json!({"dir":prop("The order's folder, from this thread's folder.")}), json!(["dir"]))
 }
 fn status_tool() -> Value { def("order_status", "Where this thread's last quote or order stands: waiting, quoted (with its total), paid, placed, shipped (with tracking) or delivered.", json!({}), json!([])) }
+fn cancel_tool() -> Value {
+    def("order_cancel", "Cancel this thread's unpaid order and remove the Order card from the chat (or dismiss a delivered/expired/failed order card). Use when the person clicked Buy it by mistake, changed their mind, or asks to remove the order card.",
+        json!({"reason": prop("Optional short reason why the order is being cancelled or dismissed.")}), json!([]))
+}
 fn ask_tool() -> Value {
     def("order_ask", "Ask the person one question, shown in its own card above the message box on every device: choices they can tap, or with typed a box to type the answer in (where it ships); they may always type their own answer. Answers at once: end your turn, and their answer comes as their next message, however long they take.",
         json!({"question":prop("The question, short and plain."),"options":{"type":"array","items":{"type":"string"},"description":"Two to four short choices, the likely one first; none with typed."},
@@ -52,7 +56,7 @@ fn ask_tool() -> Value {
 /// Bots.order.tools: what a thread's agent is shown: none with Ordering off, a buy thread's own only in a buy thread.
 pub fn defs(on: bool, buy: bool) -> Vec<Value> {
     if !on { return vec![] }
-    let mut v = if buy { vec![quote_tool(), status_tool(), ask_tool()] } else { vec![] }; v.push(review_tool()); v
+    let mut v = if buy { vec![quote_tool(), status_tool(), ask_tool(), cancel_tool()] } else { vec![] }; v.push(review_tool()); v
 }
 pub async fn listed(ag: &Arc<Agents>, thread: &str) -> Vec<Value> { let w = ag.world().await; defs(w.setting("order.enabled") != "off", !w.setting(&format!("buy.{thread}")).is_empty()) }
 
@@ -65,6 +69,7 @@ pub async fn call(ag: &Arc<Agents>, thread: &str, name: &str, a: &Value) -> (boo
         "order_ask" => question(ag, thread, a).await,
         "order_quote" => quote(ag, thread, &cwd, a).await,
         "order_status" => status(ag, thread).await,
+        "order_cancel" => cancel_order(ag, thread, a).await,
         "order_review" => match sv(a, "action") {
             "gate" => gate(ag, thread, &cwd).await,
             "record" if crate::copy::on() => fail(crate::copy::HOME_ONLY),
@@ -238,8 +243,70 @@ pub fn id_ok(id: &str) -> bool { id.starts_with("q_") && id.len() <= 80 && id.by
 fn pay_of(server: &str, qid: &str, token: &str) -> String { format!("{server}/q/{qid}?t={token}") }
 #[derive(Clone)]
 struct Rec { id: String, token: String, thread: String, server: String, boards: bool }
-/// The board kinds of a fab file / manifest part (usage counts paid orders with at least one).
-pub const BOARD_KINDS: &[&str] = &["pcb", "flex", "hdi", "aluminum", "copper_core", "rogers", "ptfe"];
+/// Allowed `options` keys per `fab-spec` kind (matching `deploy/skills/fab-spec/SKILL.md`).
+/// Returns `None` for an unrecognized kind so callers do not false-positive on future kinds.
+pub fn allowed_fab_options(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "pcb" => &["layers", "thickness_mm", "color", "finish", "copper_oz", "castellated", "gold_fingers", "panelized"],
+        "flex" => &["layers", "thickness_mm", "coverlay", "stiffener", "emi_shield", "gold_uin", "gold_fingers"],
+        "hdi" => &["layers", "thickness_mm", "steps", "laminate", "color", "finish", "via_fill", "castellated", "gold_fingers", "edge_plating"],
+        "aluminum" => &["thickness_mm", "color", "finish"],
+        "copper_core" => &["thickness_mm", "color"],
+        "rogers" => &["thickness_mm", "color", "finish", "gold_uin", "via_fill"],
+        "ptfe" => &["thickness_mm", "laminate", "finish", "gold_uin", "via_fill"],
+        "3dp" => &["process", "material", "color"],
+        "cnc" => &["material", "finish", "tolerance"],
+        "sheetmetal" => &["material", "thickness_mm", "finish"],
+        _ => return None,
+    })
+}
+
+/// Option keys present in `options` that the order server will reject for `kind` (sorted).
+pub fn unknown_fab_options(kind: &str, options: &Value) -> Vec<String> {
+    let Some(allowed) = allowed_fab_options(kind) else { return vec![] };
+    let Some(obj) = options.as_object() else { return vec![] };
+    let mut bad: Vec<String> = obj.keys().filter(|k| !allowed.contains(&k.as_str())).cloned().collect();
+    bad.sort();
+    bad
+}
+
+/// Whether the order server takes a file of this name. It is the server's own list, kept the same here so the answer comes before the person is asked
+/// to send: a Gerber or drill file by its extension (`.gbr`, `.gbrjob`, `.drl`, `.xln`, `.exc`, `.txt`, `.nc`, `.cnc`, and `.g` with one to three
+/// letters or digits after it: `.gtl`, `.g2`, `.gm1`, `.gko`, `.gta`, `.gd1`...), or one of `.zip`, `.csv`, `.step`, `.stp`, `.dxf`, `.json`, `.md`.
+/// A file the server takes must never be refused here (the order could not be made at all), and one it refuses should be (it would fail after Send).
+pub fn is_accepted_order_file(path: &str) -> bool {
+    // the extension as the server reads it: of the last path component, and none for a dot file (".gbr" is a name, not an extension)
+    let name = path.rsplit('/').next().unwrap_or("");
+    let ext = match name.rfind('.') { Some(i) if i > 0 => name[i + 1..].to_ascii_lowercase(), _ => return false };
+    if matches!(ext.as_str(), "gbr" | "gbrjob" | "drl" | "xln" | "exc" | "txt" | "nc" | "cnc" | "zip" | "csv" | "step" | "stp" | "dxf" | "json" | "md") { return true }
+    ext.strip_prefix('g').is_some_and(|r| (1..=3).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// Fail-early client validation of `manifest.json` before asking the person to send files:
+/// rejects unsupported `parts[*].options` keys and unaccepted file extensions (e.g. `.xlsx`).
+pub fn validate_manifest(m: &Value, files: &[String]) -> Vec<String> {
+    let mut problems = vec![];
+    for p in m["parts"].as_array().into_iter().flatten() {
+        let kind = sv(p, "kind");
+        let bad = unknown_fab_options(kind, &p["options"]);
+        if !bad.is_empty() {
+            let allowed = allowed_fab_options(kind).unwrap_or(&[]).join(", ");
+            let list = bad.iter().map(|k| format!("unknown option for {kind}: {k}")).collect::<Vec<_>>().join("; ");
+            let hint = if kind == "pcb" && bad.iter().any(|k| matches!(k.as_str(), "via_fill" | "impedance" | "impedance_tolerance_pct" | "stackup")) {
+                "  Keep required specifications and contact the fab directly if the order cannot express them."
+            } else {
+                ""
+            };
+            problems.push(format!("{list} (allowed for {kind}: {allowed}).{hint}"));
+        }
+    }
+    for f in files {
+        if !is_accepted_order_file(f) {
+            problems.push(format!("file type not accepted: {f} (a quote takes Gerber and drill files, .zip, .csv, .step, .stp, .dxf, .json and .md)"));
+        }
+    }
+    problems
+}
 /// Whether a manifest's parts hold a board.
 pub fn has_board(m: &Value) -> bool { m["parts"].as_array().into_iter().flatten().any(|p| BOARD_KINDS.contains(&p["kind"].as_str().unwrap_or(""))) }
 /// Usage: an order counts once, the first time it is seen paid or past it (a pilot's test payment is "pilot", never counted), and only with a board.
@@ -289,6 +356,29 @@ fn sendable(cwd: &Path, dir: &str) -> Option<(Value, Vec<String>, String)> {
     let ps: Vec<String> = m["files"].as_object()?.keys().cloned().collect();
     (safe(dir) && !ps.is_empty() && ps.iter().all(|p| safe(p) && abs.join(p).is_file()) && !linked(cwd, dir)).then(|| (m, ps, sha(&bytes)))
 }
+/// Order.finish: every board of the manifest says its finish before the person is asked: the one the agent wrote (the person's or the fab
+/// file's choice) stays; else KiCad's, from the job file exported with its gerbers (or, for a one-board order, the project's board stackup);
+/// else lead-free HASL. The order server's own default was leaded HASL, and a board whose KiCad said no finish went out with it.
+/// The manifest is rewritten only when a finish was added; the person approves (and the server gets) the manifest as it is then.
+pub fn fill_finish(cwd: &Path, dir: &str) {
+    let abs = cwd.join(dir); let f = abs.join("manifest.json");
+    if !safe(dir) || std::fs::symlink_metadata(&f).map_or(true, |m| !m.is_file()) { return }
+    let Some(mut m) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+    let boards = m["parts"].as_array().into_iter().flatten().filter(|p| crate::fab::finish::takes(p["kind"].as_str().unwrap_or(""))).count();
+    let project = || { let pcb = crate::files::kicad::project::read(&crate::files::kicad::canonical::design_root(&cwd.to_string_lossy())).pcb; (!pcb.is_empty()).then(|| crate::fab::finish::of_pcb(Path::new(&pcb))).flatten() };
+    let mut changed = false;
+    for p in m["parts"].as_array_mut().into_iter().flatten() {
+        let kind = p["kind"].as_str().unwrap_or("").to_string(); if !crate::fab::finish::takes(&kind) { continue }
+        let gerbers = p["files"]["gerbers"].as_str().filter(|g| safe(g)).map(|g| abs.join(g));
+        let kicad = gerbers.and_then(|g| crate::fab::finish::of_gerbers(&g)).or_else(|| if boards == 1 { project() } else { None });
+        if let Some(o) = crate::fab::finish::fill(&kind, &p["options"], kicad) { p["options"] = o; changed = true }
+    }
+    if changed { if let Ok(t) = serde_json::to_string_pretty(&m) { let tmp = abs.join(".manifest.json.tmp"); if std::fs::write(&tmp, t + "\n").is_ok() { let _ = crate::plat::fs::rename(&tmp, &f); } } }
+}
+/// The boards' specs for the card (Order.specs) from the manifest that was sent, each assembled board's sides from its positions file.
+pub fn specs(abs: &Path, m: &Value) -> Value {
+    specs_of(m, &|p: &Value| p["files"]["positions"].as_str().filter(|x| safe(x)).and_then(|x| std::fs::read_to_string(abs.join(x)).ok()).map_or(String::new(), |t| sides_in_csv(&t).to_string()))
+}
 /// What the person is deciding on: the folder, the files as listed, the manifest they saw.
 pub struct Asked { thread: String, cwd: PathBuf, dir: String, files: Vec<String>, manifest: String, server: String }
 /// Od.asked: the approval is kept on disk too (`<home>/orders/ask-<id>.json`, 0600), so a hub restarted (or updated) while the person looks at the files
@@ -312,8 +402,10 @@ async fn quote(ag: &Arc<Agents>, thread: &str, cwd: &str, a: &Value) -> (bool, V
     if crate::copy::on() { return fail(COPY_SENDS_NOTHING) }
     let dir = sv(a, "dir").trim().to_string(); let root = PathBuf::from(cwd);
     let (d2, r2) = (dir.clone(), root.clone());
-    let got = tokio::task::spawn_blocking(move || sendable(&r2, &d2)).await.ok().flatten();
+    let got = tokio::task::spawn_blocking(move || { sendable(&r2, &d2)?; fill_finish(&r2, &d2); sendable(&r2, &d2) }).await.ok().flatten();
     let Some((m, files, manifest)) = got else { return fail(&format!("no manifest.json with files to send in {dir} (paths must stay inside the folder, plain characters only, and the folder must hold plain files, no links)")) };
+    let problems = validate_manifest(&m, &files);
+    if !problems.is_empty() { return fail(&problems.join(" | ")) }
     let server = crate::settings::fab::server_of(&ag.hub.setting("order.server").await.unwrap_or_default());
     if server.is_empty() { return fail("the order server setting is not a usable address (https, or http to this machine only): nothing was sent") }
     let now = now_s(); let ask = hub_id("q", now, ag.seq_n()); let detail = ask_detail(&dir, &m, &files, &server);
@@ -338,7 +430,7 @@ pub fn answered(ag: &Arc<Agents>, ask: &str, thread: &str, answer: &str) {
 
 // ---- sending and following ----
 
-fn heads(install: &str) -> Vec<String> { vec![format!("X-Backplane-Install: {install}"), "Accept: application/json".into()] }
+fn heads(install: &str) -> Vec<String> { vec![format!("X-Backplane-Install: {install}"), crate::settings::fab::version_header(), "Accept: application/json".into()] }
 /// Od.upload: one multipart request from the order's folder, by the checked relative paths; its URL and headers in a 0600 config, never on the command line.
 fn upload(home: &Path, server: &str, install: &str, dir: &Path, ps: &[String]) -> Value {
     let q = crate::settings::webhook::q; let sec = home.join("secrets");
@@ -356,7 +448,7 @@ fn upload(home: &Path, server: &str, install: &str, dir: &Path, ps: &[String]) -
 }
 async fn get(home: &Path, r: &Rec) -> Value {
     let (home, r) = (home.to_path_buf(), r.clone());
-    tokio::task::spawn_blocking(move || { let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home))];
+    tokio::task::spawn_blocking(move || { let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home)), crate::settings::fab::version_header()];
         let (c, b) = crate::settings::fab::curl(&home, &format!("{}/v1/quotes/{}", r.server, r.id), &hs, None); crate::settings::fab::est_got(&c, &b) }).await.unwrap_or(Value::Null)
 }
 /// Hub.order.wake: the agent hears what came of it as a system note (the conversation hides it), and a quote on its way no longer is.
@@ -432,7 +524,11 @@ async fn go(ag: &Arc<Agents>, q: Asked) {
     }).await.unwrap_or(Value::Null);
     let (id, token) = (sv(&up, "id"), sv(&up, "token"));
     if token.is_empty() || !id_ok(id) { return wake(ag, &th, &format!("The files were not taken: {}.", up["error"].as_str().unwrap_or("no answer"))).await }
-    let boards = std::fs::read(q.cwd.join(&q.dir).join("manifest.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map_or(false, |m| has_board(&m));
+    let abs = q.cwd.join(&q.dir); let man = std::fs::read(abs.join("manifest.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let boards = man.as_ref().map_or(false, has_board);
+    // the boards' specs as sent, for the card's last step: the person checks them before Buy now
+    let sp = man.as_ref().map_or(json!([]), |m| specs(&abs, m));
+    ag.commit_events(vec![json!({"$":"SettingSet","key":format!("order.specs.{th}"),"value":sp.to_string(),"at":now_s()})]).await;
     let r = Rec { id: id.into(), token: token.into(), thread: th, server: q.server.clone(), boards };
     let _ = keep(&home, &r, "quoting"); poll(ag.clone(), r).await;
 }
@@ -445,6 +541,51 @@ async fn status(ag: &Arc<Agents>, thread: &str) -> (bool, Value) {
     let Some((r, _)) = records(&home).into_iter().find(|(r, _)| r.thread == thread) else { return (true, json!("no quote yet in this thread")) };
     if crate::copy::on() { return fail(COPY_SENDS_NOTHING) }
     (true, json!(said(&get(&home, &r).await).to_string()))
+}
+
+/// Cancel an unpaid order (or dismiss a terminal order card) directly from the buy thread's agent.
+async fn cancel_order(ag: &Arc<Agents>, thread: &str, a: &Value) -> (bool, Value) {
+    if crate::copy::on() { return fail(crate::copy::HOME_ONLY) }
+    let src = ag.hub.setting(&format!("buy.{thread}")).await.unwrap_or_default();
+    if src.is_empty() { return fail("no active order on this thread") }
+    let quote_raw = ag.hub.setting(&format!("order.quote.{thread}")).await.unwrap_or_default();
+    let q: Value = serde_json::from_str(&quote_raw).unwrap_or(Value::Null);
+    let qstate = sv(&q, "state");
+    if !can_cancel_state(qstate) {
+        return fail("Cannot cancel an order that has already been paid or placed");
+    }
+    let last = ag.hub.setting(&format!("buy.last.{src}")).await.unwrap_or_default();
+    let now = now_s();
+    let mut ev = vec![
+        json!({"$":"SettingSet","key":format!("buy.{thread}"),"value":"","at":now}),
+        json!({"$":"SettingSet","key":format!("order.wait.{thread}"),"value":"","at":now}),
+        json!({"$":"SettingSet","key":format!("order.quote.{thread}"),"value":"","at":now}),
+    ];
+    if last == thread {
+        ev.push(json!({"$":"SettingSet","key":format!("buy.last.{src}"),"value":"","at":now}));
+    }
+    let open_order_asks: Vec<(String, String)> = {
+        let w = ag.world().await;
+        w.asks.iter()
+            .filter(|(_, ask)| ask.thread == thread && (ask.tool.starts_with("order_ask") || ask.tool == "order_quote"))
+            .map(|(id, ask)| (id.clone(), ask.tool.clone()))
+            .collect()
+    };
+    let closed_asks = open_order_asks.len();
+    for (aid, tool) in &open_order_asks {
+        ag.order_asks.lock().unwrap().remove(aid);
+        ev.push(json!({"$":"AskClosed","id":aid,"answer":"cancelled","at":now}));
+        if tool == PICK_TOOL {
+            ev.push(json!({"$":"SettingSet","key":pick_key(aid),"value":"","at":now}));
+        }
+        ev.push(ag.pending_ev(thread, 0, aid, now).await);
+    }
+    let reason = sv(a, "reason").trim();
+    let base = if is_terminal_state(qstate) { "Order dismissed" } else { "Order cancelled" };
+    let summary = if reason.is_empty() { base.to_string() } else { format!("{base}: {reason}") };
+    ev.push(json!({"$":"ActivityLogged","thread":thread,"act":hub_id("k", now, ag.seq_n()),"tone":"info","kind":"order","summary":summary,"at":now}));
+    ag.commit_events(ev).await;
+    (true, json!({"cancelled": true, "closed_asks": closed_asks, "summary": summary}))
 }
 /// Od.resume: at start, every order not done is followed again, and a quote the hub was getting is waited on and posted. On a copy: nothing, not even the links.
 pub fn resume(ag: Arc<Agents>) {
@@ -466,9 +607,94 @@ pub fn resume(ag: Arc<Agents>) {
     });
 }
 
+// ---- notes for manufacturing, sent before the pay link opens ----
+
+/// The notes as the order server keeps them: line ends made plain, trimmed; Err when longer than it takes.
+pub fn notes_text(raw: &str) -> Result<String, String> {
+    let t = raw.replace("\r\n", "\n").trim().to_string();
+    if t.chars().count() > NOTES_MAX { return Err(format!("Notes can be at most {NOTES_MAX} characters.")) }
+    Ok(t)
+}
+/// Why the order server did not take the notes, in the person's words.
+pub fn notes_refused(code: &str, body: &str) -> String {
+    let said = serde_json::from_str::<Value>(body).ok().and_then(|v| v["detail"].as_str().or(v["error"].as_str()).map(str::to_string)).filter(|s| !s.trim().is_empty());
+    let why = match code {
+        "000" => crate::settings::fab::UNREACHABLE.to_string(),
+        "409" => "this quote is already paid, so its notes can no longer change".to_string(),
+        _ => said.unwrap_or_else(|| format!("the order server said {code}")),
+    };
+    format!("Your notes were not sent, so checkout did not open: {why}.")
+}
+/// `order.notes {thread, notes}`: Buy now with notes. The notes go to the order server first (`POST /v1/quotes/<id>/notes` with the quote's
+/// token); only once it has them does the answer carry the pay link for the client to open. A failure answers why and no link, so notes
+/// are never lost on the way to a payment. Empty notes send nothing and answer the link.
+async fn notes(hub: &Arc<crate::hub::Hub>, p: &Value) -> Result<Value, String> {
+    if crate::copy::on() { return Err(COPY_SENDS_NOTHING.into()) }
+    let thread = sv(p, "thread"); let text = notes_text(sv(p, "notes"))?;
+    let sum: Value = serde_json::from_str(&hub.setting(&format!("order.quote.{thread}")).await.unwrap_or_default()).unwrap_or(Value::Null);
+    let qid = sv(&sum, "id").to_string(); let home = hub.cfg.home.clone();
+    let (h2, q2, t2) = (home.clone(), qid.clone(), thread.to_string());
+    let rec = tokio::task::spawn_blocking(move || records(&h2).into_iter().map(|(r, _)| r).find(|r| r.id == q2 && r.thread == t2)).await.ok().flatten();
+    let Some(r) = rec.filter(|_| !thread.is_empty() && id_ok(&qid)) else { return Err("This thread has no quote to pay.".into()) };
+    let link = pay_of(&r.server, &r.id, &r.token);
+    if text.is_empty() { return Ok(json!({"pay": link, "notes": false})) }
+    let body = json!({"notes": text}).to_string();
+    let (code, out) = tokio::task::spawn_blocking(move || {
+        let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home)), crate::settings::fab::version_header(), "Content-Type: application/json".into(), "Accept: application/json".into()];
+        crate::settings::fab::curl(&home, &format!("{}/v1/quotes/{}/notes", r.server, r.id), &hs, Some(&body))
+    }).await.unwrap_or(("000".into(), String::new()));
+    if code.starts_with('2') { Ok(json!({"pay": link, "notes": true})) } else { Err(notes_refused(&code, &out)) }
+}
+pub struct OrderRpc;
+impl crate::api::RpcHandler for OrderRpc {
+    fn methods(&self) -> &'static [&'static str] { &["order.notes"] }
+    fn call<'a>(&'a self, hub: &'a Arc<crate::hub::Hub>, _who: &'a crate::api::Caller, id: &'a Value, _method: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
+        Box::pin(async move { vec![match notes(hub, p).await { Ok(r) => json!({"t":"reply","id":id,"ok":true,"result":r}), Err(e) => json!({"t":"reply","id":id,"ok":false,"error":e}) }] })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    const JOB: &str = r#"{"GeneralSpecs":{"LayerNumber":2,"BoardThickness":1.6,"Finish":"None"}}"#;
+    fn man(d: &Path, parts: Value) { put(d.join("mfg/1/manifest.json"), &json!({"spec":1,"ship_to":"JP","parts":parts,"files":{"a/gerbers/a-F_Cu.gbr":"h"}}).to_string()); put(d.join("mfg/1/a/gerbers/a-F_Cu.gbr"), "g") }
+    fn finish_of(d: &Path, i: usize) -> Value { serde_json::from_str::<Value>(&std::fs::read_to_string(d.join("mfg/1/manifest.json")).unwrap()).unwrap()["parts"][i]["options"]["finish"].clone() }
+    #[test] fn a_board_never_goes_leaded_unless_kicad_or_a_choice_says_so() {
+        // the customer's case: KiCad's job file says "None", the manifest no finish: lead-free, not the server's leaded default
+        let d = tmp("fin-none"); man(&d, json!([{"name":"Main","kind":"pcb","qty":5,"options":{"layers":2},"files":{"gerbers":"a/gerbers"}}])); put(d.join("mfg/1/a/gerbers/a-job.gbrjob"), JOB);
+        fill_finish(&d, "mfg/1"); assert_eq!(finish_of(&d, 0), "hasl_lead_free"); assert!(sendable(&d, "mfg/1").is_some(), "the rewritten manifest still sends");
+        let d = tmp("fin-kicad"); man(&d, json!([{"name":"Main","kind":"pcb","qty":5,"files":{"gerbers":"a/gerbers"}}])); put(d.join("mfg/1/a/gerbers/a-job.gbrjob"), &JOB.replace("None", "HAL SnPb"));
+        fill_finish(&d, "mfg/1"); assert_eq!(finish_of(&d, 0), "hasl", "KiCad said leaded: it is what the designer chose");
+        let d = tmp("fin-chosen"); man(&d, json!([{"name":"Main","kind":"pcb","qty":5,"options":{"finish":"enig"},"files":{"gerbers":"a/gerbers"}},{"name":"Case","kind":"3dp","qty":1}])); put(d.join("mfg/1/a/gerbers/a-job.gbrjob"), &JOB.replace("None", "HAL SnPb"));
+        let before = std::fs::read_to_string(d.join("mfg/1/manifest.json")).unwrap(); fill_finish(&d, "mfg/1");
+        assert_eq!(std::fs::read_to_string(d.join("mfg/1/manifest.json")).unwrap(), before, "a chosen finish wins and nothing is rewritten");
+        let d = tmp("fin-agent"); man(&d, json!([{"name":"Main","kind":"pcb","qty":5,"options":{"finish":"hasl"},"files":{"gerbers":"a/gerbers"}}])); put(d.join("mfg/1/a/gerbers/a-job.gbrjob"), JOB);
+        fill_finish(&d, "mfg/1"); assert_eq!(finish_of(&d, 0), "hasl_lead_free", "an agent's plain hasl is lead-free unless KiCad says leaded");
+    }
+    #[test] fn the_boards_specs_say_everything_paid_for_in_words() {
+        let m = json!({"parts":[{"name":"Main board","kind":"pcb","qty":5,"assemble":2,"options":{"layers":4,"thickness_mm":1.2,"color":"black","finish":"hasl","copper_oz":2},"files":{"positions":"p.csv"}},
+            {"name":"Strip","kind":"flex","qty":10,"options":{"finish":"enig"}},{"name":"Case","kind":"3dp","qty":1},{"name":"Bare","kind":"pcb","qty":5}]});
+        let sp = specs_of(&m, &|p: &Value| if p["files"]["positions"] == "p.csv" { sides_in_csv("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer\nR1,1k,0402,1,2,0,top\nU1,x,QFN,3,4,90,bottom\n").into() } else { String::new() });
+        let rows = |i: usize| sp[i]["rows"].as_array().unwrap().iter().map(|r| format!("{}={}", r["label"].as_str().unwrap(), r["value"].as_str().unwrap())).collect::<Vec<_>>().join("; ");
+        assert_eq!(sp.as_array().unwrap().len(), 3, "boards only: {sp}"); assert_eq!(sp[0]["name"], "Main board");
+        assert_eq!(rows(0), "Copper layers=4; Thickness=1.2 mm; Solder mask=Black; Surface finish=HASL with lead; Copper weight=2 oz; Quantity=5; Assembled=2; Assembly sides=Both sides");
+        assert_eq!(rows(1), "Surface finish=ENIG; Quantity=10; Assembled=No", "another kind shows only what it says");
+        assert_eq!(rows(2), "Copper layers=2; Thickness=1.6 mm; Solder mask=Green; Surface finish=Lead-free HASL; Copper weight=1 oz; Quantity=5; Assembled=No", "a rigid board's defaults, never leaded");
+        let panel_sp = specs_of(&json!({"parts":[{"name":"Panel","kind":"pcb","qty":5,"options":{"layers":4,"finish":"enig","panelized":true}}]}), &|_| String::new());
+        let panel_rows = panel_sp[0]["rows"].as_array().unwrap().iter().map(|r| format!("{}={}", r["label"].as_str().unwrap(), r["value"].as_str().unwrap())).collect::<Vec<_>>().join("; ");
+        assert!(panel_rows.contains("Delivery format=Panelized"), "{panel_rows}");
+        assert_eq!(sides_in_csv("Ref,Side\nR1,top\n"), "Top side"); assert_eq!(sides_in_csv("Ref,X\nR1,1\n"), "");
+        // shown on the card once the quote is there, not before
+        let mut q = ready(false); q["id"] = json!("q_spec"); let quoted = card("L", false, false, false, false, &sum(&q));
+        assert_eq!(with_specs(quoted, &sp.to_string())["specs"], sp); assert!(with_specs(card("L", false, true, false, false, ""), &sp.to_string()).get("specs").is_none());
+        assert!(with_specs(card("L", false, false, false, false, &sum(&q)), "").get("specs").is_none());
+    }
+    #[test] fn notes_are_the_servers_size_and_a_refusal_says_why() {
+        assert_eq!(notes_text(" lead-free only\r\nplain box \n").unwrap(), "lead-free only\nplain box"); assert_eq!(notes_text(&"x".repeat(2000)).unwrap().len(), 2000);
+        assert!(notes_text(&"é".repeat(2001)).unwrap_err().contains("2000"));
+        assert!(notes_refused("409", r#"{"detail":"this quote is already paid; email us to change its notes"}"#).contains("already paid")); assert!(notes_refused("400", r#"{"detail":"notes must be text"}"#).ends_with("notes must be text."));
+        assert!(notes_refused("000", "").contains("not reachable")); assert!(notes_refused("502", "<html>").contains("said 502"));
+    }
     #[test] fn a_paid_board_order_counts_once_and_nothing_else_does() {
         assert!(counts_order("quoted", "paid", true) && counts_order("quoted", "shipped", true), "first seen paid, or later when polling missed paid");
         assert!(!counts_order("paid", "placed", true) && !counts_order("quoted", "pilot", true) && !counts_order("quoted", "expired", true) && !counts_order("quoted", "paid", false));
@@ -602,7 +828,33 @@ mod tests {
     }
     #[test] fn order_tools_follow_ordering_and_the_buy_thread() {
         let names = |on, buy| defs(on, buy).iter().map(|t| sv(t, "name").to_string()).collect::<Vec<_>>();
-        assert!(names(false, true).is_empty(), "Ordering off lists none"); assert_eq!(names(true, false), ["order_review"], "every thread reviews"); for n in ["order_quote", "order_status", "order_ask", "order_review"] { assert!(names(true, true).contains(&n.to_string()), "{n}") }
+        assert!(names(false, true).is_empty(), "Ordering off lists none"); assert_eq!(names(true, false), ["order_review"], "every thread reviews"); for n in ["order_quote", "order_status", "order_ask", "order_cancel", "order_review"] { assert!(names(true, true).contains(&n.to_string()), "{n}") }
         for t in defs(true, true) { assert_eq!(t["inputSchema"]["type"], "object"); assert!(!sv(&t, "description").is_empty()); }
+    }
+    #[test] fn validate_manifest_catches_unsupported_pcb_options_and_xlsx_files_early() {
+        assert!(unknown_fab_options("pcb", &json!({"layers": 4, "thickness_mm": 1.6, "finish": "enig", "castellated": true, "panelized": true})).is_empty());
+        assert!(unknown_fab_options("hdi", &json!({"layers": 6, "via_fill": "epoxy_filled", "steps": 2})).is_empty());
+        assert_eq!(
+            unknown_fab_options("pcb", &json!({"layers": 4, "via_fill": "epoxy_filled", "impedance": true, "impedance_tolerance_pct": 10, "stackup": "example"})),
+            vec!["impedance", "impedance_tolerance_pct", "stackup", "via_fill"]
+        );
+        assert!(is_accepted_order_file("main/gerbers/board-F_Cu.gtl"));
+        assert!(is_accepted_order_file("main/gerbers/board-In1_Cu.g1"));
+        assert!(is_accepted_order_file("main/gerbers/board-Edge_Cuts.gm1"));
+        assert!(is_accepted_order_file("main/gerbers/board-PTH.drl"));
+        assert!(is_accepted_order_file("main/bom.csv"));
+        assert!(is_accepted_order_file("main/gerbers.zip"));
+        assert!(!is_accepted_order_file("main/gerbers/Required_impedance_control.xlsx"));
+        assert!(!is_accepted_order_file("main/notes.pdf"));
+        // the order server's list, name for name (its `is_gerber` and `OTHER_EXT`): what it takes is never refused here, what it refuses is
+        for ok in ["b.gbr", "b.gbrjob", "b.GTL", "b.gbl", "b.gto", "b.gbo", "b.gts", "b.gbs", "b.gtp", "b.gbp", "b.gko", "b.gml", "b.gta", "b.gba", "b.gd1", "b.gg1", "b.gpt", "b.gpb", "b.g2", "b.g30", "b.gp1", "b.gm16",
+            "b.drl", "b.xln", "b.exc", "drill.txt", "b.nc", "b.cnc", "g.zip", "bom.csv", "p.step", "p.STP", "p.dxf", "overprint-print-review.json", "README.md", "a.b/c.gtl"] { assert!(is_accepted_order_file(&format!("main/{ok}")), "{ok}") }
+        for bad in ["p.stl", "p.3mf", "p.obj", "p.iges", "p.igs", "b.pos", "b.bom", "b.cpl", "b.xy", "b.mnt", "b.mnb", "f.xlsx", "n.pdf", "run.sh", "b.g", "b.gabcd", "b.g-1", "b.gé", "noext", ".gbr", "a.gtl/noext", "b.fcbo", "b.fcts"] { assert!(!is_accepted_order_file(&format!("main/{bad}")), "{bad}") }
+
+        let bad = json!({"parts": [{"name": "Main", "kind": "pcb", "options": {"layers": 4, "via_fill": "epoxy_filled", "stackup": "example"}}]});
+        let probs = validate_manifest(&bad, &["main/gerbers/board-F_Cu.gtl".into(), "main/gerbers/Required_impedance_control.xlsx".into()]);
+        assert_eq!(probs.len(), 2, "{probs:?}");
+        assert!(probs[0].contains("unknown option for pcb: stackup") && probs[0].contains("unknown option for pcb: via_fill"), "{}", probs[0]);
+        assert!(probs[1].contains("file type not accepted") && probs[1].contains("Required_impedance_control.xlsx"), "{}", probs[1]);
     }
 }

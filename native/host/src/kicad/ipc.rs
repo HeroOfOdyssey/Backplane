@@ -42,13 +42,41 @@ pub const BEGIN_COMMIT_TIMEOUT_MS: u64 = 15_000;
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(90);
 const PROBE_PING_TIMEOUT_MS: u64 = 3_000;
 
-/// Timeout in milliseconds for an IPC command (`BeginCommit` is an in-memory sub-millisecond op and gets a tighter bound).
-pub fn timeout_ms_for(ty: &str) -> u64 {
-    super::deadlines::Policy::current().request(ty) * 1000
+/// Heavy KiCad IPC commands whose duration scales with board complexity (refills, saves, commits, bulk writes, DRC/ERC).
+pub fn is_heavy_command(ty: &str) -> bool {
+    matches!(
+        ty.rsplit('.').next().unwrap_or(ty),
+        "RefillZones" | "SaveDocument" | "EndCommit" | "ImportNetlist" | "RunDrc" | "RunErc"
+            | "CreateItems" | "UpdateItems" | "DeleteItems" | "PlaceFootprints" | "OpenDocument"
+    )
 }
 
-fn ask_timeout(ty: &str) -> Duration {
-    ASK_TIMEOUT.max(Duration::from_millis(timeout_ms_for(ty)) + Duration::from_secs(60))
+fn parse_env_secs(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+}
+
+/// Timeout in milliseconds for an IPC command given optional ordinary (`ipc_secs`) and heavy (`heavy_secs`) overrides.
+/// Defaults remain unchanged (`BeginCommit`: 15 s, all others: 30 s) unless overridden.
+pub fn timeout_ms_with(ty: &str, ipc_secs: Option<u64>, heavy_secs: Option<u64>) -> u64 {
+    if ty.rsplit('.').next() == Some("BeginCommit") {
+        return BEGIN_COMMIT_TIMEOUT_MS;
+    }
+    if is_heavy_command(ty) {
+        if let Some(s) = heavy_secs.or(ipc_secs) {
+            return s.clamp(5, 900) * 1_000;
+        }
+        return REQUEST_TIMEOUT_MS;
+    }
+    if let Some(s) = ipc_secs {
+        return s.clamp(5, 600) * 1_000;
+    }
+    REQUEST_TIMEOUT_MS
+}
+
+/// Timeout in milliseconds for an IPC command (`BeginCommit` is an in-memory sub-millisecond op and gets a tighter bound).
+/// Honors optional `BACKPLANE_KICAD_IPC_TIMEOUT_SECS` (ordinary) and `BACKPLANE_KICAD_HEAVY_TIMEOUT_SECS` (heavy) overrides.
+pub fn timeout_ms_for(ty: &str) -> u64 {
+    timeout_ms_with(ty, parse_env_secs("BACKPLANE_KICAD_IPC_TIMEOUT_SECS"), parse_env_secs("BACKPLANE_KICAD_HEAVY_TIMEOUT_SECS"))
 }
 
 /// True when `reply` is a transport/dial connection error (not a KiCad API status refusal).
@@ -96,6 +124,7 @@ enum Msg {
     Retire { project: String, reply: oneshot::Sender<Value> },
     Retired { project: String, launch_gen: u64, ok: bool, why: String, reply: oneshot::Sender<Value> },
     Info(oneshot::Sender<String>),
+    Busy(oneshot::Sender<bool>),
     Argv { project: String, env: Env, reply: oneshot::Sender<String> },
     ReadySock { project: String, reply: oneshot::Sender<Option<(String, u64)>> },
     Invalidate { project: String, launch_gen: u64, why: String, reply: oneshot::Sender<bool> },
@@ -285,7 +314,7 @@ impl Actor {
         if rem_ms == 0 {
             let short = w.ty.rsplit('.').next().unwrap_or(&w.ty);
             let _ = w.reply.send(AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(short).as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(&w.ty).as_secs())),
                 sock,
                 launch_gen,
                 dead_invalidated: false,
@@ -338,7 +367,7 @@ impl Actor {
             let short = w.ty.rsplit('.').next().unwrap_or(&w.ty);
             let launch_gen = self.launch_gen(&w.project);
             let _ = w.reply.send(AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(short).as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server", ask_timeout(&w.ty).as_secs())),
                 sock: String::new(),
                 launch_gen,
                 dead_invalidated: false,
@@ -630,6 +659,7 @@ impl Actor {
             }
             Msg::Retire { project, reply } => self.retire(project, reply),
             Msg::Retired { project, launch_gen, ok, why, reply } => self.retired(project, launch_gen, ok, why, reply),
+            Msg::Busy(r) => { self.reap_dead(); let _ = r.send(ks::count(&self.srvs) > 0); }
             Msg::Info(r) => { self.reap_dead(); let _ = r.send(ks::lines(&self.srvs)); }
             Msg::Argv { project, env, reply } => { let d = self.sock_dir(&project); let _ = reply.send(ks::argv(&env.cli, &project, &d, self.hub_pid, &env.caps).join(" ")); }
             Msg::ReadySock { project, reply } => {
@@ -712,7 +742,7 @@ pub fn servers() -> String { IPC.get().map(|i| i.lines.lock().unwrap().clone()).
 fn newest_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut v: Vec<(String, PathBuf)> = dirs.iter().flat_map(|d| std::fs::read_dir(d).map(|r| r.flatten().filter_map(|e| e.file_name().into_string().ok().map(|n| (n, d.clone()))).collect::<Vec<_>>()).unwrap_or_default()).collect();
     v.sort_by(|a, b| match (ks::version_ge(&a.0, &b.0), ks::version_ge(&b.0, &a.0)) { (true, true) => std::cmp::Ordering::Equal, (true, false) => std::cmp::Ordering::Less, _ => std::cmp::Ordering::Greater });
-    v.into_iter().flat_map(|(n, d)| [d.join(&n).join("bin").join("kicad-cli"), d.join(n).join("bin").join("kicad-cli.exe")]).collect()
+    v.into_iter().filter(|(n, d)| !n.starts_with('.') && crate::update::bundles::visible(&d.join(n))).flat_map(|(n, d)| [d.join(&n).join("bin").join("kicad-cli"), d.join(n).join("bin").join("kicad-cli.exe")]).collect()
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ProbeKey {
@@ -1244,35 +1274,26 @@ pub fn read_runtime(cli: &Path) -> Env {
 
 // What the hub asks ---------------------------------------------------------------------------------------------------------
 
-// A delayed reply does not tell us whether KiCad applied the mutation.
-fn uncertain_write(command: &str) -> bool {
-    matches!(command, "BeginCommit" | "EndCommit" | "CreateItems" | "UpdateItems" |
-        "DeleteItems" | "RefillZones" | "SaveDocument")
+// Let a longer configured wire timeout run, retaining the usual headroom for server startup.
+fn ask_timeout(ty: &str) -> Duration {
+    ASK_TIMEOUT + Duration::from_millis(timeout_ms_for(ty).saturating_sub(REQUEST_TIMEOUT_MS))
 }
 
 async fn ask_detailed(i: &Ipc, project: &str, env: &Env, ty: &str, msg: Value) -> AskOutcome {
-    let started = std::time::Instant::now();
-    let budget = ask_timeout(ty);
-    let deadline = started + budget;
+    let limit = ask_timeout(ty);
+    let deadline = std::time::Instant::now() + limit;
     let (t, r) = oneshot::channel();
     if i.tx.send(Msg::Ask { project: project.into(), env: env.clone(), ty: ty.into(), msg, deadline, reply: t }).is_err() {
         return AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false };
     }
-    match tokio::time::timeout(budget, r).await {
-        Ok(Ok(mut o)) => {
-            let short = ty.rsplit('.').next().unwrap_or(ty);
-            if uncertain_write(short) && is_timeout_error(&o.reply) {
-                let err = o.reply["error"].as_str().unwrap_or_default();
-                o.reply["error"] = json!(format!("{err} ({short}). Outcome unknown. Check live and saved state before retrying edits."));
-            }
-            o
-        },
+    match tokio::time::timeout(limit, r).await {
+        Ok(Ok(o)) => o,
         Ok(Err(_)) => AskOutcome { reply: failed("no reply"), sock: String::new(), launch_gen: 0, dead_invalidated: false },
         Err(_) => {
             let short = ty.rsplit('.').next().unwrap_or(ty);
-            let suffix = if uncertain_write(short) { "; request outcome unknown if it had already reached KiCad" } else { "" };
+            let suffix = if short == "BeginCommit" { "; request outcome unknown if it had already reached KiCad" } else { "" };
             AskOutcome {
-                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server{suffix}", budget.as_secs())),
+                reply: failed(&format!("KiCad IPC request {short} timed out after {} s waiting on the headless server{suffix}", limit.as_secs())),
                 sock: String::new(),
                 launch_gen: 0,
                 dead_invalidated: false,
@@ -1389,6 +1410,16 @@ async fn explain_begin_commit_timeout_gui(gui: &super::embed::GuiRoute, pro: &st
             err_of(&ping)
         )
     }
+}
+/// An unresponsive actor is not evidence that its servers are idle.
+pub(super) async fn busy() -> bool {
+    let Some(i) = IPC.get() else { return false };
+    busy_on(i).await
+}
+async fn busy_on(i: &Ipc) -> bool {
+    let (t, r) = oneshot::channel();
+    if i.tx.send(Msg::Busy(t)).is_err() { return true }
+    !matches!(tokio::time::timeout(Duration::from_secs(2), r).await, Ok(Ok(false)))
 }
 async fn info_on(i: &Ipc) -> String {
     let (t, r) = oneshot::channel();
@@ -1802,6 +1833,23 @@ fn shown_version(manifest: &str, full: &str) -> String { if manifest.is_empty() 
 
 #[cfg(test)]
 mod tests {
+    #[test] fn timeout_ms_with_keeps_defaults_and_separates_ordinary_vs_heavy_overrides() {
+        use super::{is_heavy_command, timeout_ms_with, BEGIN_COMMIT_TIMEOUT_MS, REQUEST_TIMEOUT_MS};
+        assert_eq!(timeout_ms_with("kiapi.common.commands.BeginCommit", None, None), BEGIN_COMMIT_TIMEOUT_MS);
+        assert_eq!(timeout_ms_with("kiapi.common.commands.GetItems", None, None), REQUEST_TIMEOUT_MS);
+        assert_eq!(timeout_ms_with("kiapi.board.commands.RefillZones", None, None), REQUEST_TIMEOUT_MS);
+        assert!(is_heavy_command("kiapi.board.commands.RefillZones") && is_heavy_command("SaveDocument") && !is_heavy_command("GetItems"));
+        // Separate limits: heavy commands get heavy override while ordinary commands keep ordinary override (or default).
+        assert_eq!(timeout_ms_with("kiapi.common.commands.GetItems", Some(45), Some(180)), 45_000);
+        assert_eq!(timeout_ms_with("kiapi.board.commands.RefillZones", Some(45), Some(180)), 180_000);
+        assert_eq!(timeout_ms_with("kiapi.board.commands.RefillZones", None, Some(240)), 240_000);
+        assert_eq!(timeout_ms_with("kiapi.common.commands.GetItems", None, Some(240)), REQUEST_TIMEOUT_MS);
+        // Heavy commands inherit ordinary override when no separate heavy override is set; bounds clamp safely.
+        assert_eq!(timeout_ms_with("SaveDocument", Some(90), None), 90_000);
+        assert_eq!(timeout_ms_with("SaveDocument", None, Some(5000)), 900_000);
+        assert_eq!(timeout_ms_with("GetItems", Some(1), None), 5_000);
+        assert_eq!(timeout_ms_with("BeginCommit", Some(120), Some(300)), BEGIN_COMMIT_TIMEOUT_MS);
+    }
     #[test] fn served_by_counts_what_was_sent_and_a_commit_stays_on_its_kicad() {
         use super::{dispatch, unpin, Served, SERVED, EMBEDDED, HEADLESS};
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -2128,6 +2176,7 @@ mod tests {
         let spawn = frx.recv().await.unwrap();
         assert_eq!(spawn["op"], "spawn");
         let launch_gen = spawn["gen"].as_u64().unwrap();
+        assert!(busy_on(&ipc).await, "the updater must wait even during IPC startup");
         tx.send(Msg::Line(1, json!({"event":"line","key":project,"gen":launch_gen,"text":format!("KiCad API server listening at ipc://{sock}")}))).unwrap();
         for _ in 0..2 {
             let req = frx.recv().await.unwrap();
@@ -2140,6 +2189,7 @@ mod tests {
         assert_eq!(arx.await.unwrap().reply["ok"], json!(true));
         assert_eq!(info_on(&ipc).await, format!("{project}|ready|"));
 
+        assert!(busy_on(&ipc).await, "ready IPC must hold a staged update");
         // Process dies without delivering an exit event yet -> Info / Ask reaps it immediately.
         alive.lock().unwrap().insert(project.clone(), false);
         let info = info_on(&ipc).await;
@@ -2147,6 +2197,7 @@ mod tests {
         #[cfg(unix)]
         assert!(!std::path::Path::new(&sock).exists(), "stale socket should be removed on process exit");
 
+        assert!(!busy_on(&ipc).await, "once the child exited the update can activate");
         // Next request sees stopped state and launches a fresh server instead of talking to dead socket.
         alive.lock().unwrap().insert(project.clone(), true);
         let (atx2, _arx2) = oneshot::channel();

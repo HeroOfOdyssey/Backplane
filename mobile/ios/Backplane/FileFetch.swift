@@ -116,3 +116,38 @@ enum FileFetch {
     static func backoff(_ n: Int) -> Double { min(30, Double(1 << min(max(n - 1, 0), 5))) }
     static let tries = 6
 }
+
+/// Pure policy & CSP isolation helpers for previewing self-contained HTML reports on iOS (#2433).
+enum DHTMLReportPreview {
+    static let maxBytes = 8 * 1024 * 1024
+    static let cspMeta = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">"#
+    private static let doctype = try! NSRegularExpression(pattern: "^\\s*<!doctype\\b[^>]*>", options: [.caseInsensitive])
+
+    static func isHTMLPath(_ path: String) -> Bool {
+        let e = (path as NSString).pathExtension.lowercased()
+        return e == "html" || e == "htm"
+    }
+
+    static func isPreviewable(path: String, data: Data) -> Bool {
+        isHTMLPath(path) && !data.isEmpty && data.count <= maxBytes && !data.contains(0)
+    }
+
+    /// Puts a strict no-network Content-Security-Policy meta tag ahead of everything the file can run. A meta policy only binds
+    /// what the parser reaches after it, so it goes first in the document (right after a leading doctype, which keeps standards
+    /// mode), never after the file's own `<head>`: a script the file puts before its `<head>` would otherwise run unrestricted.
+    static func isolatedHTML(from data: Data) -> String {
+        var raw = String(decoding: data, as: UTF8.self)
+        if raw.hasPrefix("\u{FEFF}") { raw.removeFirst() }
+        if let m = doctype.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
+           let r = Range(m.range, in: raw) {
+            return String(raw[..<r.upperBound]) + "\n" + cspMeta + "\n" + String(raw[r.upperBound...])
+        }
+        return cspMeta + "\n" + raw
+    }
+
+    /// Only the initial opaque `about:blank` document load is allowed; external URLs and local files are blocked.
+    static func allowsNavigation(url: URL?) -> Bool {
+        guard let url else { return true }
+        return url.absoluteString.lowercased() == "about:blank"
+    }
+}

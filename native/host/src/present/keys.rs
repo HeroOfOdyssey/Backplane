@@ -91,11 +91,29 @@ fn usage_tail(provider: &str, reading: &str) -> String {
     if used > 0 { if window == 0 { format!(" · ctx {}", tokens(used)) } else { format!(" · ctx {}% of {}", used * 100 / window, tokens(window)) } }
     else if provider == "claude" { String::new() } else { " · ctx n/a".into() }
 }
-/// A window that names the models it binds (`model`: one word, `models`: several, each matched inside the lower-cased model id `model`): whether `model` is one of them.
-/// None: the window names none (the provider's rules decide). Failover reads windows the same way (settings/fallback.rs `applies`).
+/// Upstream provider a multi-provider CLI window (such as Oh My Pi's `omp usage --json`) belongs to, when scoped to one.
+/// Reads the explicit `"provider"` field or falls back to the `<provider>/<id>` prefix in `"scope"` for stored readings.
+pub fn window_sub_provider(w: &Value) -> Option<&str> {
+    w["provider"]
+        .as_str()
+        .or_else(|| w["scope"].as_str().and_then(|sc| sc.split_once('/')).map(|(p, _)| p))
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("omp"))
+}
+/// A window that names the models or upstream provider it binds (`provider` / `<provider>/<id>` scope, `model`: one word, `models`: several,
+/// each matched inside the lower-cased model id `model`): whether `model` is one of them.
+/// None: the window names none (the provider's rules decide). Failover and quota read windows the same way (settings/fallback.rs `applies`, agents/quota.rs).
 pub fn binds(w: &Value, model: &str) -> Option<bool> {
-    if let Some(ms) = w["models"].as_array().filter(|m| !m.is_empty()) { return Some(ms.iter().filter_map(Value::as_str).any(|m| !m.is_empty() && model.contains(&m.to_lowercase()))) }
-    w["model"].as_str().filter(|m| !m.is_empty()).map(|m| model.contains(m))
+    let sub = window_sub_provider(w);
+    if let Some(provider) = sub {
+        if !model.split_once('/').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(provider)) {
+            return Some(false);
+        }
+    }
+    let matches = |m: &str| !m.is_empty() && model.contains(&m.to_lowercase());
+    if let Some(ms) = w["models"].as_array().filter(|m| !m.is_empty()) {
+        return Some(ms.iter().filter_map(Value::as_str).any(matches));
+    }
+    w["model"].as_str().filter(|m| !m.is_empty()).map(matches).or(sub.map(|_| true))
 }
 /// Allowance.chip, simplified: the least remaining percent across the provider's reported windows that apply to the model ("72% left"), or "" when no
 /// window has a current reading (the client says so, never a made-up percentage). A window whose reset has passed is not a current reading.
@@ -145,6 +163,126 @@ pub(crate) fn accounts_inventory_cached_with_id(raw: &str) -> (u64, Option<Arc<V
 }
 pub(crate) fn accounts_inventory_cached(raw: &str) -> Option<Arc<Value>> {
     accounts_inventory_cached_with_id(raw).1
+}
+
+thread_local! {
+    static ALLOWANCE_JSON_CACHE: std::cell::RefCell<Vec<(String, Arc<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PICKER_CACHE: std::cell::RefCell<Vec<PickerCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PickerCacheEntry {
+    agents_id: u64,
+    inv_id: u64,
+    provider: String,
+    catalog_bound: String,
+    model: String,
+    effort: String,
+    usage: String,
+    speed_want: String,
+    ent_pol_raw: String,
+    favorites_raw: String,
+    value: Value,
+}
+
+/// Thread-local bounded cache (8 entries) for parsed `allowance.<provider>` JSON settings.
+fn allowance_json_cached(raw: &str) -> Option<Arc<Value>> {
+    if raw.is_empty() {
+        return None;
+    }
+    const CAP: usize = 8;
+    ALLOWANCE_JSON_CACHE.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if let Some(pos) = g.iter().position(|(k, _)| k == raw) {
+            let last = g.len() - 1;
+            if pos != last {
+                let entry = g.remove(pos);
+                g.push(entry);
+            }
+            return Some(Arc::clone(&g.last().unwrap().1));
+        }
+        let parsed = serde_json::from_str::<Value>(raw).ok()?;
+        let arc = Arc::new(parsed);
+        if g.len() >= CAP {
+            g.remove(0);
+        }
+        g.push((raw.to_string(), Arc::clone(&arc)));
+        Some(arc)
+    })
+}
+
+/// Thread-local bounded cache (16 entries) for the assembled `picker` JSON (`picker_with` -> `with_speed` -> `apply_to_picker` -> `with_favorites`),
+/// keyed on every input that affects its output so repeated `present.keys` calls skip rebuilding the model/effort/provider/speed lists.
+#[allow(clippy::too_many_arguments)]
+fn picker_cached(
+    st: &State,
+    agents_id: u64,
+    catalog_inv_id: u64,
+    provider: &str,
+    catalog_bound: &str,
+    model: &str,
+    effort_s: &str,
+    usage_s: &str,
+    speed_want: &str,
+    mine_ref: Option<&Value>,
+) -> Value {
+    const CAP: usize = 16;
+    let ent_pol_raw = st.settings.get("enterprise.policy").map(String::as_str).unwrap_or("");
+    let favorites_raw = st.settings.get(crate::settings::models::FAVORITES_KEY).map(String::as_str).unwrap_or("");
+    if let Some(hit) = PICKER_CACHE.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if let Some(pos) = g.iter().position(|e| {
+            e.agents_id == agents_id
+                && e.inv_id == catalog_inv_id
+                && e.provider == provider
+                && e.catalog_bound == catalog_bound
+                && e.model == model
+                && e.effort == effort_s
+                && e.usage == usage_s
+                && e.speed_want == speed_want
+                && e.ent_pol_raw == ent_pol_raw
+                && e.favorites_raw == favorites_raw
+        }) {
+            let last = g.len() - 1;
+            if pos != last {
+                let entry = g.remove(pos);
+                g.push(entry);
+            }
+            return Some(g.last().unwrap().value.clone());
+        }
+        None
+    }) {
+        return hit;
+    }
+    let p = with_speed(picker_with(provider, model, effort_s, usage_s, mine_ref), mine_ref, provider, model, speed_want);
+    let ent_pol = crate::enterprise::policy::from_state_cached(st);
+    let p = crate::enterprise::policy::apply_to_picker(p, &ent_pol, provider);
+    let val = with_favorites(p, favorites_raw);
+    PICKER_CACHE.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if g.len() >= CAP {
+            g.remove(0);
+        }
+        g.push(PickerCacheEntry {
+            agents_id,
+            inv_id: catalog_inv_id,
+            provider: provider.to_string(),
+            catalog_bound: catalog_bound.to_string(),
+            model: model.to_string(),
+            effort: effort_s.to_string(),
+            usage: usage_s.to_string(),
+            speed_want: speed_want.to_string(),
+            ent_pol_raw: ent_pol_raw.to_string(),
+            favorites_raw: favorites_raw.to_string(),
+            value: val.clone(),
+        });
+    });
+    val
+}
+
+#[cfg(test)]
+fn clear_thread_local_caches() {
+    ALLOWANCE_JSON_CACHE.with(|cell| cell.borrow_mut().clear());
+    PICKER_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -253,7 +391,9 @@ fn combo_inner(snapshot: &Value, provider: &str, model: &str, effort: &str, spee
                 _ => w["name"].as_str().unwrap_or(o).to_string(),
             },
         });
+        let sub_provider = window_sub_provider(w).is_some();
         let applies = match binds(w, &ml) { Some(b) => b, None => !matches!(scope, "opus" | "seven_day_opus") || ml.contains("opus") } && (!matches!(scope, "sonnet" | "seven_day_sonnet") || ml.contains("sonnet"));
+        if sub_provider && !applies { return None }
         let reset = w["resets_at"].as_f64().map(|r| r as u64).filter(|r| *r > now_s);
         let l = ((100.0 - used).floor()).max(0.0) as u64;
         Some(json!({"label":label,"left":l,"tone":tone(Some(l)),"applies":applies,"resets_at":reset,"resets":reset.map(|r| super::thread::clock(r, now_s, zone)).unwrap_or_default()}))
@@ -612,14 +752,225 @@ pub fn picker_agents_of(text: Option<&str>) -> (Option<Arc<Value>>, Value) {
 }
 
 /// The Context panel for a thread (present/tokstats.rs `usage`), read from its settings; a bot's chat with what feeds its turns and its lanes.
+#[inline]
+fn tokstats_ago_next_change(now: u64, at: u64) -> u64 {
+    if at == 0 || now < at {
+        return now.saturating_add(1);
+    }
+    let s = now - at;
+    if s < 90 {
+        at.saturating_add(90)
+    } else if s < 5400 {
+        let k = (s + 30) / 60 + 1;
+        at.saturating_add((k * 60 - 30).min(5400))
+    } else if s < 129_600 {
+        let k = (s + 1800) / 3600 + 1;
+        at.saturating_add((k * 3600 - 1800).min(129_600))
+    } else {
+        let k = (s + 43_200) / 86_400 + 1;
+        at.saturating_add(k * 86_400 - 43_200)
+    }
+}
+
+struct UsageCacheEntry {
+    st_ptr: usize,
+    state_id: u64,
+    usage_global_rev: u64,
+    usage_acct_rev: u64,
+    usage_thread_rev: u64,
+    id: String,
+    valid_from: u64,
+    valid_until: u64,
+    usage: Value,
+    chip: String,
+}
+
+static USAGE_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<UsageCacheEntry>>> =
+    std::sync::LazyLock::new(Default::default);
+const USAGE_CACHE_CAP: usize = 32;
+
+struct KidRollup {
+    kid_tv_sum: String,
+    kid_mix: String,
+    kids_count: usize,
+}
+
+struct KidRollupCacheEntry {
+    st_ptr: usize,
+    state_id: u64,
+    usage_kids_global_rev: u64,
+    usage_kids_rev: u64,
+    id: String,
+    rollup: std::sync::Arc<KidRollup>,
+}
+
+static KID_ROLLUP_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<KidRollupCacheEntry>>> =
+    std::sync::LazyLock::new(Default::default);
+const KID_ROLLUP_CACHE_CAP: usize = 32;
+
+/// Compact `tok.tm.*` lines across children: collapse lines with `unpriced_tokens == 0` by `<pv>[|<mo>]`
+/// key (preserving first-seen order and summing all 10 additive counters) while keeping any line with
+/// `unpriced_tokens > 0` verbatim so `repriced_mix_delta_multi` rounding and branching remain bit-exact.
+fn compact_kid_mix(raw_mixes: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut priced: Vec<(&str, [u64; 10])> = Vec::new();
+    let mut priced_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut unpriced: Vec<&str> = Vec::new();
+    for mix in raw_mixes {
+        for line in mix.split('\n') {
+            let Some((k, v)) = line.split_once('\t') else { continue };
+            let mut f = [0u64; 11];
+            for (i, seg) in v.split('/').take(11).enumerate() {
+                if let Ok(n) = seg.parse::<u64>() {
+                    f[i] = n;
+                }
+            }
+            if f[10] != 0 {
+                unpriced.push(line);
+            } else if let Some(&idx) = priced_idx.get(k) {
+                let acc = &mut priced[idx].1;
+                for i in 0..10 {
+                    acc[i] = acc[i].saturating_add(f[i]);
+                }
+            } else {
+                let idx = priced.len();
+                priced_idx.insert(k, idx);
+                priced.push((k, [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]]));
+            }
+        }
+    }
+    let mut out = String::with_capacity(priced.len() * 64 + unpriced.iter().map(|s| s.len() + 1).sum::<usize>());
+    for (k, f) in priced {
+        if !out.is_empty() { out.push('\n'); }
+        let _ = write!(out, "{k}\t{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/0", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+    }
+    for line in unpriced {
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Cached child-task token rollup `(kid_tv_sum, kid_mix, kids_count)` independent of `now`,
+/// `usage_acct_rev`, and parent-self mutations (`turn.live.*`, parent `TurnUsage`, `MemorySaved`).
+/// Invalidated only when `usage_kids_global_rev` (task-tree topology / `tok.epoch` / `tok.recount`)
+/// or `usage_kids_rev(id)` (a descendant's `tok.*t.*` / `tok.*tm.*`) changes.
+fn cached_kid_rollup(st: &State, id: &str, tok: &str) -> Option<std::sync::Arc<KidRollup>> {
+    if st.pebble.task_all_children(id).is_none() && st.pebble.thread_children(id).is_none() {
+        return None;
+    }
+    let st_ptr = st as *const State as usize;
+    let state_id = st.state_id.0;
+    let usage_kids_global_rev = st.usage_kids_global_rev;
+    let usage_kids_rev = st.usage_kids_rev(id);
+    if let Ok(mut cache) = KID_ROLLUP_CACHE.lock() {
+        if let Some(pos) = cache.iter().position(|e| {
+            e.st_ptr == st_ptr
+                && e.state_id == state_id
+                && e.usage_kids_global_rev == usage_kids_global_rev
+                && e.usage_kids_rev == usage_kids_rev
+                && e.id == id
+        }) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let e = cache.remove(pos);
+                cache.push(e);
+            }
+            return Some(std::sync::Arc::clone(&cache.last().unwrap().rollup));
+        }
+    }
+    let kids = task_tree_refs(st, id);
+    let rollup = if kids.is_empty() {
+        std::sync::Arc::new(KidRollup { kid_tv_sum: String::new(), kid_mix: String::new(), kids_count: 0 })
+    } else {
+        let mut kbuf = String::with_capacity(tok.len() + 3 + 32);
+        let mut kid_tvs: Vec<&str> = Vec::with_capacity(kids.len());
+        let mut kid_mixes: Vec<&str> = Vec::with_capacity(kids.len());
+        for k in &kids {
+            kbuf.clear();
+            kbuf.push_str(tok);
+            kbuf.push_str("t.");
+            kbuf.push_str(k);
+            kid_tvs.push(st.settings.get(kbuf.as_str()).map(String::as_str).unwrap_or(""));
+            kbuf.clear();
+            kbuf.push_str(tok);
+            kbuf.push_str("tm.");
+            kbuf.push_str(k);
+            if let Some(m) = st.settings.get(kbuf.as_str()).map(String::as_str).filter(|m| !m.is_empty()) {
+                kid_mixes.push(m);
+            }
+        }
+        std::sync::Arc::new(KidRollup {
+            kid_tv_sum: super::tokstats::tv_sum(&kid_tvs),
+            kid_mix: compact_kid_mix(&kid_mixes),
+            kids_count: kids.len(),
+        })
+    };
+    if let Ok(mut cache) = KID_ROLLUP_CACHE.lock() {
+        cache.retain(|e| !(e.st_ptr == st_ptr && e.state_id == state_id && e.id == id));
+        if cache.len() >= KID_ROLLUP_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(KidRollupCacheEntry {
+            st_ptr,
+            state_id,
+            usage_kids_global_rev,
+            usage_kids_rev,
+            id: id.to_string(),
+            rollup: std::sync::Arc::clone(&rollup),
+        });
+    }
+    Some(rollup)
+}
+
+struct ProjectUsageCacheEntry {
+    st_ptr: usize,
+    state_id: u64,
+    usage_global_rev: u64,
+    usage_proj_rev: u64,
+    pid: String,
+    value: Value,
+}
+
+static PROJECT_USAGE_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<ProjectUsageCacheEntry>>> =
+    std::sync::LazyLock::new(Default::default);
+const PROJECT_USAGE_CACHE_CAP: usize = 16;
+
 pub fn usage(st: &State, id: &str, now: u64) -> Value {
     usage_and_chip(st, id, now).0
 }
-/// Combined `usage` + `tok_chip` sharing a single `task_tree(st, id)` traversal, single `tok` prefix,
-/// single `tv_sum` / `mix` assembly, and single `accounts.inventory` JSON parse.
+/// Combined `usage` + `tok_chip` sharing a single `task_tree_refs(st, id)` traversal, single `tok` prefix,
+/// single `tv_sum` / `mix` assembly, and single `accounts.inventory` JSON parse, with fine-grained bounded caching
+/// keyed on `(st_ptr, state_id, usage_global_rev, usage_acct_rev_if_bot, usage_thread_rev, id)` and exact `ago`/day validity bounds.
 pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
     use super::tokstats as ts;
     let Some(t) = st.threads.get(id) else { return (Value::Null, String::new()) };
+    let st_ptr = st as *const State as usize;
+    let state_id = st.state_id.0;
+    let usage_global_rev = st.usage_global_rev;
+    let bot_id = st.pebble.bot_of_thread(id);
+    let usage_acct_rev = if bot_id.is_some() { st.usage_acct_rev } else { 0 };
+    let usage_thread_rev = st.usage_thread_rev(id);
+    if let Ok(mut cache) = USAGE_CACHE.lock() {
+        if let Some(pos) = cache.iter().position(|e| {
+            e.st_ptr == st_ptr
+                && e.state_id == state_id
+                && e.usage_global_rev == usage_global_rev
+                && e.usage_acct_rev == usage_acct_rev
+                && e.usage_thread_rev == usage_thread_rev
+                && e.id == id
+                && now >= e.valid_from
+                && now < e.valid_until
+        }) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let e = cache.remove(pos);
+                cache.push(e);
+            }
+            let hit = cache.last().unwrap();
+            return (hit.usage.clone(), hit.chip.clone());
+        }
+    }
     let mut kbuf = String::with_capacity(64);
     let get_s = |k: &str| st.settings.get(k).map(String::as_str).unwrap_or("");
     let get_p = |buf: &mut String, pre: &str, suf: &str| -> &str {
@@ -637,10 +988,14 @@ pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
         tok_owned = format!("tok.{tok_ep}{tok_rc}.");
         tok_owned.as_str()
     };
-    let bot = st.bot_of_thread(id).map(|b| {
+    let bot = bot_id.map(|b| {
         let uber = get_s("uber.bot") == b;
         let pre = format!("{b}\u{1f}");
-        let mems = st.ext.mems.iter().filter(|(k, _)| k.starts_with(&pre)).map(|(_, m)| (m.0.clone(), m.1 as u64)).collect();
+        let mems = st.ext.mems
+            .range::<str, _>((std::ops::Bound::Included(pre.as_str()), std::ops::Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(&pre))
+            .map(|(_, m)| (m.0.clone(), m.1 as u64))
+            .collect();
         let waiting = st.queue.get(id).into_iter().flatten().filter(|(m, _)| m.starts_with("handoff:")).map(|(m, x)| (crate::state::fam::ext::handoff_why(m).to_string(), x.clone())).collect();
         let inv_parsed = accounts_inventory_cached(get_s("accounts.inventory"));
         let lanes = ["runs", "routines", "office"].iter().map(|l| {
@@ -652,7 +1007,7 @@ pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
             .map(|l| (l.to_string(), st.settings.get(&format!("{tok}bm.{b}|{l}")).map(String::as_str).unwrap_or("").to_string()))
             .filter(|(_, m)| !m.is_empty())
             .collect();
-        ts::Bot { name: st.bots_nav.get(&b).map(|n| n.name.clone()).unwrap_or_default(), uber, routines_filed: uber || get_s("mail.on") == "on", mems, waiting, lanes, role_mix }
+        ts::Bot { name: st.bots_nav.get(b).map(|n| n.name.clone()).unwrap_or_default(), uber, routines_filed: uber || get_s("mail.on") == "on", mems, waiting, lanes, role_mix }
     });
     let lv = live(st, id); let sess = st.ext.sess.get(id).cloned().unwrap_or_default();
     let last_dur_ms = st.ext.last_dur_ms.get(id).copied().unwrap_or(0);
@@ -663,33 +1018,21 @@ pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
     let mut tok_tm_buf = String::with_capacity(tok.len() + 3 + id.len());
     tok_tm_buf.push_str(tok); tok_tm_buf.push_str("tm."); tok_tm_buf.push_str(id);
     let self_mix = get_s(&tok_tm_buf);
-    let kids = task_tree(st, id);
-    let (kid_tv_sum, kid_mix, chip_tv_sum, chip_mix_owned);
-    let chip_mix_ref: &str;
-    if kids.is_empty() {
-        kid_tv_sum = String::new();
-        kid_mix = String::new();
-        chip_tv_sum = ts::tv_sum(&[self_tv]);
-        chip_mix_ref = self_mix;
+    let kid_rollup = cached_kid_rollup(st, id, tok);
+    let (kid_tv_sum, kid_mix, kids_count, chip_tv_sum) = match kid_rollup {
+        Some(r) if r.kids_count > 0 => {
+            let chip_tv = ts::tv_sum(&[self_tv, &r.kid_tv_sum]);
+            (r.kid_tv_sum.clone(), r.kid_mix.clone(), r.kids_count, chip_tv)
+        }
+        _ => (String::new(), String::new(), 0, ts::tv_sum(&[self_tv])),
+    };
+    let chip = if kid_mix.is_empty() {
+        ts::chip_with_prices_mixes(usage_s, &chip_tv_sum, &lv, &[self_mix], Some(&crate::agents::prices::estimate))
+    } else if self_mix.is_empty() {
+        ts::chip_with_prices_mixes(usage_s, &chip_tv_sum, &lv, &[&kid_mix], Some(&crate::agents::prices::estimate))
     } else {
-        let kid_tvs: Vec<&str> = kids.iter().map(|k| st.settings.get(&format!("{tok}t.{k}")).map(String::as_str).unwrap_or("")).collect();
-        kid_tv_sum = ts::tv_sum(&kid_tvs);
-        kid_mix = kids.iter().map(|k| st.settings.get(&format!("{tok}tm.{k}")).map(String::as_str).unwrap_or("")).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n");
-        let chip_tvs: Vec<&str> = std::iter::once(self_tv).chain(kid_tvs.iter().copied()).collect();
-        chip_tv_sum = ts::tv_sum(&chip_tvs);
-        chip_mix_ref = match (self_mix.is_empty(), kid_mix.is_empty()) {
-            (true, true) => "",
-            (false, true) => self_mix,
-            (true, false) => {
-                chip_mix_owned = kid_mix.clone();
-                chip_mix_owned.as_str()
-            }
-            (false, false) => {
-                chip_mix_owned = format!("{self_mix}\n{kid_mix}");
-                chip_mix_owned.as_str()
-            }
-        };
-    }
+        ts::chip_with_prices_mixes(usage_s, &chip_tv_sum, &lv, &[self_mix, &kid_mix], Some(&crate::agents::prices::estimate))
+    };
     let last_s = get_p(&mut kbuf, "turn.last.", id);
     let speed_s = get_p(&mut kbuf, "turn.speed.", id);
     let tier_s = get_p(&mut kbuf, "turn.tier.", id);
@@ -701,13 +1044,24 @@ pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
     tok_td_buf.push_str(tok); tok_td_buf.push_str("td."); tok_td_buf.push_str(id);
     let today_s = get_s(&tok_td_buf);
     let day = crate::state::fam::day_of(now);
+    let combo = combo_of(st, id, now);
+    let binding_win = combo["windows"].as_array().into_iter().flatten()
+        .filter(|w| w["applies"] != false && w["left"].as_u64().is_some())
+        .min_by_key(|w| w["left"].as_u64().unwrap_or(100));
+    let quota_left = binding_win.and_then(|w| w["left"].as_u64()).or_else(|| combo["left"].as_u64());
+    let quota_window = binding_win.and_then(|w| w["label"].as_str()).unwrap_or("");
+    let quota_reset = binding_win.and_then(|w| w["resets"].as_str()).unwrap_or("");
+    let quota_stop_on = crate::agents::quota::parse_pct(get_s(crate::agents::quota::FIVE_HOUR_KEY)).ok().flatten().is_some()
+        || crate::agents::quota::parse_pct(get_s(crate::agents::quota::WEEKLY_KEY)).ok().flatten().is_some();
+    let effort_s = get_p(&mut kbuf, "effort.", id);
     let x = ts::In { provider: &t.provider, model: &t.model, usage: usage_s, last: last_s, tv: self_tv, speed: speed_s, tier: tier_s,
         models: models_s, live: &lv, ring: ring_s, today: today_s, day: &day,
         began: sess.began, handed: (sess.handed, &sess.why), now, running: t.turn == crate::state::Turn::Running, bot,
-        tasks: (kid_tv_sum, kids.len(), kid_mix),
+        tasks: (kid_tv_sum, kids_count, kid_mix),
         mix: self_mix,
         last_dur_ms,
-        price_fn: Some(&crate::agents::prices::estimate) };
+        price_fn: Some(&crate::agents::prices::estimate),
+        effort: effort_s, quota_left, quota_window, quota_reset, quota_stop_on };
     let mut out = ts::usage(&x);
     let spent_nano = ts::totals(self_tv).1;
     let b = if crate::agents::budget::enabled(get_s(crate::agents::budget::ENABLED_KEY)) {
@@ -718,7 +1072,48 @@ pub fn usage_and_chip(st: &State, id: &str, now: u64) -> (Value, String) {
         )
     } else { Value::Null };
     if !b.is_null() { out["budget"] = b; }
-    let chip = ts::chip_with_prices(usage_s, &chip_tv_sum, &lv, chip_mix_ref, Some(&crate::agents::prices::estimate));
+    let valid_until = if now == 0 {
+        1
+    } else {
+        let mut vu = (now / 86_400 + 1).saturating_mul(86_400);
+        let cap = |vu: &mut u64, at: u64| {
+            if at > 0 {
+                let nc = tokstats_ago_next_change(now, at);
+                if nc > now && nc < *vu { *vu = nc; }
+            }
+        };
+        if let Some(at) = last_s.split('/').nth(6).and_then(|s| s.parse::<u64>().ok()) {
+            cap(&mut vu, at);
+        }
+        if !ring_s.is_empty() {
+            for tok_item in ring_s.split_whitespace() {
+                if let Some(at) = tok_item.split('/').nth(3).and_then(|s| s.parse::<u64>().ok()) {
+                    cap(&mut vu, at);
+                }
+            }
+        }
+        cap(&mut vu, sess.began);
+        cap(&mut vu, sess.handed);
+        vu.max(now.saturating_add(1))
+    };
+    if let Ok(mut cache) = USAGE_CACHE.lock() {
+        cache.retain(|e| !(e.st_ptr == st_ptr && e.state_id == state_id && e.id == id));
+        if cache.len() >= USAGE_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(UsageCacheEntry {
+            st_ptr,
+            state_id,
+            usage_global_rev,
+            usage_acct_rev,
+            usage_thread_rev,
+            id: id.to_string(),
+            valid_from: now,
+            valid_until,
+            usage: out.clone(),
+            chip: chip.clone(),
+        });
+    }
     (out, chip)
 }
 /// An account's name for the panel: a saved account's label, else the CLI's own login
@@ -739,55 +1134,141 @@ fn live(st: &State, id: &str) -> String {
 /// The composer's token button for a thread (present/tokstats.rs `chip`), from the same settings as its panel.
 pub fn tok_chip(st: &State, id: &str) -> String {
     if !st.threads.contains_key(id) { return String::new() }
-    let get = |k: String| st.settings.get(&k).map(String::as_str).unwrap_or("");
-    let tok = { let ep = format!("{}{}", get("tok.epoch".into()), get("tok.recount".into())); if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") } };
+    let get_s = |k: &str| st.settings.get(k).map(String::as_str).unwrap_or("");
+    let tok_ep = get_s("tok.epoch");
+    let tok_rc = get_s("tok.recount");
+    let tok_owned: String;
+    let tok: &str = if tok_ep.is_empty() && tok_rc.is_empty() {
+        "tok."
+    } else {
+        tok_owned = format!("tok.{tok_ep}{tok_rc}.");
+        tok_owned.as_str()
+    };
     // its delegated tasks counted in (each its own thread): the chip says what the thread's work cost, subagents' threads included
-    let kids = task_tree(st, id);
-    let mut tvs: Vec<&str> = vec![get(format!("{tok}t.{id}"))]; tvs.extend(kids.iter().map(|k| get(format!("{tok}t.{k}"))));
-    let mix = std::iter::once(id).chain(kids.iter().map(String::as_str)).map(|k| get(format!("{tok}tm.{k}"))).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n");
-    super::tokstats::chip_with_prices(get(format!("usage.{id}")), &super::tokstats::tv_sum(&tvs), &live(st, id), &mix, Some(&crate::agents::prices::estimate))
+    let mut kbuf = String::with_capacity(tok.len() + 3 + id.len());
+    kbuf.push_str(tok); kbuf.push_str("t."); kbuf.push_str(id);
+    let self_tv = st.settings.get(kbuf.as_str()).map(String::as_str).unwrap_or("");
+    kbuf.clear(); kbuf.push_str(tok); kbuf.push_str("tm."); kbuf.push_str(id);
+    let self_mix = st.settings.get(kbuf.as_str()).map(String::as_str).unwrap_or("");
+    kbuf.clear(); kbuf.push_str("usage."); kbuf.push_str(id);
+    let usage_s = st.settings.get(kbuf.as_str()).map(String::as_str).unwrap_or("");
+    let lv = live(st, id);
+    match cached_kid_rollup(st, id, tok) {
+        Some(r) if r.kids_count > 0 => {
+            let tv = super::tokstats::tv_sum(&[self_tv, &r.kid_tv_sum]);
+            if r.kid_mix.is_empty() {
+                super::tokstats::chip_with_prices_mixes(usage_s, &tv, &lv, &[self_mix], Some(&crate::agents::prices::estimate))
+            } else if self_mix.is_empty() {
+                super::tokstats::chip_with_prices_mixes(usage_s, &tv, &lv, &[&r.kid_mix], Some(&crate::agents::prices::estimate))
+            } else {
+                super::tokstats::chip_with_prices_mixes(usage_s, &tv, &lv, &[self_mix, &r.kid_mix], Some(&crate::agents::prices::estimate))
+            }
+        }
+        _ => super::tokstats::chip_with_prices_mixes(usage_s, &super::tokstats::tv_sum(&[self_tv]), &lv, &[self_mix], Some(&crate::agents::prices::estimate)),
+    }
 }
 /// A project's spend for its page (present/tokstats.rs `project`): every thread of the project, its subthreads and delegated tasks among them
 /// (they are threads of the same project), deleted ones too (their turns were paid for), at the epoch the thread panels read.
 pub fn project_usage(st: &State, pid: &str) -> Value {
     if pid.is_empty() { return Value::Null }
-    let get = |k: String| st.settings.get(&k).map(String::as_str).unwrap_or("");
-    let tok = { let ep = format!("{}{}", get("tok.epoch".into()), get("tok.recount".into())); if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") } };
-    let mixes: Vec<&str> = st.threads.iter().filter(|(_, t)| t.project == pid).map(|(id, _)| get(format!("{tok}tm.{id}"))).filter(|m| !m.is_empty()).collect();
-    super::tokstats::project(&mixes, Some(&crate::agents::prices::estimate))
+    let st_ptr = st as *const State as usize;
+    let state_id = st.state_id.0;
+    let usage_global_rev = st.usage_global_rev;
+    let usage_proj_rev = st.usage_proj_rev(pid);
+    if let Ok(mut cache) = PROJECT_USAGE_CACHE.lock() {
+        if let Some(pos) = cache.iter().position(|e| {
+            e.st_ptr == st_ptr
+                && e.state_id == state_id
+                && e.usage_global_rev == usage_global_rev
+                && e.usage_proj_rev == usage_proj_rev
+                && e.pid == pid
+        }) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let e = cache.remove(pos);
+                cache.push(e);
+            }
+            return cache.last().unwrap().value.clone();
+        }
+    }
+    let get_s = |k: &str| st.settings.get(k).map(String::as_str).unwrap_or("");
+    let tok_ep = get_s("tok.epoch");
+    let tok_rc = get_s("tok.recount");
+    let tok_owned: String;
+    let tok: &str = if tok_ep.is_empty() && tok_rc.is_empty() {
+        "tok."
+    } else {
+        tok_owned = format!("tok.{tok_ep}{tok_rc}.");
+        tok_owned.as_str()
+    };
+    let mut kbuf = String::with_capacity(tok.len() + 3 + 32);
+    let mut mixes: Vec<&str> = Vec::new();
+    for (id, t) in &st.threads {
+        if t.project != pid { continue; }
+        kbuf.clear();
+        kbuf.push_str(tok);
+        kbuf.push_str("tm.");
+        kbuf.push_str(id);
+        if let Some(m) = st.settings.get(kbuf.as_str()).map(String::as_str).filter(|m| !m.is_empty()) {
+            mixes.push(m);
+        }
+    }
+    let val = super::tokstats::project(&mixes, Some(&crate::agents::prices::estimate));
+    if let Ok(mut cache) = PROJECT_USAGE_CACHE.lock() {
+        cache.retain(|e| !(e.st_ptr == st_ptr && e.state_id == state_id && e.pid == pid));
+        if cache.len() >= PROJECT_USAGE_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(ProjectUsageCacheEntry {
+            st_ptr,
+            state_id,
+            usage_global_rev,
+            usage_proj_rev,
+            pid: pid.to_string(),
+            value: val.clone(),
+        });
+    }
+    val
 }
-/// The threads a thread delegated tasks to or started as its subthreads (`thread.parent.<id>`), and theirs, every one once (at most 500).
-/// Dec 5: a lead that ran its work in subthreads (no task) showed $293 of a $2,113 job: subthreads count as tasks do.
-pub fn task_tree(st: &State, id: &str) -> Vec<String> {
+/// Zero-allocation borrowed traversal of the threads `id` delegated tasks to or started as subthreads (`thread.parent.<id>`),
+/// and theirs, every one once (at most 500).
+pub(crate) fn task_tree_refs<'a>(st: &'a State, id: &'a str) -> Vec<&'a str> {
     if st.pebble.task_all_children(id).is_none() && st.pebble.thread_children(id).is_none() {
         return Vec::new();
     }
-    let mut out: Vec<String> = vec![];
-    let mut todo = vec![id.to_string()];
-    let mut seen = std::collections::HashSet::from([id.to_string()]);
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut todo: Vec<&'a str> = vec![id];
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::with_capacity(16);
+    seen.insert(id);
+    let mut kids: Vec<&'a str> = Vec::new();
     while let Some(p) = todo.pop() {
-        let mut kids: Vec<&str> = vec![];
-        if let Some(m) = st.pebble.task_all_children(&p) {
+        kids.clear();
+        if let Some(m) = st.pebble.task_all_children(p) {
             kids.extend(m.keys().map(String::as_str));
         }
-        if let Some(s) = st.pebble.thread_children(&p) {
+        if let Some(s) = st.pebble.thread_children(p) {
             for t in s {
-                if t != &p && st.threads.contains_key(t.as_str()) {
+                if t.as_str() != p && st.threads.contains_key(t.as_str()) {
                     kids.push(t.as_str());
                 }
             }
         }
         kids.sort_unstable();
         kids.dedup();
-        for c in kids {
+        for &c in &kids {
             if out.len() >= 500 { return out }
-            if seen.insert(c.to_string()) {
-                out.push(c.to_string());
-                todo.push(c.to_string());
+            if seen.insert(c) {
+                out.push(c);
+                todo.push(c);
             }
         }
     }
     out
+}
+/// The threads a thread delegated tasks to or started as its subthreads (`thread.parent.<id>`), and theirs, every one once (at most 500).
+/// Dec 5: a lead that ran its work in subthreads (no task) showed $293 of a $2,113 job: subthreads count as tasks do.
+pub fn task_tree(st: &State, id: &str) -> Vec<String> {
+    task_tree_refs(st, id).into_iter().map(str::to_string).collect()
 }
 
 /// Live local projects a Quick Chat can be promoted into, sorted by title then id.
@@ -882,37 +1363,42 @@ pub fn keys_with_defer(
     } else {
         profiles_arr.and_then(|arr| arr.iter().find(|p| p["id"].as_str() == Some(thread_bound.as_str())))
     };
-    let mine_arc: Option<Arc<Value>> = if let Some(info) = models.as_deref() {
+    let (mine_arc, catalog_inv_id, catalog_bound): (Option<Arc<Value>>, u64, String) = if let Some(info) = models.as_deref() {
         if matches!(provider, "claude" | "codex") {
             if !thread_bound.is_empty() {
-                thread_profile
+                match thread_profile
                     .filter(|p| p["provider"] == provider)
                     .and_then(|pr| info_with_catalog_cached(agents_id, inv_id, info, provider, &thread_bound, pr))
+                {
+                    Some(arc) => (Some(arc), inv_id, thread_bound.clone()),
+                    None => (None, 0, String::new()),
+                }
             } else {
                 let dflt_b = parse_bound_id(get_k(&mut kbuf, "account.default.", provider));
                 if dflt_b.is_empty() {
-                    None
+                    (None, 0, String::new())
                 } else {
-                    profiles_arr
+                    match profiles_arr
                         .and_then(|arr| arr.iter().find(|p| p["id"].as_str() == Some(dflt_b.as_ref()) && p["provider"] == provider))
                         .and_then(|pr| info_with_catalog_cached(agents_id, inv_id, info, provider, dflt_b.as_ref(), pr))
+                    {
+                        Some(arc) => (Some(arc), inv_id, dflt_b.into_owned()),
+                        None => (None, 0, String::new()),
+                    }
                 }
             }
         } else {
-            None
+            (None, 0, String::new())
         }
     } else {
-        None
+        (None, 0, String::new())
     };
     let mine_ref = mine_arc.as_deref().or_else(|| models.as_deref());
     let model = crate::settings::models::sanitize_model(provider, &t.model, mine_ref);
     let effort_s = get_k(&mut kbuf, "effort.", id).to_string();
     let usage_s = get_k(&mut kbuf, "usage.", id).to_string();
     let speed_want = get_k(&mut kbuf, "speed.", id).to_string();
-    let p = with_speed(picker_with(provider, &model, &effort_s, &usage_s, mine_ref), mine_ref, provider, &model, &speed_want);
-    let ent_pol = crate::enterprise::policy::from_state_cached(st);
-    let p = crate::enterprise::policy::apply_to_picker(p, &ent_pol, provider);
-    m.insert("picker".into(), with_favorites(p, st.settings.get(crate::settings::models::FAVORITES_KEY).map(String::as_str).unwrap_or("")));
+    m.insert("picker".into(), picker_cached(st, agents_id, catalog_inv_id, provider, &catalog_bound, &model, &effort_s, &usage_s, &speed_want, mine_ref));
     let out_agents = if defer_picker_agents {
         m.insert("pickerAgents".into(), Value::Null);
         Some((agents_id, agents_arc))
@@ -925,10 +1411,10 @@ pub fn keys_with_defer(
     m.insert("planOnce".into(), json!(!get_k(&mut kbuf, "plan.once.", id).is_empty()));
     m.insert("planMode".into(), plan_mode(st, id));
     // Single allowance & account resolution without cloning `p["allowance"]` or re-scanning `inv["profiles"]`.
-    let owned_default_allow: Value;
+    let owned_default_allow: Option<Arc<Value>>;
     let (allow_ref, assume_provider_ok): (&Value, bool) = if thread_bound.is_empty() {
-        owned_default_allow = serde_json::from_str(get_k(&mut kbuf, "allowance.", provider)).unwrap_or(Value::Null);
-        (&owned_default_allow, false)
+        owned_default_allow = allowance_json_cached(get_k(&mut kbuf, "allowance.", provider));
+        (owned_default_allow.as_deref().unwrap_or(&Value::Null), false)
     } else if let Some(pr) = thread_profile {
         let a = &pr["allowance"];
         if a.is_object() { (a, true) } else { (a, false) }
@@ -1146,6 +1632,54 @@ mod tests {
         let sonnet = combo_of(&st, "t3", 100);
         assert_eq!(sonnet["windows"][2]["applies"], false);
         assert_eq!(sonnet["full"], "Sonnet 4.5 · auto · alex · 80% left");
+    }
+    #[test] fn omp_sub_provider_windows_do_not_bleed_into_local_or_other_provider_models() {
+        let now = 1_794_175_561;
+        let utc = super::super::tz::Rule::utc();
+        // Includes legacy stored `omp-usage` windows (only `<provider>/<id>` scope) and explicit `provider` windows.
+        let snap = json!({
+            "provider": "omp",
+            "state": "ok",
+            "source": "omp-usage",
+            "windows": [
+                {"scope": "zai/zai:credits:5h", "label": "zai 5 Hours", "used_percent": 100.0, "resets_at": now + 3600},
+                {"scope": "zai/zai:credits:weekly", "label": "zai Weekly", "used_percent": 45.0, "resets_at": now + 86400},
+                {"scope": "anthropic/5h", "provider": "anthropic", "label": "anthropic 5-hour", "used_percent": 20.0, "resets_at": now + 3600},
+                {"scope": "anthropic/7d-opus", "provider": "anthropic", "label": "anthropic weekly", "used_percent": 75.0, "models": ["claude-opus"], "resets_at": now + 86400}
+            ]
+        });
+
+        // Local/LAN OpenAI-compatible model under omp must show neither red 0% nor z.ai tooltip windows.
+        assert_eq!(allowance_text(&snap, "omp", "local/qwen4-35b-a3b", now), "");
+        let local = combo(&snap, "omp", "local/qwen4-35b-a3b", "", "", ("default", "", false), &utc, now);
+        assert_eq!(local["left"], Value::Null);
+        assert_eq!(local["tone"], "");
+        assert_eq!(local["full"], "local/qwen4-35b-a3b · auto");
+        assert_eq!(local["windows"], json!([]));
+        assert_eq!(local["tip"], "");
+
+        // Bare or unset model on omp also does not inherit unrelated upstream provider windows.
+        assert_eq!(allowance_text(&snap, "omp", "", now), "");
+        assert_eq!(allowance_text(&snap, "omp", "qwen4-35b-a3b", now), "");
+
+        assert_eq!(allowance_text(&snap, "omp", "claude-opus", now), "");
+
+        // A model on zai DOES receive zai's windows (and not anthropic's).
+        assert_eq!(allowance_text(&snap, "omp", "zai/glm-4.5", now), "0% left · shared");
+        let zai = combo(&snap, "omp", "zai/glm-4.5", "", "", ("default", "", false), &utc, now);
+        assert_eq!(zai["left"], json!(0));
+        assert_eq!(zai["tone"], "bad");
+        assert_eq!(zai["windows"].as_array().unwrap().len(), 2);
+        assert!(zai["tip"].as_str().unwrap().contains("zai 5 Hours"));
+        assert!(!zai["tip"].as_str().unwrap().contains("anthropic"));
+
+        // A model on anthropic receives only matching anthropic windows.
+        let anth_opus = combo(&snap, "omp", "anthropic/claude-opus-4-6", "", "", ("default", "", false), &utc, now);
+        assert_eq!(anth_opus["left"], json!(25));
+        assert_eq!(anth_opus["windows"].as_array().unwrap().len(), 2);
+        let anth_sonnet = combo(&snap, "omp", "anthropic/claude-sonnet-4-6", "", "", ("default", "", false), &utc, now);
+        assert_eq!(anth_sonnet["left"], json!(80));
+        assert_eq!(anth_sonnet["windows"].as_array().unwrap().len(), 1);
     }
     /// a choice list without the fields the helper did not have (`note`, `efforts`)
     fn strip(v: &Value) -> Value { Value::Array(v.as_array().unwrap().iter().map(|c| json!({"label":c["label"],"value":c["value"],"on":c["on"]})).collect()) }
@@ -1368,5 +1902,359 @@ mod tests {
         assert!(Arc::ptr_eq(&a_local_1, &a_local_2));
         assert!(Arc::ptr_eq(&a_peer_1, &a_peer_2));
         assert!(Arc::ptr_eq(&a_none_1, &a_none_2));
+    }
+    #[test] fn usage_and_chip_fine_grained_invalidation_and_mems_range() {
+        let now: u64 = 1_780_000_000;
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"Alpha","root":"/a","at":1}"#,
+            r#"{"$":"ProjectCreated","id":"p2","title":"Beta","root":"/b","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"lead","project":"p1","title":"Lead","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":10}"#,
+            r#"{"$":"ThreadCreated","id":"child","project":"p1","title":"Child","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":11}"#,
+            r#"{"$":"ThreadCreated","id":"grandchild","project":"p1","title":"Grandchild","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":12}"#,
+            r#"{"$":"ThreadCreated","id":"other","project":"p2","title":"Other","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":13}"#,
+            r#"{"$":"ThreadCreated","id":"tb1","project":"p1","title":"Bot1","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":14}"#,
+            r#"{"$":"ThreadCreated","id":"tb2","project":"p1","title":"Bot2","env":"local","provider":"claude","model":"claude-sonnet-4-5","at":15}"#,
+            r#"{"$":"BotSet","id":"b1","name":"BotOne","thread":"tb1","look":0,"persona":"","at":16}"#,
+            r#"{"$":"BotSet","id":"b2","name":"BotTwo","thread":"tb2","look":0,"persona":"","at":17}"#,
+            r#"{"$":"TaskDelegated","task":"tk1","parent":"lead","child":"child","depth":1,"at":18}"#,
+            r#"{"$":"ThreadParentSet","id":"grandchild","parent":"child","at":19}"#,
+        ] { st.apply_line(l); }
+
+        // Warm caches for `lead`, `tb1`, and `p1`
+        let (u_lead_0, c_lead_0) = usage_and_chip(&st, "lead", now);
+        let (u_bot_0, _) = usage_and_chip(&st, "tb1", now);
+        let pu_p1_0 = project_usage(&st, "p1");
+
+        // 1. Unrelated thread TurnUsage / UsageSet / TurnChanged must NOT bump lead's or p1's revs
+        let ug0 = st.usage_global_rev;
+        let ul0 = st.usage_thread_rev("lead");
+        let ub0 = st.usage_thread_rev("tb1");
+        let up1_0 = st.usage_proj_rev("p1");
+        st.apply(&json!({"$":"UsageSet","thread":"other","used":12000,"window":200000,"at":now - 30}));
+        st.apply(&json!({"$":"TurnUsage","thread":"other","provider":"claude","model":"claude-sonnet-4-5","key":"k1","input":1000,"cread":0,"cwrite":0,"output":200,"reasoning":0,"cost":5000000,"known":"irwoc","basis":"b","at":now - 20}));
+        st.apply(&json!({"$":"TurnChanged","thread":"other","state":"running","at":now - 10}));
+        assert_eq!(st.usage_global_rev, ug0, "unrelated thread TurnUsage must not bump usage_global_rev");
+        assert_eq!(st.usage_thread_rev("lead"), ul0, "unrelated thread must not bump lead usage_thread_rev");
+        assert_eq!(st.usage_thread_rev("tb1"), ub0, "unrelated thread must not bump bot usage_thread_rev");
+        assert_eq!(st.usage_proj_rev("p1"), up1_0, "p2 thread must not bump p1 usage_proj_rev");
+        assert_ne!(st.usage_proj_rev("p2"), 0, "p2 thread must bump p2 usage_proj_rev");
+        assert_eq!(usage_and_chip(&st, "lead", now), (u_lead_0.clone(), c_lead_0.clone()));
+        assert_eq!(project_usage(&st, "p1"), pu_p1_0);
+
+        // 2. accounts.inventory / allowance.claude bump usage_acct_rev ONLY (affect bot thread, NOT non-bot thread)
+        let ua0 = st.usage_acct_rev;
+        st.apply(&json!({"$":"SettingSet","key":"accounts.inventory","value":"{\"profiles\":[{\"id\":\"p1\",\"label\":\"Work\"}]}","at":now}));
+        st.apply(&json!({"$":"SettingSet","key":"allowance.claude","value":"{\"email\":\"alex@example.com\"}","at":now}));
+        assert_ne!(st.usage_acct_rev, ua0, "accounts.inventory/allowance must bump usage_acct_rev");
+        assert_eq!(st.usage_global_rev, ug0, "accounts.inventory/allowance must not bump usage_global_rev");
+        assert_eq!(st.usage_thread_rev("lead"), ul0, "accounts.inventory/allowance must not bump lead usage_thread_rev");
+
+        // 3. Direct child TurnUsage propagates up to `lead` and invalidates immediately
+        st.apply(&json!({"$":"TurnUsage","thread":"child","provider":"claude","model":"claude-sonnet-4-5","key":"k2","input":2000,"cread":0,"cwrite":0,"output":500,"reasoning":0,"cost":10000000,"known":"irwoc","basis":"b","at":now - 5}));
+        assert_ne!(st.usage_thread_rev("lead"), ul0, "child TurnUsage must propagate to parent lead");
+        assert_ne!(st.usage_proj_rev("p1"), up1_0, "p1 child TurnUsage must bump p1 usage_proj_rev");
+        let (u_lead_1, c_lead_1) = usage_and_chip(&st, "lead", now);
+        assert_ne!(c_lead_1, c_lead_0, "lead tok_chip must reflect child TurnUsage");
+        assert_ne!(u_lead_1, u_lead_0, "lead usage must reflect child TurnUsage");
+        assert_eq!(c_lead_1, tok_chip(&st, "lead"), "usage_and_chip chip must match tok_chip");
+        let pu_p1_1 = project_usage(&st, "p1");
+        assert_ne!(pu_p1_1, pu_p1_0, "project_usage(p1) must reflect child TurnUsage");
+
+        // 4. Grandchild TurnUsage propagates 2 levels up to `child` and `lead`
+        let ul1 = st.usage_thread_rev("lead");
+        st.apply(&json!({"$":"TurnUsage","thread":"grandchild","provider":"claude","model":"claude-sonnet-4-5","key":"k3","input":3000,"cread":0,"cwrite":0,"output":500,"reasoning":0,"cost":20000000,"known":"irwoc","basis":"b","at":now - 4}));
+        assert_ne!(st.usage_thread_rev("lead"), ul1, "grandchild TurnUsage must propagate to grandparent lead");
+        let (_, c_lead_2) = usage_and_chip(&st, "lead", now);
+        assert_ne!(c_lead_2, c_lead_1, "lead tok_chip must reflect grandchild TurnUsage");
+        assert_eq!(c_lead_2, tok_chip(&st, "lead"));
+
+        // 5. Bot MemorySaved / MemoryForgot: b2 memory does NOT invalidate b1; b1 memory DOES invalidate b1 and mems.range filters cleanly
+        let ub1 = st.usage_thread_rev("tb1");
+        st.apply(&json!({"$":"MemorySaved","bot":"b2","key":"k2","kind":"fact","text":"other bot","tags":"","at":now}));
+        assert_eq!(st.usage_thread_rev("tb1"), ub1, "b2 MemorySaved must not invalidate b1");
+        st.apply(&json!({"$":"MemorySaved","bot":"b1","key":"k1","kind":"pref","text":"stay concise","tags":"","at":now}));
+        assert_ne!(st.usage_thread_rev("tb1"), ub1, "b1 MemorySaved must invalidate b1");
+        let (u_bot_1, _) = usage_and_chip(&st, "tb1", now);
+        assert_ne!(u_bot_1, u_bot_0, "bot usage must include newly saved memory");
+        let feeds = u_bot_1["feeds"].as_array().unwrap();
+        assert!(feeds.iter().any(|f| f["label"] == "Memory" && f["value"].as_str().unwrap_or("").contains("1")), "b1 should only count its own 1 memory (not b2's): {feeds:?}");
+
+        // 6. Global epoch change bumps usage_global_rev and invalidates
+        let ug1 = st.usage_global_rev;
+        st.apply(&json!({"$":"SettingSet","key":"tok.epoch","value":"e2","at":now}));
+        assert_ne!(st.usage_global_rev, ug1, "tok.epoch must bump usage_global_rev");
+        let (_, c_lead_ep) = usage_and_chip(&st, "lead", now);
+        assert_eq!(c_lead_ep, "", "new epoch has no turns yet");
+    }
+    #[test] fn usage_wires_live_quota_effort_and_speed_into_spend_insights() {
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","folder":"/p","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"DDR3","provider":"claude","model":"claude-opus-5-5","at":1}"#,
+            r#"{"$":"SettingSet","key":"effort.t1","value":"xhigh","at":2}"#,
+            r#"{"$":"SettingSet","key":"turn.tier.t1","value":"fast","at":2}"#,
+            r#"{"$":"SettingSet","key":"tok.t.t1","value":"4/40000/120000/0/10000/0/1200000000/4/4","at":2}"#,
+            r#"{"$":"SettingSet","key":"allowance.claude","value":"{\"provider\":\"claude\",\"windows\":[{\"scope\":\"five_hour\",\"used_percent\":88.0,\"resets_at\":1700003600}]}","at":2}"#,
+        ] { st.apply_line(l); }
+        let u = usage(&st, "t1", 1_700_000_000);
+        let ins = u["insights"].as_array().unwrap();
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("Fast speed")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("5-hour quota low (12% left)")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("High reasoning effort (xhigh)")), "{ins:?}");
+        assert!(u["efficiency"]["line"].as_str().unwrap().contains("/turn"), "{}", u["efficiency"]);
+    }
+
+    #[test] fn picker_and_allowance_caches_match_uncached_byte_for_byte() {
+        let now: u64 = 1_780_000_000;
+        let models_json = json!({
+            "probed": true,
+            "claude": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+            "codex": ["gpt-5.4", "gpt-5.4-mini"],
+            "about": {
+                "claude": {
+                    "cli": "/usr/bin/claude",
+                    "labels": {"claude-opus-4-6": "Opus 4.6", "claude-sonnet-4-6": "Sonnet 4.6"},
+                    "efforts": {"claude-opus-4-6": ["low", "medium", "high", "max"], "claude-sonnet-4-6": ["low", "medium", "high"]}
+                },
+                "codex": {
+                    "cli": "/usr/bin/codex",
+                    "labels": {"gpt-5.4": "GPT-5.4"},
+                    "efforts": {"gpt-5.4": ["low", "medium", "high", "xhigh"]}
+                }
+            }
+        }).to_string();
+
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","root":"/p","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"T1","env":"local","provider":"claude","model":"claude-opus-4-6","at":10}"#,
+        ] { st.apply_line(l); }
+
+        let assert_parity = |st: &State, label: &str| {
+            // Warm cache with a call, then take cached result
+            let (warm, _) = keys_with_defer(st, "t1", now, "", Some(&models_json), None, true).unwrap();
+            let (cached, _) = keys_with_defer(st, "t1", now, "", Some(&models_json), None, true).unwrap();
+            // Clear caches and compute uncached
+            clear_thread_local_caches();
+            let (uncached, _) = keys_with_defer(st, "t1", now, "", Some(&models_json), None, true).unwrap();
+            let s_warm = serde_json::to_string(&warm).unwrap();
+            let s_cached = serde_json::to_string(&cached).unwrap();
+            let s_uncached = serde_json::to_string(&uncached).unwrap();
+            assert_eq!(s_cached, s_uncached, "cached vs uncached mismatch at step: {label}");
+            assert_eq!(s_warm, s_uncached, "warm vs uncached mismatch at step: {label}");
+        };
+
+        // 1. Baseline
+        st.settings.insert("allowance.claude".into(), json!({"provider":"claude","email":"alex@example.com","windows":[{"scope":"five_hour","used_permille":250,"resets_at":now+3600}]}).to_string());
+        assert_parity(&st, "baseline");
+
+        // 2. Effort change
+        st.settings.insert("effort.t1".into(), "high".into());
+        assert_parity(&st, "effort=high");
+
+        // 3. Speed change
+        st.settings.insert("speed.t1".into(), "fast".into());
+        assert_parity(&st, "speed=fast");
+
+        // 4. Usage context reading change
+        st.settings.insert("usage.t1".into(), "45000/200000".into());
+        assert_parity(&st, "usage=45000/200000");
+
+        // 5. Favorites change
+        st.settings.insert(crate::settings::models::FAVORITES_KEY.into(), r#"["claude/claude-opus-4-6","codex/gpt-5.4"]"#.into());
+        assert_parity(&st, "favorites");
+
+        // 6. Model change
+        st.threads.get_mut("t1").unwrap().model = "claude-sonnet-4-6".into();
+        assert_parity(&st, "model=sonnet");
+
+        // 7. Allowance change
+        st.settings.insert("allowance.claude".into(), json!({"provider":"claude","email":"sam@example.com","windows":[{"scope":"five_hour","used_permille":810,"resets_at":now+1800}]}).to_string());
+        assert_parity(&st, "allowance updated");
+
+        // 8. Saved account catalog override change
+        st.settings.insert("accounts.inventory".into(), json!({"profiles":[{"id":"acc1","provider":"claude","label":"Work","catalog":[{"id":"claude-custom-1","label":"Custom 1","efforts":["low","high"]}]}]}).to_string());
+        st.settings.insert("account.thread.t1.claude".into(), r#"{"id":"acc1"}"#.into());
+        assert_parity(&st, "saved account catalog");
+        // Verify custom catalog model actually appears in cached picker
+        let (k, _) = keys_with_defer(&st, "t1", now, "", Some(&models_json), None, true).unwrap();
+        assert!(serde_json::to_string(&k["picker"]).unwrap().contains("claude-custom-1"));
+
+        // 9. Enterprise policy change (cached picker from step 8 must miss and recompute with revoked policy)
+        st.settings.insert("enterprise.policy".into(), r#"{"enforced":true,"status":"revoked","error":"session revoked"}"#.into());
+        assert_parity(&st, "enterprise policy revoked");
+    }
+
+    #[test] #[ignore] fn bench_present_keys_cached_vs_uncached() {
+        let now: u64 = 1_780_000_000;
+        // Realistic models payload with dozens of models across providers
+        let claude_models: Vec<String> = (0..12).map(|i| format!("claude-model-{i}")).collect();
+        let codex_models: Vec<String> = (0..12).map(|i| format!("gpt-5.{i}")).collect();
+        let open_models: Vec<String> = (0..40).map(|i| format!("provider/model-{i}")).collect();
+        let models_json = json!({
+            "probed": true,
+            "claude": claude_models,
+            "codex": codex_models,
+            "opencode": open_models,
+            "about": {
+                "claude": {"cli": "/usr/bin/claude", "labels": {}, "efforts": {}},
+                "codex": {"cli": "/usr/bin/codex", "labels": {}, "efforts": {}},
+                "opencode": {"cli": "/usr/bin/opencode", "labels": {}, "efforts": {}}
+            }
+        }).to_string();
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","root":"/p","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"T1","env":"local","provider":"claude","model":"claude-model-0","at":10}"#,
+        ] { st.apply_line(l); }
+        st.settings.insert("effort.t1".into(), "high".into());
+        st.settings.insert("speed.t1".into(), "fast".into());
+        st.settings.insert("usage.t1".into(), "45000/200000".into());
+        st.settings.insert("allowance.claude".into(), json!({"provider":"claude","email":"alex@example.com","windows":[{"scope":"five_hour","used_permille":250,"resets_at":now+3600},{"scope":"seven_day","used_permille":410,"resets_at":now+86400}]}).to_string());
+
+        // Warm picker_agents_of_arc so we measure PickerCache + AllowanceCache delta cleanly
+        let _ = keys_with_defer(&st, "t1", now, "", Some(&models_json), None, true).unwrap();
+        let iters = 5_000u32;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            clear_thread_local_caches();
+            let _ = std::hint::black_box(keys_with_defer(&st, "t1", now, "", Some(&models_json), None, true));
+        }
+        let uncached_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
+        let _ = keys_with_defer(&st, "t1", now, "", Some(&models_json), None, true).unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = std::hint::black_box(keys_with_defer(&st, "t1", now, "", Some(&models_json), None, true));
+        }
+        let cached_us = t1.elapsed().as_micros() as f64 / iters as f64;
+
+        println!("bench present.keys ({iters} iters): uncached={uncached_us:.2} us/call, cached={cached_us:.2} us/call, speedup={:.2}x", uncached_us / cached_us);
+    }
+
+    #[test] fn kid_rollup_cache_invalidation_and_compaction_parity() {
+        let now: u64 = 1_780_000_000;
+        let mut st = State::new();
+        for ev in [
+            json!({"$":"ProjectCreated","id":"p1","title":"P1","root":"/p1","at":now - 1000}),
+            json!({"$":"BotSet","id":"b1","name":"Bub","thread":"lead","at":now - 900}),
+            json!({"$":"SettingSet","key":"uber.bot","value":"b1","at":now - 900}),
+            json!({"$":"ThreadCreated","id":"lead","project":"p1","title":"Lead","env":"local","provider":"claude","model":"claude-opus-4-6","at":now - 800}),
+            json!({"$":"TurnChanged","thread":"lead","state":"running","at":now - 50}),
+            json!({"$":"ThreadCreated","id":"c1","project":"p1","title":"C1","env":"local","provider":"claude","model":"claude-opus-4-6","at":now - 700}),
+            json!({"$":"ThreadCreated","id":"c2","project":"p1","title":"C2","env":"local","provider":"codex","model":"gpt-5.4","at":now - 700}),
+            json!({"$":"ThreadCreated","id":"gc1","project":"p1","title":"GC1","env":"local","provider":"claude","model":"claude-sonnet-4-6","at":now - 600}),
+            json!({"$":"TaskDelegated","task":"tk1","parent":"lead","child":"c1","depth":1,"at":now - 650}),
+            json!({"$":"TaskDelegated","task":"tk2","parent":"lead","child":"c2","depth":1,"at":now - 650}),
+            json!({"$":"TaskDelegated","task":"tk3","parent":"c1","child":"gc1","depth":2,"at":now - 550}),
+        ] { st.apply(&ev); }
+
+        // Populate mix with both priced (unpriced_tokens == 0) and unpriced (unpriced_tokens > 0) lines across children
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.lead","value":"2/10000/20000/0/1000/0/100000000/2/2","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.tm.lead","value":"claude|claude-opus-4-6\t2/10000/20000/0/1000/0/100000000/2/2/0/0","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.c1","value":"3/15000/30000/0/1500/0/150000000/3/3","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.tm.c1","value":"claude|claude-opus-4-6\t2/10000/20000/0/1000/0/100000000/2/2/0/0\ncodex|gpt-5.4\t1/5000/10000/0/500/0/0/0/1/0/15500","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.c2","value":"2/20000/40000/0/2000/0/200000000/2/2","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.tm.c2","value":"claude|claude-opus-4-6\t2/20000/40000/0/2000/0/200000000/2/2/0/0","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.gc1","value":"1/4000/8000/0/400/0/40000000/1/1","at":now - 100}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.tm.gc1","value":"claude|claude-sonnet-4-6\t1/4000/8000/0/400/0/40000000/1/1/0/0","at":now - 100}));
+
+        // Reference uncached helper (raw concatenated kid_mix without compaction or KID_ROLLUP_CACHE)
+        let uncached_usage_and_chip = |st: &State, id: &str, ts_now: u64| -> (Value, String) {
+            // Clear both caches, then compare against raw uncompacted kid_mix via ts::usage + ts::chip_with_prices_mixes
+            let _ = USAGE_CACHE.lock().map(|mut c| c.clear());
+            let _ = KID_ROLLUP_CACHE.lock().map(|mut c| c.clear());
+            let (u_cached, ch_cached) = usage_and_chip(st, id, ts_now);
+            assert_eq!(ch_cached, tok_chip(st, id), "usage_and_chip chip must match tok_chip");
+            // Verify compaction parity directly on tokstats
+            let kids = task_tree_refs(st, id);
+            let tok_ep = st.settings.get("tok.epoch").map(String::as_str).unwrap_or("");
+            let tok_rc = st.settings.get("tok.recount").map(String::as_str).unwrap_or("");
+            let tok = if tok_ep.is_empty() && tok_rc.is_empty() { "tok.".to_string() } else { format!("tok.{tok_ep}{tok_rc}.") };
+            let mut raw_mix = String::new();
+            let mut raw_tvs: Vec<&str> = vec![st.settings.get(&format!("{tok}t.{id}")).map(String::as_str).unwrap_or("")];
+            for k in &kids {
+                raw_tvs.push(st.settings.get(&format!("{tok}t.{k}")).map(String::as_str).unwrap_or(""));
+                if let Some(m) = st.settings.get(&format!("{tok}tm.{k}")).map(String::as_str).filter(|m| !m.is_empty()) {
+                    if !raw_mix.is_empty() { raw_mix.push('\n'); }
+                    raw_mix.push_str(m);
+                }
+            }
+            let self_mix = st.settings.get(&format!("{tok}tm.{id}")).map(String::as_str).unwrap_or("");
+            let usage_s = st.settings.get(&format!("usage.{id}")).map(String::as_str).unwrap_or("");
+            let raw_tv_sum = crate::present::tokstats::tv_sum(&raw_tvs);
+            let raw_chip = if raw_mix.is_empty() {
+                crate::present::tokstats::chip_with_prices_mixes(usage_s, &raw_tv_sum, &live(st, id), &[self_mix], Some(&crate::agents::prices::estimate))
+            } else if self_mix.is_empty() {
+                crate::present::tokstats::chip_with_prices_mixes(usage_s, &raw_tv_sum, &live(st, id), &[&raw_mix], Some(&crate::agents::prices::estimate))
+            } else {
+                crate::present::tokstats::chip_with_prices_mixes(usage_s, &raw_tv_sum, &live(st, id), &[self_mix, &raw_mix], Some(&crate::agents::prices::estimate))
+            };
+            assert_eq!(ch_cached, raw_chip, "compacted kid_mix chip must match raw uncompacted chip");
+            (u_cached, ch_cached)
+        };
+
+        let (u0, c0) = uncached_usage_and_chip(&st, "lead", now);
+        // Warm hit on KID_ROLLUP_CACHE when now ticks past valid_until
+        let kr0 = st.usage_kids_rev("lead");
+        let kg0 = st.usage_kids_global_rev;
+        let (u_tick, c_tick) = usage_and_chip(&st, "lead", now + 120);
+        assert_eq!(c_tick, c0);
+        assert_eq!(st.usage_kids_rev("lead"), kr0);
+        assert_eq!(st.usage_kids_global_rev, kg0);
+        let _ = u_tick;
+
+        // Parent self mutations (turn.live, parent TurnUsage, allowance, MemorySaved) must NOT bump usage_kids_rev("lead")
+        st.apply(&json!({"$":"SettingSet","key":"turn.live.lead","value":"500/0/0/100/1000","at":now + 1}));
+        st.apply(&json!({"$":"TurnUsage","thread":"lead","provider":"claude","model":"claude-opus-4-6","key":"lp1","input":1000,"cread":0,"cwrite":0,"output":200,"reasoning":0,"cost":5000000,"known":"irwoc","basis":"b","at":now + 2}));
+        st.apply(&json!({"$":"SettingSet","key":"allowance.claude","value":r#"{"email":"alex@example.com"}"#,"at":now + 3}));
+        st.apply(&json!({"$":"MemorySaved","bot":"b1","key":"m1","kind":"fact","text":"hi","tags":"","at":now + 4}));
+        assert_eq!(st.usage_kids_rev("lead"), kr0, "parent self/bot/acct mutations must not invalidate child rollup cache");
+        assert_eq!(st.usage_kids_global_rev, kg0, "parent self/bot/acct mutations must not bump usage_kids_global_rev");
+        let (u_after_self, c_after_self) = usage_and_chip(&st, "lead", now + 5);
+        let (u_ref_self, c_ref_self) = uncached_usage_and_chip(&st, "lead", now + 5);
+        assert_eq!(u_after_self, u_ref_self, "cached kid rollup must match uncached after parent self mutations");
+        assert_eq!(c_after_self, c_ref_self);
+
+        // Child TurnUsage MUST bump usage_kids_rev("lead") and invalidate
+        st.apply(&json!({"$":"TurnUsage","thread":"c1","provider":"claude","model":"claude-opus-4-6","key":"ck1","input":5000,"cread":0,"cwrite":0,"output":500,"reasoning":0,"cost":50000000,"known":"irwoc","basis":"b","at":now + 10}));
+        assert_ne!(st.usage_kids_rev("lead"), kr0, "child TurnUsage must bump parent usage_kids_rev");
+        let kr1 = st.usage_kids_rev("lead");
+        let (u_c1, c_c1) = usage_and_chip(&st, "lead", now + 10);
+        let (u_ref_c1, c_ref_c1) = uncached_usage_and_chip(&st, "lead", now + 10);
+        assert_eq!(u_c1, u_ref_c1);
+        assert_eq!(c_c1, c_ref_c1);
+        assert_ne!(c_c1, c_after_self);
+
+        // Grandchild tok.t.* SettingSet MUST bump usage_kids_rev("lead") and invalidate
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.gc1","value":"2/8000/16000/0/800/0/80000000/2/2","at":now + 15}));
+        assert_ne!(st.usage_kids_rev("lead"), kr1, "grandchild tok.t.* must bump grandparent usage_kids_rev");
+        let (u_gc1, c_gc1) = usage_and_chip(&st, "lead", now + 15);
+        let (u_ref_gc1, c_ref_gc1) = uncached_usage_and_chip(&st, "lead", now + 15);
+        assert_eq!(u_gc1, u_ref_gc1);
+        assert_eq!(c_gc1, c_ref_gc1);
+
+        // New child task MUST bump usage_kids_global_rev and invalidate
+        st.apply(&json!({"$":"ThreadCreated","id":"c3","project":"p1","title":"C3","env":"local","provider":"claude","model":"claude-opus-4-6","at":now + 20}));
+        st.apply(&json!({"$":"SettingSet","key":"tok.t.c3","value":"1/10000/0/0/1000/0/90000000/1/1","at":now + 20}));
+        st.apply(&json!({"$":"TaskDelegated","task":"tk4","parent":"lead","child":"c3","depth":1,"at":now + 20}));
+        assert_ne!(st.usage_kids_global_rev, kg0, "TaskDelegated must bump usage_kids_global_rev");
+        let kg1 = st.usage_kids_global_rev;
+        let (u_c3, c_c3) = usage_and_chip(&st, "lead", now + 20);
+        let (u_ref_c3, c_ref_c3) = uncached_usage_and_chip(&st, "lead", now + 20);
+        assert_eq!(u_c3, u_ref_c3);
+        assert_eq!(c_c3, c_ref_c3);
+        assert_ne!(c_c3, c_gc1);
+
+        // tok.epoch change MUST bump usage_kids_global_rev and invalidate
+        st.apply(&json!({"$":"SettingSet","key":"tok.epoch","value":"e9","at":now + 30}));
+        assert_ne!(st.usage_kids_global_rev, kg1, "tok.epoch must bump usage_kids_global_rev");
+        let (u_ep, c_ep) = usage_and_chip(&st, "lead", now + 30);
+        let (u_ref_ep, c_ref_ep) = uncached_usage_and_chip(&st, "lead", now + 30);
+        assert_eq!(u_ep, u_ref_ep);
+        assert_eq!(c_ep, c_ref_ep);
+        assert_ne!(u_ep, u0);
     }
 }

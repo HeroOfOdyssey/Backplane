@@ -207,6 +207,22 @@ fn threads_core(st: &State) -> Vec<Value> {
     ]
 }
 
+/// Shared one-click Plan guardrails preset row (Settings > Accounts).
+fn plan_guardrails_row(st: &State) -> Value {
+    use crate::agents::{budget, quota};
+    let q5 = set(st, quota::FIVE_HOUR_KEY, "");
+    let qw = set(st, quota::WEEKLY_KEY, "");
+    let bdg = set(st, budget::DEFAULT_KEY, "");
+    let eff = set(st, quota::TASK_EFFORT_KEY, "");
+    let active = quota::active_preset(q5, qw, bdg, eff);
+    let btns = vec![
+        btn("Small plan (80% · $2 · med)", quota::PRESET_ACTION, "small", active == "small"),
+        btn("Balanced (90% · $5 · med)", quota::PRESET_ACTION, "balanced", active == "balanced"),
+        btn("Off", quota::PRESET_ACTION, "off", active == "off"),
+    ];
+    row("Plan guardrails", &quota::guardrails_summary(q5, qw, bdg, eff), btns)
+}
+
 /// Power-user thread timers and attachment limits (folded under Advanced on General).
 fn threads_adv(st: &State) -> Vec<Value> {
     let idle = set(st, "settle.idle.minutes", "15");
@@ -245,6 +261,17 @@ fn limits_rows(st: &State, session: &Value) -> Vec<Value> {
         ],
     );
     if !budget_err.is_empty() { budget_row["tone"] = json!("bad"); }
+    let cur_task_effort = quota::stored_task_effort(set(st, quota::TASK_EFFORT_KEY, ""));
+    let task_effort_row = row(
+        "Default subagent effort",
+        "Thinking effort applied to delegated tasks when no effort is passed explicitly. Use medium or low on smaller plans so subagents do not inherit xhigh and drain quota.",
+        vec![
+            btn("Inherit", "setting", &format!("{}=", quota::TASK_EFFORT_KEY), cur_task_effort.is_empty()),
+            btn("Low", "setting", &format!("{}=low", quota::TASK_EFFORT_KEY), cur_task_effort == "low"),
+            btn("Medium", "setting", &format!("{}=medium", quota::TASK_EFFORT_KEY), cur_task_effort == "medium"),
+            btn("High", "setting", &format!("{}=high", quota::TASK_EFFORT_KEY), cur_task_effort == "high"),
+        ],
+    );
     let quota_row = |label: &str, note: &str, key: &str, fld: &str, err_k: &str, act: &str| {
         let cur = quota::parse_pct_stored(set(st, key, "")).map(|n| n.to_string()).unwrap_or_default();
         let fk = format!("@f.{fld}");
@@ -282,7 +309,7 @@ fn limits_rows(st: &State, session: &Value) -> Vec<Value> {
         "@qwk.err",
         quota::WEEKLY_ACTION,
     );
-    vec![limits_on_row, budget_row, q5h_row, qwk_row]
+    vec![limits_on_row, plan_guardrails_row(st), budget_row, task_effort_row, q5h_row, qwk_row]
 }
 /// Settings > Notifications' webhook (under Advanced).
 fn webhook(st: &State, session: &Value) -> Vec<Value> {
@@ -981,6 +1008,8 @@ fn mouse(st: &State) -> Vec<Value> {
     let mut v = vec![row("Zoom direction", "Applies to the wheel and a trackpad's pinch in every viewer.", vec![btn("Normal", "setting", &format!("{}=off", m::INVERT_KEY), !m::inverted(set(st, m::INVERT_KEY, ""))), btn("Inverted", "setting", &format!("{}=on", m::INVERT_KEY), m::inverted(set(st, m::INVERT_KEY, "")))])];
     let nav = m::Nav::parse(set(st, m::NAV_KEY, ""));
     v.push(row("Back and forward buttons", "A mouse's two thumb buttons. Over a web page they are the page's own.", m::Nav::ALL.iter().map(|n| btn(n.label(), "setting", &format!("{}={}", m::NAV_KEY, n.name()), *n == nav)).collect()));
+    let nat = m::natural_scroll(set(st, m::NATURAL_SCROLL_KEY, ""));
+    v.push(row("Trackpad natural scroll", "Direction of two-finger scroll pan in board, schematic, and 3D viewers.", vec![btn("On", "setting", &format!("{}=on", m::NATURAL_SCROLL_KEY), nat), btn("Off", "setting", &format!("{}=off", m::NATURAL_SCROLL_KEY), !nat)]));
     for (kind, title) in [(Kind::Plot, "Board and schematic"), (Kind::Solid, "3D and STEP")] {
         let text = set(st, kind.key(), "");
         let s = Scheme::parse(kind, text);
@@ -1016,6 +1045,14 @@ fn writing(st: &State, info: &Value) -> Vec<Value> {
         row("Writing: provider", "A small model keeps this cheap. It names each thread from its first message.", chips(TEXT, prov, "text.provider")),
         row("Model for titles, branch names and commit messages", &format!("{}: the provider's light model unless one is chosen.", if model.is_empty() { "default" } else { model }), chips(&ids, model, "text.model")),
     ]
+}
+
+pub fn tsci_status(status: &str, info: &Value) -> String {
+    match info["tscircuit.install"].as_str().filter(|s| !s.is_empty()) {
+        Some(note) if status.starts_with("No CLI") => note.to_string(),
+        Some(note) => format!("{status} · {note}"),
+        None => status.to_string(),
+    }
 }
 
 /// Settings > CAD's Install KiCad row (0.14's `kicad-install`), only while no KiCad is found: what it would install and from where, the consent
@@ -1137,6 +1174,17 @@ pub fn solidcraft_rows(st: &State, session: &Value, info: &Value) -> Vec<Value> 
     } else if gui.is_empty() && cli.is_empty() && !rt.is_null() && offer["available"] != true {
         v.push(row("Install SolidCraft", "No SolidCraft download is published for this computer. Install it from github.com/tangency-labs/solidcraft, then set its folder above.", vec![]));
     }
+    let web = read("solidcraft.web.install");
+    let note = g(&web, "note");
+    if !note.is_empty() {
+        let mut r = row(&format!("SolidCraft Web {}", g(&web, "version")), &note, vec![]);
+        if web["state"] == "running" {
+            if let Some(total) = web["total"].as_u64().filter(|n| *n > 0) {
+                r["progress"] = json!((web["done"].as_u64().unwrap_or(0) as f64 / total as f64).min(1.));
+            }
+        }
+        v.push(r);
+    }
     v
 }
 
@@ -1175,7 +1223,7 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     let project = session["sel"].as_str().and_then(|id| st.threads.get(id)).map_or("", |thread| thread.project.as_str());
     let statuses: Value = serde_json::from_str(info["tscircuit.runtime"].as_str().unwrap_or("")).unwrap_or(Value::Null);
     let status = statuses[project].as_str().or_else(|| statuses[""].as_str()).unwrap_or("Checking…");
-    v.push(row_f("tscircuit CLI", status,
+    v.push(row_f("tscircuit CLI", &tsci_status(status, info),
         vec![field("tsci", "Path to tsci", path)], vec![btn("Set", "tscircuit-path", "", false)]));
     v.push(head("Editor preferences"));
     let backend = set(st, "eda.backend", "auto");
@@ -1278,29 +1326,120 @@ fn voice(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     rows
 }
 
-/// Settings > Usage: the thread totals the agents lane counts (`tok.<epoch>.t.<thread>`: "turns/in/cread/cwrite/out/reasoning/cost/costTurns/knownTurns"), added up per provider:
-/// a thread several agents ran counts each one's turns under that agent (`tok.<epoch>.tm.<thread>`), not all of them under the agent it has now.
+/// Settings > Usage: the thread totals the agents lane counts (`tok.<epoch>.t.<thread>`: "turns/in/cread/cwrite/out/reasoning/cost/costTurns/knownTurns"), added up per provider,
+/// plus spend-insight breakdowns (top threads by spend, by model, today's total, and active plan guardrails) so smaller-plan users can immediately see where tokens went.
 fn usage(st: &State) -> Vec<Value> {
-    use super::tokstats::{num, usd};
+    use super::tokstats::{human, model_nice, money, num, usd};
     let ep = format!("{}{}", set(st, "tok.epoch", ""), set(st, "tok.recount", ""));
     let pre = if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") };
     let mut per: std::collections::BTreeMap<String, [u64; 7]> = Default::default();
+    let mut by_model: std::collections::BTreeMap<String, (u64, u64, u64, u64)> = Default::default(); // (turns, tokens, cost_nano, cost_turns)
+    let mut threads_rank: Vec<(String, String, u64, u64, u64, u64)> = vec![]; // (title, meta, turns, tokens, cost_nano, cost_turns)
+    let mut today_tot = [0u64; 4]; // (turns, tokens, cost_nano, cost_turns)
+    let today_day = crate::state::fam::day_of(crate::hub::now_ms() / 1000);
+    let parse_n = |v: &str| -> Vec<u64> { v.split('/').map(|x| x.parse().unwrap_or(0)).collect() };
     let mut add = |pv: &str, v: &str| {
-        let n: Vec<u64> = v.split('/').map(|x| x.parse().unwrap_or(0)).collect();
+        let n = parse_n(v);
         if n.first().copied().unwrap_or(0) == 0 { return }
         let a = per.entry(pv.to_string()).or_default();
         for (i, k) in [0usize, 1, 2, 3, 4, 6, 7].into_iter().enumerate() { a[i] += n.get(k).copied().unwrap_or(0); }
     };
     for (id, t) in st.threads.iter().filter(|(_, t)| !t.deleted) {
         let Some(v) = st.settings.get(&format!("{pre}t.{id}")) else { continue };
+        let n = parse_n(v);
+        let turns = n.first().copied().unwrap_or(0);
+        if turns == 0 { continue }
+        let tok: u64 = [1usize, 2, 3, 4].iter().map(|k| n.get(*k).copied().unwrap_or(0)).sum();
+        let cost = n.get(6).copied().unwrap_or(0);
+        let ct = n.get(7).copied().unwrap_or(0);
         let mix = super::tokstats::mix_lines(st.settings.get(&format!("{pre}tm.{id}")).map(String::as_str).unwrap_or(""));
-        if mix.is_empty() { add(&t.provider, v) } else { for (pv, _, tv, _, _) in &mix { add(pv, tv) } }
+        if mix.is_empty() {
+            add(&t.provider, v);
+            let mname = if t.model.is_empty() { if t.provider.is_empty() { "Unknown".into() } else { t.provider.clone() } } else { model_nice(&t.model).0 };
+            let e = by_model.entry(mname).or_default();
+            e.0 += turns; e.1 += tok; e.2 += cost; e.3 += ct;
+        } else {
+            for (pv, mo, tv, _, _) in &mix {
+                add(pv, tv);
+                let mn = parse_n(tv);
+                let mturns = mn.first().copied().unwrap_or(0);
+                let mtok: u64 = [1usize, 2, 3, 4].iter().map(|k| mn.get(*k).copied().unwrap_or(0)).sum();
+                let mcost = mn.get(6).copied().unwrap_or(0);
+                let mct = mn.get(7).copied().unwrap_or(0);
+                let mname = if mo.is_empty() || mo == "default" { super::tokstats::agent_name(pv) } else { model_nice(mo).0 };
+                let e = by_model.entry(mname).or_default();
+                e.0 += mturns; e.1 += mtok; e.2 += mcost; e.3 += mct;
+            }
+        }
+        if let Some(td) = st.settings.get(&format!("{pre}td.{id}")) {
+            let mut it = td.splitn(3, '|');
+            if it.next() == Some(today_day.as_str()) {
+                let dn = parse_n(it.next().unwrap_or(""));
+                let dt = dn.first().copied().unwrap_or(0);
+                if dt > 0 {
+                    today_tot[0] += dt;
+                    today_tot[1] += [1usize, 2, 3, 4].iter().map(|k| dn.get(*k).copied().unwrap_or(0)).sum::<u64>();
+                    today_tot[2] += dn.get(6).copied().unwrap_or(0);
+                    today_tot[3] += dn.get(7).copied().unwrap_or(0);
+                }
+            }
+        }
+        let mut tags = vec![];
+        if !t.model.is_empty() { tags.push(model_nice(&t.model).0); } else if !t.provider.is_empty() { tags.push(t.provider.clone()); }
+        let eff = set(st, &format!("effort.{id}"), "");
+        if !eff.is_empty() { tags.push(eff.to_string()); }
+        let spd = set(st, &format!("speed.{id}"), "");
+        if !spd.is_empty() { tags.push(crate::agents::speed::label(spd).to_string()); }
+        let title = if t.title.trim().is_empty() { id.clone() } else { t.title.trim().chars().take(42).collect() };
+        threads_rank.push((title, tags.join("/"), turns, tok, cost, ct));
     }
     let line = |a: &[u64; 7]| format!("{} turn{} · input {} · cache read {} · cache write {} · output {} · {}", num(a[0]), if a[0] == 1 { "" } else { "s" }, num(a[1]), num(a[2]), num(a[3]), num(a[4]), if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) });
     if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![])] }
     let mut all = [0u64; 7]; for a in per.values() { for i in 0..7 { all[i] += a[i]; } }
+    let total_tok = all[1] + all[2] + all[3] + all[4];
     let mut v: Vec<Value> = per.iter().map(|(p, a)| row(if p.is_empty() { "Unknown provider" } else { p }, &line(a), vec![])).collect();
-    v.push(row("All threads", &line(&all), vec![])); v
+    v.push(row("All threads", &line(&all), vec![]));
+    if today_tot[0] > 0 {
+        let c = if today_tot[3] == 0 { "cost not reported".to_string() } else { money(today_tot[2]) };
+        v.push(row("Today", &format!("{} turn{} · {} tokens · {c}", num(today_tot[0]), if today_tot[0] == 1 { "" } else { "s" }, human(today_tot[1])), vec![]));
+    }
+    if !by_model.is_empty() {
+        let mut ms: Vec<(String, u64, u64, u64, u64)> = by_model.into_iter().map(|(m, (tr, tk, c, ct))| (m, tr, tk, c, ct)).collect();
+        ms.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        let summary: Vec<String> = ms.into_iter().take(5).map(|(m, tr, tk, c, ct)| {
+            let pct = if total_tok > 0 { format!(" ({}%)", tk * 100 / total_tok) } else { String::new() };
+            let cs = if ct == 0 { String::new() } else { format!(" · {}", money(c)) };
+            format!("{m}{pct}: {} turn{} · {} tok{cs}", num(tr), if tr == 1 { "" } else { "s" }, human(tk))
+        }).collect();
+        v.push(row("By model", &summary.join(" | "), vec![]));
+    }
+    if !threads_rank.is_empty() {
+        threads_rank.sort_by(|a, b| b.4.cmp(&a.4).then(b.3.cmp(&a.3)).then(a.0.cmp(&b.0)));
+        let top: Vec<String> = threads_rank.into_iter().take(5).map(|(title, meta, tr, tk, c, ct)| {
+            let pct = if total_tok > 0 { format!(" ({}%)", tk * 100 / total_tok) } else { String::new() };
+            let m = if meta.is_empty() { String::new() } else { format!(" [{meta}]") };
+            let cs = if ct == 0 { String::new() } else { format!(" · {}", money(c)) };
+            format!("{title}{m}{pct}: {} turn{} · {} tok{cs}", num(tr), if tr == 1 { "" } else { "s" }, human(tk))
+        }).collect();
+        v.push(row("Top threads by spend", &top.join(" | "), vec![]));
+    }
+    let q5 = crate::agents::quota::parse_pct(set(st, crate::agents::quota::FIVE_HOUR_KEY, "")).ok().flatten();
+    let qw = crate::agents::quota::parse_pct(set(st, crate::agents::quota::WEEKLY_KEY, "")).ok().flatten();
+    let bdg = crate::agents::budget::parse_usd_nano(set(st, crate::agents::budget::DEFAULT_KEY, ""));
+    let q_s = match (q5, qw) {
+        (Some(a), Some(b)) => format!("5-hour {a}%, weekly {b}%"),
+        (Some(a), None) => format!("5-hour {a}%"),
+        (None, Some(b)) => format!("weekly {b}%"),
+        (None, None) => "off".into(),
+    };
+    let b_s = bdg.map(crate::agents::budget::format_cap).unwrap_or_else(|| "off".into());
+    let g_note = if q5.is_none() && qw.is_none() && bdg.is_none() {
+        "Quota stop: off · Task budget: off. Set thresholds in Settings > Threads and git to pause unattended runs before draining your plan.".to_string()
+    } else {
+        format!("Quota stop: {q_s} · Default task budget: {b_s}.")
+    };
+    v.push(row("Plan guardrails", &g_note, vec![]));
+    v
 }
 
 /// Settings > Ring (docs/ring.md): the rows the phones get too (voice/ringpage.rs), from the hub's `ring.setup` and `ring.notes`, the search field as typed here.
@@ -1385,7 +1524,7 @@ fn mouse_page(st: &State) -> Vec<Value> {
     let mut v = vec![]; let mut section: Option<String> = None;
     for mut r in mouse(st) {
         let label = s(&r, "label").to_string();
-        if label == "Zoom direction" || label == "Back and forward buttons" { v.push(r); continue }
+        if label == "Zoom direction" || label == "Back and forward buttons" || label == "Trackpad natural scroll" { v.push(r); continue }
         if label == "Board and schematic" || label == "3D and STEP" {
             let note = s(&r, "note").replace("A preset sets every input below.", "A preset sets every input (each one is under Advanced).");
             r["note"] = json!(note); section = Some(format!("{label}: each input")); v.push(r); continue
@@ -1513,7 +1652,7 @@ const ALSO: &[(&str, &str)] = &[("Quiet hours", "night do not disturb dnd silenc
     ("Speech to text", "dictation transcribe whisper voice mic microphone audio"), ("Always on", "hands free listen"), ("Send when I'm done", "end of turn auto send"),
     ("KiCad", "path kicad-cli install cad pcb schematic board eda"), ("FreeCAD", "path install mechanical cad 3d step"), ("SolidCraft", "path install step cad 3d mechanical"), ("Mech tab", "mechanical viewer step 3d cad solidcraft freecad"),
     ("Board 3D", "render model cad pcb 3d"), ("Open designs in", "viewer kicad editor cad pcb schematic"), ("Plan before routing", "routing plan approve"),
-    ("Start page", "browser home new tab"), ("Zoom direction", "scroll wheel invert natural"), ("Back and forward buttons", "mouse thumb side button xbutton navigate history previous next"), ("Ordering", "buy it order boards parts purchase"),
+    ("Start page", "browser home new tab"), ("Zoom direction", "scroll wheel invert natural"), ("Back and forward buttons", "mouse thumb side button xbutton navigate history previous next"), ("Trackpad natural scroll", "scroll trackpad pan natural invert reverse direction macos"), ("Ordering", "buy it order boards parts purchase"),
     ("Price estimates", "buy it quote cost"), ("Add a device", "pair phone qr code link android iphone"), ("Browser access", "web ui https tailscale proxy network remote"),
     ("Pair another computer", "link machine code cloud vm uberbot move agents sign in"), ("Update channel", "updates version stable beta nightly upgrade proxy offline firewall"), ("Pairing link", "network tailscale proxy vpn remote pair"),
     ("Share anonymous usage", "telemetry analytics privacy data"), ("Replay first run", "setup onboarding again"), ("Standing rules", "instructions always")];
@@ -1861,6 +2000,18 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
                 Err(e) => json!({"drafts": {err_k: e}}),
             }
         }
+        // Settings › Usage & Threads › One-click plan guardrail presets (agents/quota.rs)
+        a if a == crate::agents::quota::PRESET_ACTION => {
+            let Some(entries) = crate::agents::quota::preset_entries(value) else { return None };
+            for (k, v) in entries {
+                send(session, hub, "setting.set", json!({"key": k, "value": v}), &mut cmds, &mut rid);
+            }
+            json!({"drafts": {
+                "@tbudget.err": "", "@f.tbudget": Value::Null,
+                "@q5h.err": "", "@f.q5h": Value::Null,
+                "@qwk.err": "", "@f.qwk": Value::Null,
+            }})
+        }
         "tz-set" => {
             let z = if !value.trim().is_empty() { value.trim().to_string() } else { draft(session, "@f.tzname").trim().to_string() };
             if !zone_ok(&z) { json!({"drafts": {"@tz.err": "bad"}}) }
@@ -1893,8 +2044,23 @@ mod tests {
     }
     fn st(kv: &[(&str, &str)]) -> State { let mut s = State::new(); for (k, v) in kv { s.settings.insert(k.to_string(), v.to_string()); } s }
     #[test]
+    fn editor_updates_show_downloads_and_held_versions() {
+        let info = json!({"tscircuit.install":"tscircuit 1.2.3 · Testing the compiler",
+            "solidcraft.web.install":json!({"state":"running","version":"0.10.0","note":"Downloading","done":30,"total":100}).to_string()});
+        assert_eq!(tsci_status("No CLI found", &info), "tscircuit 1.2.3 · Testing the compiler");
+        let rows = solidcraft_rows(&State::default(), &json!({}), &info);
+        let web = rows.last().unwrap();
+        assert_eq!(web["label"],"SolidCraft Web 0.10.0");
+        assert_eq!(web["progress"], 0.3);
+        let held = json!({"kicad.status":"ok","kicad.version":"10.99.0-bp.9","kicad.cli":"managed",
+            "kicad.install":json!({"state":"running","note":"Verified. Waiting for KiCad sessions to close"}).to_string()});
+        let row = install_row(&json!({}), &held, Some(&crate::files::kicad::install::LINUX)).unwrap();
+        assert!(row["note"].as_str().unwrap().contains("Waiting"));
+    }
+
+    #[test]
     fn cad_says_what_solidcraft_this_computer_has_and_asks_before_installing() {
-        let offer = json!({"available": true, "window": true, "version": "0.56.0", "size": 174770849u64, "from": "github.com/tangency-labs/solidcraft", "folder": "/home/user/.backplane/solidcraft"});
+        let offer = json!({"available": true, "window": true, "version": "0.64.0", "size": 208110782u64, "from": "github.com/tangency-labs/solidcraft", "folder": "/home/user/.backplane/solidcraft"});
         let info = |rt: Value, inst: Value| json!({"solidcraft.runtime": rt.to_string(), "solidcraft.install": if inst.is_null() { String::new() } else { inst.to_string() }});
         let none = json!({"installed": false, "gui": "", "cli": "", "version": "", "source": "", "offer": offer});
         // none: the row says so with its folder field, and the install row under it asks first
@@ -1903,17 +2069,17 @@ mod tests {
         assert_eq!((r[0]["fields"][0]["name"].as_str(), r[0]["buttons"][0]["action"].as_str()), (Some("scpath"), Some("solidcraft-path")));
         assert_eq!((r[1]["label"].as_str(), r[1]["buttons"][0]["action"].as_str()), (Some("Install SolidCraft"), Some("solidcraft-install-ask")));
         let r = solidcraft_rows(&st(&[]), &json!({"drafts": {"@scinstall": "ask"}}), &info(none.clone(), Value::Null));
-        assert_eq!(r[1]["label"], "Install SolidCraft?"); assert!(r[1]["note"].as_str().unwrap().starts_with("Downloads SolidCraft 0.56.0 (about 167 MB) from github.com/tangency-labs/solidcraft, checks its checksum and unpacks it into /home/user/.backplane/solidcraft."));
+        assert_eq!(r[1]["label"], "Install SolidCraft?"); assert!(r[1]["note"].as_str().unwrap().starts_with("Downloads SolidCraft 0.64.0 (about 198 MB) from github.com/tangency-labs/solidcraft, checks its checksum and unpacks it into /home/user/.backplane/solidcraft."));
         assert_eq!((r[1]["buttons"][0]["action"].as_str(), r[1]["buttons"][1]["action"].as_str()), (Some("solidcraft-install"), Some("solidcraft-install-cancel")));
         // running: a bar; failed: why and again
-        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(none.clone(), json!({"state": "running", "note": "Downloading", "version": "0.56.0", "done": 43692712u64, "total": 174770849u64})));
-        assert_eq!((r[1]["label"].as_str(), r[1]["note"].as_str(), r[1]["progress"].as_f64().map(|p| (p * 100.).round())), (Some("Installing SolidCraft 0.56.0"), Some("Downloading: 42 of 167 MB."), Some(25.))); assert!(r[1]["buttons"].as_array().unwrap().is_empty());
-        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(none.clone(), json!({"state": "failed", "note": "SolidCraft archive checksum mismatch", "version": "0.56.0"})));
+        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(none.clone(), json!({"state": "running", "note": "Downloading", "version": "0.64.0", "done": 52027696u64, "total": 208110782u64})));
+        assert_eq!((r[1]["label"].as_str(), r[1]["note"].as_str(), r[1]["progress"].as_f64().map(|p| (p * 100.).round())), (Some("Installing SolidCraft 0.64.0"), Some("Downloading: 50 of 198 MB."), Some(25.))); assert!(r[1]["buttons"].as_array().unwrap().is_empty());
+        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(none.clone(), json!({"state": "failed", "note": "SolidCraft archive checksum mismatch", "version": "0.64.0"})));
         assert_eq!((r[1]["note"].as_str(), r[1]["buttons"][0]["label"].as_str()), (Some("SolidCraft archive checksum mismatch."), Some("Try again")));
         // found: one row, where it is and whose it is; nothing to install when current, Update row when older managed install
         let have = |source: &str, version: &str| json!({"installed": true, "gui": "/opt/sc/bin/solidcraft", "cli": "/opt/sc/bin/solidcraft-cli", "version": version, "source": source, "offer": offer});
-        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(have("managed", "0.56.0"), json!({"state": "done"})));
-        assert_eq!(r.len(), 1); assert_eq!(r[0]["note"], "version 0.56.0 · /opt/sc/bin/solidcraft · installed by Backplane");
+        let r = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(have("managed", "0.64.0"), json!({"state": "done"})));
+        assert_eq!(r.len(), 1); assert_eq!(r[0]["note"], "version 0.64.0 · /opt/sc/bin/solidcraft · installed by Backplane");
         let r_old = solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(have("managed", "0.50.0"), Value::Null));
         assert_eq!(r_old.len(), 2); assert_eq!(r_old[1]["label"], "Update SolidCraft");
         assert_eq!(solidcraft_rows(&st(&[]), &json!({"drafts": {}}), &info(have("system", ""), Value::Null))[0]["note"], "found · /opt/sc/bin/solidcraft");
@@ -2312,6 +2478,15 @@ mod tests {
         let o = act("h", &json!({"rid": 5}), "setting", "mouse.nav=off").unwrap();
         assert_eq!(o.cmds[0]["text"], json!(r#"{"id":5,"m":"setting.set","p":{"key":"mouse.nav","value":"off"}}"#));
     }
+    #[test] fn trackpad_natural_scroll_row_defaults_on_and_toggles_mouse_natural() {
+        let row = |kv: &[(&str, &str)]| pg_rows("mouse", kv, json!({}), json!({})).into_iter().find(|r| r["label"] == "Trackpad natural scroll").expect("Trackpad natural scroll row");
+        let lit = |r: &Value| r["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(lit(&row(&[])), ["mouse.natural=on"]);
+        assert_eq!(lit(&row(&[("mouse.natural", "off")])), ["mouse.natural=off"]);
+        let labels: Vec<String> = pg_rows("mouse", &[], json!({}), json!({})).iter().map(|r| r["label"].as_str().unwrap_or("").to_string()).collect();
+        let at = |l: &str| labels.iter().position(|x| x == l).unwrap_or_else(|| panic!("{l} in {labels:?}"));
+        assert!(at("Trackpad natural scroll") > at("Back and forward buttons") && at("Trackpad natural scroll") < at("Board and schematic"));
+    }
     #[test] fn the_mouse_page_round_trips_through_the_setting_and_the_picture() {
         // a press is the generic `setting key=value` carrying the whole text; the stored text comes back as the lit button and in the picture's `mouse`
         let r = pg_rows("mouse", &[], json!({}), json!({}));
@@ -2531,7 +2706,78 @@ mod tests {
         assert_eq!(note("claude"), "3 turns · input 110 · cache read 50 · cache write 0 · output 35 · $2.00");
         assert!(note("codex").starts_with("3 turns") && note("codex").ends_with("cost not reported"));
         assert!(note("All threads").starts_with("6 turns · input 111"), "{}", note("All threads"));
+        assert!(note("Top threads by spend").starts_with("a [m] (90%): 2 turns · 180 tok · $2.00"), "{}", note("Top threads by spend"));
+        assert!(note("By model").contains("m (100%): 6 turns"), "{}", note("By model"));
+        assert!(note("Plan guardrails").contains("Quota stop: off"), "{}", note("Plan guardrails"));
         assert_eq!(note_of_empty(), "No turns counted yet.");
+    }
+    #[test] fn usage_insights_reflect_active_quota_and_budget_guardrails_and_effort_tags() {
+        let mut s = st(&[
+            ("tok.t.a", "10/50000/100000/0/10000/0/5000000000/10/10"),
+            ("effort.a", "xhigh"),
+            ("speed.a", "fast"),
+            ("quota.stop.five_hour_pct", "80"),
+            ("task.budget.default_usd", "5"),
+        ]);
+        s.apply(&json!({"$":"ThreadCreated","id":"a","project":"p","title":"DDR3 routing","at":1,"env":"local","branch":"","worktree":"","provider":"claude","model":"claude-opus-5-5"}));
+        let v = view(&s, &json!({"drafts": {"@settings.page": "usage"}}), &json!({}));
+        let rows = v["rows"].as_array().unwrap();
+        let note = |l: &str| rows.iter().find(|r| r["label"] == l).unwrap()["note"].as_str().unwrap().to_string();
+        assert!(note("Top threads by spend").contains("DDR3 routing [Opus 5.5/xhigh/Fast] (100%)"), "{}", note("Top threads by spend"));
+        assert!(note("By model").contains("Opus 5.5 (100%): 10 turns · 160k tok · $5.00"), "{}", note("By model"));
+        assert_eq!(note("Plan guardrails"), "Quota stop: 5-hour 80% · Default task budget: $5 · Subagent effort: inherit.");
+    }
+    #[test] fn plan_guardrail_presets_set_all_four_keys_and_light_active_chip() {
+        let sent = |o: &Out| -> Vec<(String, String)> {
+            o.cmds.iter().map(|c| {
+                let m: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+                (m["p"]["key"].as_str().unwrap().to_string(), m["p"]["value"].as_str().unwrap().to_string())
+            }).collect()
+        };
+        let sm = act("h", &json!({"rid": 1, "drafts": {"@q5h.err": "bad"}}), crate::agents::quota::PRESET_ACTION, "small").unwrap();
+        assert_eq!(sent(&sm), vec![
+            ("quota.stop.five_hour_pct".into(), "80".into()),
+            ("quota.stop.weekly_pct".into(), "85".into()),
+            ("task.budget.default_usd".into(), "2".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+        assert_eq!(sm.patch["drafts"]["@q5h.err"], "");
+
+        let bal = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "balanced").unwrap();
+        assert_eq!(sent(&bal), vec![
+            ("quota.stop.five_hour_pct".into(), "90".into()),
+            ("quota.stop.weekly_pct".into(), "90".into()),
+            ("task.budget.default_usd".into(), "5".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+
+        let off = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "off").unwrap();
+        assert_eq!(sent(&off), vec![
+            ("quota.stop.five_hour_pct".into(), "".into()),
+            ("quota.stop.weekly_pct".into(), "".into()),
+            ("task.budget.default_usd".into(), "".into()),
+            ("task.effort.default".into(), "".into()),
+        ]);
+        assert!(act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "nope").is_none());
+
+        // Active preset chip lights up on Settings > Accounts (and legacy "usage" slug)
+        let s = st(&[
+            ("quota.stop.five_hour_pct", "80"),
+            ("quota.stop.weekly_pct", "85"),
+            ("task.budget.default_usd", "2"),
+            ("task.effort.default", "medium"),
+        ]);
+        for page in ["usage", "accounts"] {
+            let v = view(&s, &json!({"drafts": {"@settings.page": page}}), &json!({}));
+            let g = v["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Plan guardrails").expect(page);
+            let on: Vec<&str> = g["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+            assert_eq!(on, ["small"], "{page}");
+            assert!(g["note"].as_str().unwrap().contains("Subagent effort: medium"), "{}", g["note"]);
+        }
+        let tv = view(&s, &json!({"drafts": {"@settings.page": "accounts"}}), &json!({}));
+        let eff_row = tv["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Default subagent effort").unwrap();
+        let eff_on: Vec<&str> = eff_row["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["label"].as_str().unwrap()).collect();
+        assert_eq!(eff_on, ["Medium"]);
     }
     fn note_of_empty() -> String { by(&page_rows(&st(&[]), "usage", json!({})), "Tokens and cost")["note"].as_str().unwrap().to_string() }
     #[test] fn a_page_leads_with_the_way_back_and_marks_the_current_chip() {

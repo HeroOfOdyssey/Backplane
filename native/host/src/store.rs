@@ -100,7 +100,12 @@ struct IdxStore {
     hot_read: Option<Arc<File>>,
     disk: Option<DiskIdx>,
     tail: Vec<(u64, u32)>,
+    // Readers following commits repeatedly ask for the same few lines. Keep a
+    // contiguous suffix by global line number, independent of hot-log rotation.
+    recent: std::collections::VecDeque<Arc<str>>,
 }
+const RECENT_LINES: usize = 64;
+const RECENT_LINE_BYTES: usize = 16 * 1024;
 impl IdxStore {
     fn archived_lines(&self) -> usize { self.archive.archived_lines() }
     fn hot_len(&self) -> usize { self.disk.as_ref().map_or(0, |d| d.lines) + self.tail.len() }
@@ -126,6 +131,7 @@ impl IdxStore {
 }
 
 struct Inner {
+    id: u64,
     path: PathBuf,
     w: std::sync::Mutex<W>,
     compact_lock: std::sync::Mutex<()>,
@@ -134,6 +140,8 @@ struct Inner {
     held: std::sync::RwLock<std::collections::HashSet<usize>>,
     rows: std::sync::Mutex<RowCache>,
     att: std::sync::Mutex<AttachCache>,
+    #[cfg(test)]
+    get_many_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// Two-generation bounded cache of parsed `model::Row`s keyed by `(1-based seq, cut)`.
@@ -236,10 +244,12 @@ impl Store {
         let held = held_lines(path);
         if !held.is_empty() { eprintln!("store: {} log line(s) are quarantined (see quarantine/ in the home)", held.len()); }
         let bad = arch_bad + hot_bad;
-        let idx_store = IdxStore { gen: 0, archive, hot_read: Some(hot_read), disk, tail };
+        let idx_store = IdxStore { gen: 0, archive, hot_read: Some(hot_read), disk, tail, recent: Default::default() };
         let init_len = idx_store.len();
+        static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Store {
             inner: Arc::new(Inner {
+                id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 path: path.to_path_buf(),
                 w: std::sync::Mutex::new(W { file: Some(file), size, torn: torn_bytes > 0, hot_bad }),
                 compact_lock: std::sync::Mutex::new(()),
@@ -248,6 +258,8 @@ impl Store {
                 held: std::sync::RwLock::new(held),
                 rows: Default::default(),
                 att: Default::default(),
+                #[cfg(test)]
+                get_many_calls: std::sync::atomic::AtomicUsize::new(0),
             }),
             torn_bytes,
             bad,
@@ -442,6 +454,7 @@ impl Store {
         }
     }
     pub fn path(&self) -> &Path { &self.inner.path }
+    pub fn instance_id(&self) -> u64 { self.inner.id }
     pub fn get(&self, i: usize) -> Result<String> {
         prof!("store.get");
         if self.is_held(i) {
@@ -472,10 +485,17 @@ impl Store {
             }
         }
     }
+    #[cfg(test)]
+    pub fn get_many_calls(&self) -> usize { self.inner.get_many_calls.load(std::sync::atomic::Ordering::Relaxed) }
+    #[cfg(test)]
+    pub fn reset_get_many_calls(&self) { self.inner.get_many_calls.store(0, std::sync::atomic::Ordering::Relaxed); }
+
     /// Read multiple arbitrary 0-based lines in input order, coalescing nearby byte spans into batched `pread`s
     /// and grouping archived lines by `(segment, frame)` so each zstd frame is decoded at most once.
     pub fn get_many(&self, lines: &[usize]) -> Result<Vec<String>> {
         prof!("store.get_many");
+        #[cfg(test)]
+        self.inner.get_many_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if lines.is_empty() { return Ok(Vec::new()) }
         if lines.len() == 1 { return Ok(vec![self.get(lines[0])?]) }
         let mut out = vec![String::new(); lines.len()];
@@ -554,6 +574,16 @@ impl Store {
             let total = idx.len();
             let b = b.min(total);
             if a >= b { return Ok(vec![]) }
+            let start = total - idx.recent.len();
+            if a >= start {
+                let lines: Vec<_> = idx.recent.range(a - start..b - start).cloned().collect();
+                drop(idx);
+                let held = self.inner.held.read().unwrap_or_else(|e| e.into_inner());
+                return Ok(lines.iter().enumerate().map(|(i, line)| {
+                    if !held.is_empty() && held.contains(&(a + i)) { QUARANTINED.to_owned() }
+                    else { clean(line).into_owned() }
+                }).collect());
+            }
             let arch_n = idx.archived_lines();
             let arch_part = if a < arch_n {
                 Some((idx.archive.clone(), a, b.min(arch_n)))
@@ -632,7 +662,17 @@ impl Store {
             return Err(e.into());
         }
         w.size += buf.len() as u64; w.torn = false;
-        let mut idx = prof_lock!("store.idx.write", self.inner.idx.write().unwrap()); let first = idx.len(); idx.tail.extend(spans);
+        // Only publish after successful sync_data. An oversized line breaks
+        // the suffix, so older reads still use the ordinary file path.
+        let suffix: Vec<Arc<str>> = lines.iter().rev().take(RECENT_LINES)
+            .take_while(|l| l.len() <= RECENT_LINE_BYTES).map(|l| Arc::from(*l)).collect();
+        let mut idx = prof_lock!("store.idx.write", self.inner.idx.write().unwrap());
+        let first = idx.len();
+        idx.tail.extend(spans);
+        let keep = if suffix.len() == lines.len() { RECENT_LINES - suffix.len() } else { 0 };
+        let discard = idx.recent.len().saturating_sub(keep);
+        idx.recent.drain(..discard);
+        idx.recent.extend(suffix.into_iter().rev());
         self.inner.len.store(idx.len(), std::sync::atomic::Ordering::Release);
         Ok(first)
     }
@@ -1027,6 +1067,31 @@ mod tests {
         let s = Store::open(&p).unwrap();
         assert_eq!(s.range(1, 4).unwrap(), vec!["{\"$\":\"b\"}", "{\"$\":\"c\"}", "{\"$\":\"d\"}"]);
         assert_eq!(s.range(4, 9).unwrap(), Vec::<String>::new());
+    }
+    #[test] fn committed_ranges_match_disk_after_eviction_oversize_and_quarantine() {
+        let dir = crate::plat::tmp::dir("recent-lines");
+        let p = dir.join("events.jsonl");
+        let s = Store::open(&p).unwrap();
+        let line = r#"{"$":"ActivityLogged","summary":"read file"}"#;
+        s.append_many(&vec![line; RECENT_LINES + 3]).unwrap();
+        s.append(r#"{"text":"\ud83d"}"#).unwrap();
+        let disk = Store::open(&p).unwrap();
+        let n = s.len();
+        assert_eq!(s.inner.idx.read().unwrap().recent.len(), RECENT_LINES);
+        for a in [0, n - RECENT_LINES, n - 2, n - 1, n] {
+            assert_eq!(s.range(a, usize::MAX).unwrap(), disk.range(a, n).unwrap());
+        }
+        for (label, store) in [("disk", &disk), ("recent", &s)] {
+            let t = std::time::Instant::now();
+            for _ in 0..10000 { std::hint::black_box(store.range(n - 1, n).unwrap()); }
+            eprintln!("range {label} 10000 reads {:?}", t.elapsed());
+        }
+        s.quarantine(n - 1, &s.get(n - 1).unwrap());
+        assert_eq!(s.range(n - 1, n).unwrap(), [QUARANTINED]);
+        s.append_many(&[&"x".repeat(RECENT_LINE_BYTES + 1), line]).unwrap();
+        assert_eq!(s.inner.idx.read().unwrap().recent.len(), 1);
+        assert_eq!(s.range(n, n + 2).unwrap(), [s.get(n).unwrap(), line.to_string()]);
+        assert_eq!(s.range(n + 1, n + 2).unwrap(), [line]);
     }
     #[test] fn unicode_and_blank_lines() {
         let p = tmp("uni"); std::fs::write(&p, "{\"$\":\"M\",\"text\":\"日本語🙂\"}\n\n{\"$\":\"N\"}\n").unwrap();

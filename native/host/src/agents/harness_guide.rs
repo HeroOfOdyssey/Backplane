@@ -72,7 +72,7 @@ fn format_cad_guide(sc: &str, fc: &str, sc_skill: Option<&str>, fc_skill: Option
     let alt_s = fmt_skill(alt_skill);
     let sc_line = match sc {
         "ok" => format!(
-            "SolidCraft: installed (primary). Mechanical enclosures and 3D CAD must use SolidCraft (`solidcraft_*` MCP tools) after reading the bundled `solidcraft-cad` skill{sc_s}. Save `mech/<part>.sc` and export `mech/<part>.step`. Never `pip install cadquery` or write ad-hoc OpenSCAD/CadQuery/trimesh scripts unless explicitly requested."
+            "SolidCraft: installed (primary). Mechanical enclosures and 3D CAD must use SolidCraft (`solidcraft_*` MCP tools, never shell `solidcraft-cli` runs or scripts behind SolidCraft's back while it is open) after reading the bundled `solidcraft-cad` skill{sc_s}. Edit the canonical `mech/<part>.sc` in place (never create revision-suffixed copies like `*_B.sc`, `*_C.sc`, `*_v2.sc` — git and `solidcraft_checkpoint` already preserve history; only create a separate file if explicitly asked for a variant/experiment), export `mech/<part>.step` via `solidcraft_export`, and show it with `viewer_show`. Never `pip install cadquery` or write ad-hoc OpenSCAD/CadQuery/trimesh scripts unless explicitly requested."
         ),
         "missing" => "SolidCraft: not installed ([Open Settings › CAD](backplane://settings/cad)).".into(),
         _ => "SolidCraft: unavailable on this host.".into(),
@@ -271,7 +271,7 @@ fn concise_description(name: &str, has_kicad_files: bool) -> Option<&'static str
         "kicad_select" => Some("Highlight/select parts, nets, or pins in the person's KiCad editor and Backplane viewers; reports `found` and `not_found`."),
         "altium_write" => Some("Create or update Altium `.PrjPcb`, `.PcbLib`, `.SchLib`, or `.SchDoc` files from a JSON spec (read `altium` skill first)."),
         "altium_script" => Some("Run a DelphiScript inside the person's running Altium Designer (Windows only). Call `Emit(S)` to print output (only `Emit(S)` lines are returned). Wrap edits in `PreProcess`/`PostProcess` and save documents so Backplane viewers update."),
-        "thread_launch" => Some("Launch a continuing subthread (optional provider/model/effort, remote `machine`). Reports arrive automatically on turn end or ask (end turn instead of polling; `report: false` disables). Use `subthread: false` only when explicitly requested. Bots must pass `project`; call `model_list` for loose model names."),
+        "thread_launch" => Some("Launch a continuing subthread (optional provider/model/effort/speed, remote `machine`). Reports arrive automatically on turn end or ask (end turn instead of polling; `report: false` disables). Use `subthread: false` only when explicitly requested. Bots must pass `project`; call `model_list` for loose model names."),
         "delegate_task" => Some("Delegate one bounded task to a child thread (sees only `prompt`, no parent history; inherits Backplane skills so name a skill rather than pasting it). Result wakes this thread on completion; call `model_list` for loose model names."),
         "thread_update" => Some("Update a thread's title, report flag, provider/model/effort, account, pinned state, or parent. Sends no message and rejects provider/model/effort changes while a turn is running."),
         "viewer_render" => Some("Render a KiCad board, schematic, 3D board, or STEP/GLB/STL model to PNGs for your own visual inspection (supports sheet, layers, 3D views, and zoomed component/region focus)."),

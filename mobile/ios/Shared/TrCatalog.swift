@@ -115,7 +115,6 @@ ios.ago.d	{n}d	{n}日	{n}d
 ios.mic.off	Microphone access is off for Backplane. Turn it on in Settings, then press the mic again.	Backplaneのマイクへのアクセスがオフです。設定でオンにしてから、もう一度マイクを押してください。	El acceso al micrófono está desactivado para Backplane. Actívalo en Ajustes y pulsa el micrófono de nuevo.
 ios.mic.failed	The microphone could not start.	マイクを開始できませんでした。	El micrófono no pudo iniciar.
 ios.link.update	Update the hub to open this link.	このリンクを開くにはハブを更新してください。	Actualiza el hub para abrir este enlace.
-ios.link.failure	Unable to open link	リンクを開けませんでした	No se pudo abrir el enlace
 ios.link.nothere	That link does not open here.	このリンクはここでは開けません。	Ese enlace no se abre aquí.
 ios.hub.notconnected	Not connected to the hub.	ハブに接続していません。	Sin conexión al hub.
 ios.preview.none	No preview for this file ({size}).	このファイルはプレビューできません（{size}）。	Sin vista previa para este archivo ({size}).
@@ -2524,11 +2523,14 @@ gpui.acct.make.a.sync.token	Make a sync token	同期トークンを作成	Crear 
 gpui.acct.make.the.sync.token	Make the sync token	同期トークンを作成する	Crear el token de sincronización
 gpui.acct.add.claude.sync	Add Claude (sync)	Claude（同期）を追加	Añadir Claude (sincronización)
 gpui.acct.add.claude.gateway	Add Claude gateway	Claude ゲートウェイを追加	Añadir pasarela de Claude
+gpui.acct.add.codex.gateway	Add Codex gateway	Codex ゲートウェイを追加	Añadir pasarela de Codex
 gpui.acct.api.gateway	API gateway	API ゲートウェイ	Pasarela de API
 gpui.acct.gateway.address	Gateway address (empty: https://openrouter.ai/api)	ゲートウェイのアドレス（空欄: https://openrouter.ai/api）	Dirección de la pasarela (vacía: https://openrouter.ai/api)
+gpui.acct.gateway.address.codex	Gateway address (empty: https://openrouter.ai/api/v1)	ゲートウェイのアドレス（空欄: https://openrouter.ai/api/v1）	Dirección de la pasarela (vacía: https://openrouter.ai/api/v1)
 gpui.acct.gateway.api.key	Gateway API key	ゲートウェイの API キー	Clave de API de la pasarela
 gpui.acct.paste.the.gateway.key	Paste the gateway's API key first.	先にゲートウェイの API キーを貼り付けてください。	Pega primero la clave de API de la pasarela.
 gpui.acct.gateway.about	Runs Claude Code through an Anthropic-compatible gateway such as OpenRouter, with the gateway's models. The key is kept in this hub's vault.	OpenRouter などの Anthropic 互換ゲートウェイを通して、そのゲートウェイのモデルで Claude Code を実行します。キーはこのハブの保管庫に保存されます。	Ejecuta Claude Code a través de una pasarela compatible con Anthropic, como OpenRouter, con los modelos de la pasarela. La clave se guarda en la bóveda de este hub.
+gpui.acct.gateway.about.codex	Runs Codex through an OpenAI-compatible gateway such as OpenRouter, with the gateway's models. The key is kept in this hub's vault.	OpenRouter などの OpenAI 互換ゲートウェイを通して、そのゲートウェイのモデルで Codex を実行します。キーはこのハブの保管庫に保存されます。	Ejecuta Codex a través de una pasarela compatible con OpenAI, como OpenRouter, con los modelos de la pasarela. La clave se guarda en la bóveda de este hub.
 gpui.acct.add.gateway	Add gateway	ゲートウェイを追加	Añadir pasarela
 gpui.acct.signed.out	signed out	サインアウト中	sesión cerrada
 gpui.acct.can.t.tell.who.is	can't tell who is signed in	誰がサインインしているか分かりません	no se sabe quién inició sesión
@@ -3135,6 +3137,32 @@ gpui.buy.now	Buy now	今すぐ購入	Comprar ahora
 gpui.order.buy.now.price	Buy now · {price}	今すぐ購入 · {price}	Comprar ahora · {price}
 gpui.order.requote	Re-quote	再見積もり	Recotizar
 gpui.order.unavailable.line	Can't be priced right now — ask again later	現在は価格を算出できません — 後でもう一度お試しください	No se puede cotizar ahora mismo — pregunta más tarde
+gpui.order.notes	Notes for manufacturing (optional)	製造へのメモ（任意）	Notas para fabricación (opcional)
+gpui.order.notes.hint	e.g. lead-free solder only, special packaging	例: 鉛フリーはんだのみ、特別な梱包	p. ej., solo soldadura sin plomo, embalaje especial
+gpui.order.notes.long	Notes can be at most {max} characters.	メモは最大 {max} 文字までです。	Las notas pueden tener como máximo {max} caracteres.
+gpui.order.notes.sending	Sending your notes…	メモを送信しています…	Enviando tus notas…
+gpui.order.notes.failed	Your notes were not sent, so checkout did not open.	メモが送信されなかったため、決済画面は開かれませんでした。	Tus notas no se enviaron, así que el pago no se abrió.
+gpui.order.spec.layers	Copper layers	銅箔層数	Capas de cobre
+gpui.order.spec.thickness	Thickness	板厚	Grosor
+gpui.order.spec.mask	Solder mask	ソルダーマスク	Máscara de soldadura
+gpui.order.spec.finish	Surface finish	表面処理	Acabado superficial
+gpui.order.spec.copper	Copper weight	銅箔厚	Peso del cobre
+gpui.order.spec.qty	Quantity	数量	Cantidad
+gpui.order.spec.assembled	Assembled	実装	Ensambladas
+gpui.order.spec.sides	Assembly sides	実装面	Caras de ensamblaje
+gpui.order.spec.no	No	なし	No
+gpui.order.spec.top	Top side	表面	Cara superior
+gpui.order.spec.bottom	Bottom side	裏面	Cara inferior
+gpui.order.spec.both	Both sides	両面	Ambas caras
+gpui.order.spec.green	Green	緑	Verde
+gpui.order.spec.black	Black	黒	Negro
+gpui.order.spec.white	White	白	Blanco
+gpui.order.spec.blue	Blue	青	Azul
+gpui.order.spec.red	Red	赤	Rojo
+gpui.order.spec.yellow	Yellow	黄	Amarillo
+gpui.order.spec.purple	Purple	紫	Morado
+gpui.order.spec.hasl	HASL with lead	有鉛HASL（はんだレベラー）	HASL con plomo
+gpui.order.spec.haslfree	Lead-free HASL	鉛フリーHASL（はんだレベラー）	HASL sin plomo
 gpui.badge.away	{name} · away	{name} · 不在	{name} · ausente
 gpui.badge.again	Pick again	選び直す	Elegir de nuevo
 gpui.badge.on	on {name}	{name} 上	en {name}
@@ -3803,6 +3831,10 @@ gpui.follow.wait	Following: waiting for the agent's next edit	追従中: エー�
 gpui.follow.paused	Following paused	追従を一時停止中	Seguimiento en pausa
 gpui.follow.resume	Resume	再開	Reanudar
 gpui.follow.held	Following: {page} · waiting while you have something selected	追従中: {page} · 選択中のものがあるため待機しています	Siguiendo: {page} · en espera mientras tienes algo seleccionado
+gpui.follow.mode.zoom	Zoom	ズーム	Zoom
+gpui.follow.mode.lock	Lock view	視点を固定	Fijar vista
+gpui.follow.mode.zoom.tip	Follow zooms to each edit. Click to keep your view and only switch layers.	追従時に各編集へズームします。クリックすると視点を保ち、レイヤーだけを切り替えます。	Al seguir, la vista se acerca a cada edición. Haz clic para mantener tu vista y cambiar solo de capa.
+gpui.follow.mode.lock.tip	Follow keeps your view and only switches layers. Click to zoom to each edit.	追従時に視点を保ち、レイヤーだけを切り替えます。クリックすると各編集へズームします。	Al seguir, se mantiene tu vista y solo cambia la capa. Haz clic para acercar la vista a cada edición.
 android.mgmt.all	All	すべて	Todo
 android.mgmt.judged	agent-judged	エージェント判定	juzgado por agente
 android.mgmt.fix	Fix with agent	エージェントで直す	Corregir con agente
@@ -5277,6 +5309,8 @@ mouse.nothingissettorotate44	Nothing is set to rotate	回転に割り当てた�
 mouse.nav.buttons	Back and forward buttons	戻る／進むボタン	Botones de atrás y adelante
 mouse.nav.note	A mouse's two thumb buttons. Over a web page they are the page's own.	マウスの2つのサイドボタン。ウェブページの上ではそのページの戻る／進むになります。	Los dos botones laterales del ratón. Sobre una página web son los de la página.
 mouse.nav.history	history	履歴	historial
+mouse.natural.label	Trackpad natural scroll	トラックパッドのナチュラルスクロール	Desplazamiento natural del trackpad
+mouse.natural.note	Direction of two-finger scroll pan in board, schematic, and 3D viewers.	基板・回路図・3Dビューアでの2本指パン操作の方向。	Dirección del desplazamiento con dos dedos en los visores de placa, esquemático y 3D.
 gpui.review.mark	Read-only	読み取り専用	Solo lectura
 gpui.review.mark.tip	Review mode: the design files are read-only for this thread	レビューモード：このスレッドでは設計ファイルは読み取り専用です	Modo revisión: los archivos de diseño son de solo lectura en este hilo
 gpui.review.why	Read-only: this request looked like a review, so Backplane refuses changes to the design files.	読み取り専用：この依頼はレビューと判断されたため、Backplaneは設計ファイルへの変更を拒否します。	Solo lectura: esta petición parecía una revisión, así que Backplane rechaza cambios en los archivos de diseño.
@@ -6292,6 +6326,67 @@ gpui.theme.warm	Warm	ウォーム	Cálido
 gpui.theme.choices	Dark and Light keep the original colors. Follow the hub uses its theme.	従来の配色はダークまたはライトで選べます。ハブに従うとハブのテーマが適用されます。	Oscuro y Claro conservan los colores originales. Si sigues al hub, se usa su tema.
 settings.limits.budgets.label	Budgets and limits	予算と上限	Presupuestos y límites
 settings.limits.budgets.note	Enforce swarm budgets (posts, turns, tokens), room post caps, per-task spend budgets, and unattended usage stops. Off disables all of them on this hub.	スウォーム予算（投稿・ターン・トークン）、ルーム投稿上限、タスクごとの支出予算、無人使用上限を適用します。オフにするとこのハブですべて無効になります。	Aplica presupuestos de swarm (publicaciones, turnos, tokens), límites de publicaciones en salas, presupuestos por tarea y paradas de uso desatendido. Desactivado los deshabilita todos en este hub.
+web.browser.navigation	Browser navigation	ブラウザのナビゲーション	Navegación del navegador
+web.browser.address	Page address	ページのアドレス	Dirección de la página
+web.browser.go	Navigate	移動	Ir a la página
+web.browser.more	More browser controls	その他のブラウザ操作	Más controles del navegador
+web.browser.type	Type text or press Enter/Tab/Arrows…	テキストを入力するか Enter、Tab、矢印キーを押す…	Escribe o pulsa Intro, Tab o las flechas…
+web.browser.text	Text to send to the page	ページに送るテキスト	Texto para enviar a la página
+web.browser.keyboard	Send keys to page	ページにキー入力を送信	Enviar teclas a la página
+web.browser.frame	Hub browser screen	ハブのブラウザ画面	Pantalla del navegador del hub
+web.browser.loading	Loading browser screen…	ブラウザ画面を読み込み中…	Cargando la pantalla del navegador…
+web.browser.retry	Reload browser screen	ブラウザ画面を再読み込み	Recargar pantalla del navegador
+web.browser.close	Close tab	タブを閉じる	Cerrar pestaña
+web.browser.paused	Reconnecting to remote hub… Controls paused.	リモートハブに再接続中… 操作を一時停止しています。	Reconectando al hub remoto… Controles en pausa.
+web.browser.you	You have control. Click, scroll, type or paste directly on the page.	操作権があります。ページを直接クリック、スクロール、入力、貼り付けできます。	Tienes el control. Haz clic, desplázate, escribe o pega directamente en la página.
+web.browser.agent	Take over to interact with the page and send keys.	操作権を取得すると、ページの操作やキー入力ができます。	Toma el control para interactuar con la página y enviar teclas.
+web.browser.offline	Remote hub offline — waiting to reconnect…	リモートハブがオフラインです。再接続を待っています…	Hub remoto sin conexión. Esperando para reconectar…
+web.browser.reconnect	Remote hub offline — reconnecting…	リモートハブがオフラインです。再接続中…	Hub remoto sin conexión. Reconectando…
+web.browser.empty	No browser page yet. An agent opens one when it needs the web.	まだページはありません。ウェブが必要になるとエージェントが開きます。	Aún no hay ninguna página. El agente abrirá una cuando necesite acceder a la web.
+web.browser.unavailable	Browser screen unavailable. Check hub connection and retry.	ブラウザ画面を表示できません。ハブの接続を確認して再試行してください。	Pantalla no disponible. Comprueba la conexión al hub y vuelve a intentarlo.
+web.browser.interrupted	Hub connection interrupted — waiting to reconnect…	ハブとの接続が切れました。再接続を待っています…	Se interrumpió la conexión al hub. Esperando para reconectar…
+web.browser.dismiss	Dismiss download	ダウンロードの通知を閉じる	Ocultar descarga
+gpui.plot.ctx.send.item	Send {target} to chat…	{target} をチャットに送る…	Enviar {target} al chat…
+gpui.plot.ctx.reroute.net	Ask AI to reroute {net}…	AIに {net} の再配線を依頼…	Pedir a la IA reenrutar {net}…
+gpui.plot.ctx.send.region	Send visible area to chat…	表示範囲をチャットに送る…	Enviar área visible al chat…
+gpui.plot.ctx.copy.info	Copy location & info	位置と情報をコピー	Copiar ubicación e info
+gpui.kicad.unattached	KiCad started, but its window could not attach into this pane (the hub and Backplane may be running on different Windows desktops or privilege levels). Open KiCad as a separate app, or restart Backplane normally.	KiCad は起動しましたが、ウィンドウをこのペインに組み込めませんでした（ハブと Backplane が異なる Windows デスクトップまたは権限レベルで実行されている可能性があります）。KiCad を別アプリとして開くか、Backplane を通常どおり再起動してください。	KiCad se inició, pero su ventana no pudo acoplarse a este panel (el hub y Backplane pueden ejecutarse en distintos escritorios o niveles de privilegio de Windows). Abre KiCad como aplicación separada o reinicia Backplane normalmente.
+gpui.usage.insights	Spend insights	消費インサイト	Análisis de consumo
+gpui.usage.guardrails	Guardrails	ガードレール	Límites
+gpui.usage.guardrails.tip	Open Settings > Usage to set small-plan quota stops, task budgets, and default subagent effort	設定 > 使用量を開いて小規模プラン向けクォータ停止・タスク予算・サブエージェント既定思考量を設定します	Abre Ajustes > Uso para configurar límites de cuota, presupuestos por tarea y esfuerzo por defecto de subagentes
+gpui.mgmt.bom.checked	Checked	確認済み	Comprobado
+gpui.mgmt.bom.refreshing	refreshing	更新中	actualizando
+gpui.mgmt.bom.stock.checked	Stock checked:	在庫確認済み:	Stock comprobado:
+gpui.mgmt.bom.search.ph	Search fab catalog (MPN, value, Fab PN)…	製造元カタログを検索（MPN、値、品番）…	Buscar en catálogo del fabricante (MPN, valor, código)…
+gpui.mgmt.bom.filter.issues	Issues	問題	Problemas
+gpui.mgmt.bom.filter.out	Out	在庫切れ	Sin stock
+gpui.mgmt.bom.filter.unmatched	Unmatched	未一致	Sin coincidencia
+gpui.mgmt.bom.filter.extended	Extended	拡張部品	Extendidas
+gpui.mgmt.bom.recheck.tip	Check live fab stock across every BOM line now	すべてのBOM行の製造元在庫を今すぐ確認します	Comprobar ahora el stock en vivo del fabricante para toda la BOM
+gpui.mgmt.bom.recheck	Check stock	在庫を確認	Comprobar stock
+gpui.mgmt.bom.fix.ai.tip	Ask the agent to replace out-of-stock or unmatched parts with in-stock Basic/Preferred parts	在庫切れや未一致の部品を在庫ありの基本・推奨部品へ置き換えるようエージェントに依頼します	Pedir al agente que reemplace piezas sin stock o sin coincidencia por piezas básicas/preferidas en stock
+gpui.mgmt.bom.fix.ai	Fix stock with AI	AIで在庫を修正	Corregir stock con IA
+gpui.mgmt.bom.no.pn	No part number assigned	部品番号が未設定です	Sin número de parte asignado
+gpui.mgmt.bom.search.tip	Search the fab's in-stock catalog and apply a part to this BOM line	製造元の在庫カタログを検索し、このBOM行に部品を適用します	Buscar en el catálogo en stock del fabricante y aplicar una pieza a esta línea
+gpui.mgmt.bom.search.btn	Search catalog	カタログ検索	Buscar catálogo
+gpui.mgmt.bom.search.nofee	No-fee (Basic/Pref)	手数料無料（基本/推奨）	Sin tarifa (Básica/Pref.)
+gpui.mgmt.bom.search.instock	In stock	在庫あり	En stock
+gpui.mgmt.bom.search.pkg	Pkg	パッケージ	Encapsulado
+gpui.mgmt.bom.search.loading	Searching the fab's catalog…	製造元カタログを検索中…	Buscando en el catálogo del fabricante…
+gpui.mgmt.bom.search.empty	No matching parts in the fab's catalog. Try widening filters.	該当する部品が製造元カタログに見つかりません。条件を緩めてみてください。	No hay piezas coincidentes en el catálogo. Prueba ampliando los filtros.
+gpui.mgmt.bom.search.apply.tip	Use this part: writes its MPN and Fab PN to this BOM line	この部品を使用：MPNと製造元部品番号をこのBOM行に書き込みます	Usar esta pieza: escribe su MPN y código de fabricante en esta línea
+gpui.order.bom.not.in.stock	not in fab stock	製造元在庫なし	sin stock en fabricante
+gpui.order.bom.missing.pn	missing part number	部品番号未設定	falta número de parte
+gpui.order.bom.parts.check	Parts check	部品チェック	Revisión de piezas
+gpui.order.bom.checking	Checking fab stock…	製造元在庫を確認中…	Comprobando stock del fabricante…
+gpui.order.bom.nofee	no-fee	手数料無料	sin tarifa
+gpui.order.bom.in.stock	BOM lines in fab stock	件のBOM行が在庫あり	líneas BOM en stock
+gpui.order.bom.review	Review BOM	BOMを確認	Revisar BOM
+gpui.streamer.cover	Preview hidden in streamer mode	配信モードではプレビューを非表示にしています	Vista previa oculta en modo streamer
+gpui.streamer.summary	Mask accounts, projects, paths, addresses and keys in drafts, messages and terminals. Hardware drawings stay visible.	下書き、メッセージ、ターミナルでアカウント、プロジェクト、パス、アドレス、キーを隠します。ハードウェアの図面は表示されます。	Oculta cuentas, proyectos, rutas, direcciones y claves en borradores, mensajes y terminales. Los diseños de hardware siguen visibles.
+gpui.streamer.counts	Projects / accounts / groups	プロジェクト / アカウント / グループ	Proyectos / cuentas / grupos
+gpui.streamer.reveal	Show this view anyway	このビューを表示する	Mostrar esta vista de todos modos
+gpui.streamer.conceal	View visible · Hide again	表示中 · 再び隠す	Vista visible · Volver a ocultar
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
@@ -8030,6 +8125,9 @@ settings.limits.budgets.note	Enforce swarm budgets (posts, turns, tokens), room 
 
     /// gpui.order.buy.now.price = Buy now · {price}
     static func gpui_order_buy_now_price(price: String) -> String { f("gpui.order.buy.now.price", ["price": price]) }
+
+    /// gpui.order.notes.long = Notes can be at most {max} characters.
+    static func gpui_order_notes_long(max: String) -> String { f("gpui.order.notes.long", ["max": max]) }
 
     /// gpui.badge.away = {name} · away
     static func gpui_badge_away(name: String) -> String { f("gpui.badge.away", ["name": name]) }
@@ -10178,4 +10276,10 @@ settings.limits.budgets.note	Enforce swarm budgets (posts, turns, tokens), room 
 
     /// mobile.handoff.moved = ‹ Moved from {machine} · {title}
     static func mobile_handoff_moved(machine: String, title: String) -> String { f("mobile.handoff.moved", ["machine": machine, "title": title]) }
+
+    /// gpui.plot.ctx.send.item = Send {target} to chat…
+    static func gpui_plot_ctx_send_item(target: String) -> String { f("gpui.plot.ctx.send.item", ["target": target]) }
+
+    /// gpui.plot.ctx.reroute.net = Ask AI to reroute {net}…
+    static func gpui_plot_ctx_reroute_net(net: String) -> String { f("gpui.plot.ctx.reroute.net", ["net": net]) }
 }

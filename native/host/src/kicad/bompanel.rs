@@ -12,7 +12,7 @@
 use super::{bom, mgmt, parts, plotread, watch};
 use crate::hub::Hub;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
 
 /// How long a project stays watched after a client last showed it.
 const WATCH_FOR: Duration = Duration::from_secs(30 * 60);
@@ -23,15 +23,16 @@ const MAX_SHEETS: usize = 64;
 /// Lines past this are not sent (the info value's bound); `more` says how many were left out.
 const MAX_LINES: usize = 400;
 
+fn fab_of_str(p: &bom::Part) -> &str { p.fields.iter().find(|f| f.k.eq_ignore_ascii_case("lcsc")).map(|f| f.v.as_str()).unwrap_or("") }
 /// The fab's part number of a part: its `LCSC` field.
-pub fn fab_of(p: &bom::Part) -> String { p.fields.iter().find(|f| f.k.eq_ignore_ascii_case("lcsc")).map(|f| f.v.clone()).unwrap_or_default() }
+pub fn fab_of(p: &bom::Part) -> String { fab_of_str(p).to_string() }
 
 /// The published lines of a set of parts: bom::group's lines in its order, each with the fab number its parts share (the first part's).
 pub fn lines(ps: &[bom::Part]) -> Vec<Value> {
     let by: HashMap<&str, &bom::Part> = ps.iter().map(|p| (p.reference.as_str(), p)).collect();
     bom::group(ps).into_iter().map(|l| {
         let first = l.refs.first().cloned().unwrap_or_default();
-        let fab = l.refs.iter().filter_map(|r| by.get(r.as_str())).map(|p| fab_of(p)).find(|f| !f.is_empty()).unwrap_or_default();
+        let fab = l.refs.iter().filter_map(|r| by.get(r.as_str())).map(|p| fab_of_str(p)).find(|f| !f.is_empty()).unwrap_or("");
         json!({"id": first, "refs": l.refs, "qty": l.qty, "value": l.value, "footprint": l.footprint, "mpn": l.mpn, "mfr": l.mfr, "fab": fab, "dnp": l.dnp})
     }).collect()
 }
@@ -41,6 +42,39 @@ pub fn missing_mpn(ls: &[Value]) -> usize {
     let started = ls.iter().any(|l| l["mpn"].as_str().map_or(false, |s| !s.is_empty()) || l["fab"].as_str().map_or(false, |s| !s.is_empty()));
     if !started { return 0 }
     ls.iter().filter(|l| l["dnp"] != true && l["mpn"].as_str().map_or(true, str::is_empty)).count()
+}
+/// Pre-flight fab assembly readiness summary across non-DNP BOM lines: stock blockers, unassigned part numbers, and Basic/Preferred vs Extended counts.
+pub fn readiness(ls: &[Value], missing_mpn: usize) -> Value {
+    let (mut total, mut in_stock, mut low, mut out, mut unknown, mut checking, mut unassigned) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut basic, mut preferred, mut extended) = (0usize, 0usize, 0usize);
+    for l in ls {
+        if l["dnp"] == true { continue }
+        total += 1;
+        let has_id = !l["mpn"].as_str().unwrap_or("").trim().is_empty() || !l["fab"].as_str().unwrap_or("").trim().is_empty();
+        if !has_id { unassigned += 1; continue }
+        match l["stock"]["status"].as_str().unwrap_or("") {
+            "in" => in_stock += 1,
+            "low" => low += 1,
+            "out" => out += 1,
+            "unknown" => unknown += 1,
+            "checking" => checking += 1,
+            _ => unknown += 1,
+        }
+        match l["stock"]["class"].as_str().unwrap_or("") {
+            "basic" => basic += 1,
+            "preferred" => preferred += 1,
+            "extended" => extended += 1,
+            _ => {}
+        }
+    }
+    let issues = out + low + unknown + unassigned;
+    let ready = total > 0 && checking == 0 && out == 0 && unknown == 0 && unassigned == 0 && missing_mpn == 0;
+    json!({
+        "total": total, "in_stock": in_stock, "low": low, "out": out, "unknown": unknown,
+        "checking": checking, "unassigned": unassigned, "missing_mpn": missing_mpn,
+        "basic": basic, "preferred": preferred, "extended": extended,
+        "extended_fee_est": extended * 3, "issues": issues, "ready": ready,
+    })
 }
 /// The panel's data for a set of parts. `boards`: how many boards are made (the fab file's qty); `quote`: the fab's stock for a lookup key
 /// (kicad/parts.rs), None while it is being checked. Each line that can be looked up carries `stock` (parts::line_stock) for its quantity
@@ -60,10 +94,11 @@ pub fn data(ps: &[bom::Part], source: &str, at: u64, boards: u64, quote: &dyn Fn
         if let Some(p) = st["price"].as_f64() { priced += 1; cost += p * qty as f64; }
         l["key"] = json!(k); l["stock"] = st;
     }
+    let ready = readiness(&ls, miss);
     let more = ls.len().saturating_sub(MAX_LINES); ls.truncate(MAX_LINES);
     let n = miss + out;
     json!({"badge": {"n": n, "tone": if out > 0 { "bad" } else if n > 0 { "warn" } else { "" }}, "source": source, "at": at, "parts": ps.len(), "lines": ls,
-        "missing_mpn": miss, "out": out, "checking": checking, "dnp": dnp, "more": more, "boards": boards.max(1), "lookups": looked, "priced": priced, "paused": checking > 0 && parts::paused(), "cost": (cost * 10000.0).round() / 10000.0, "stock_note": STOCK_NOTE})
+        "missing_mpn": miss, "out": out, "checking": checking, "dnp": dnp, "more": more, "boards": boards.max(1), "lookups": looked, "priced": priced, "paused": checking > 0 && parts::paused(), "cost": (cost * 10000.0).round() / 10000.0, "stock_note": STOCK_NOTE, "readiness": ready})
 }
 /// Where the stock and prices come from, said under the panel's top row on every client (parts.rs: one parts catalogue, by MCP); other distributors are the
 /// agent's, by their API keys. Names no fab.
@@ -95,12 +130,11 @@ pub fn boards_of(pro: &str) -> u64 {
 
 /// The schematic files of a project: its root sheet and every sheet it reaches (once each, at most MAX_SHEETS), with their bytes.
 pub fn read_sheets(root: &str) -> Vec<bom::Sheet> {
-    let (mut todo, mut known, mut out): (Vec<String>, Vec<String>, Vec<bom::Sheet>) = (vec![root.to_string()], vec![], vec![]);
-    while let Some(p) = (!todo.is_empty()).then(|| todo.remove(0)) {
+    let (mut todo, mut seen, mut out): (VecDeque<String>, HashSet<String>, Vec<bom::Sheet>) = (VecDeque::from([root.to_string()]), HashSet::from([root.to_string()]), vec![]);
+    while let Some(p) = todo.pop_front() {
         if out.len() >= MAX_SHEETS { break }
-        let Ok(bs) = std::fs::read(&p) else { known.push(p); continue };
-        for (_, f) in plotread::kids(&p, &bs).sheets { if !known.contains(&f) && !todo.contains(&f) && f != p { todo.push(f) } }
-        known.push(p.clone());
+        let Ok(bs) = std::fs::read(&p) else { continue };
+        for (_, f) in plotread::kids(&p, &bs).sheets { if seen.insert(f.clone()) { todo.push_back(f) } }
         out.push(bom::Sheet { path: p, text: bs });
     }
     out
@@ -122,26 +156,34 @@ pub fn part_of_item(it: &Value) -> Option<bom::Part> {
         dnp: a["do_not_populate"].as_bool().unwrap_or(false), inbom: !a["exclude_from_bill_of_materials"].as_bool().unwrap_or(false),
         lib: String::new(), sheet: String::new(), unit: it["unit"]["unit"].as_u64().unwrap_or(1) as u128 })
 }
-/// The parts the GUI KiCad holds for the project now (its open schematic, unsaved edits included); None when no GUI KiCad has the
-/// schematic open or it would not answer (busy: `refresh` keeps what it showed, see `busy_now`).
-pub async fn live_parts(pro: &str) -> Option<Vec<bom::Part>> {
-    let gui = super::embed::gui_route(pro)?;
+enum LiveRead { Busy, Parts(Vec<bom::Part>), None }
+async fn live_read(pro: &str) -> LiveRead {
+    let Some(gui) = super::embed::gui_route(pro) else { return LiveRead::None };
     let docs = super::embed::gui_call(&gui, "kiapi.common.commands.GetOpenDocuments", json!({"type": "DOCTYPE_SCHEMATIC"})).await;
-    let doc = match super::embed::open_docs(&docs) { super::embed::OpenDocs::Docs(d) => d.first()?.clone(), _ => return None };
+    let doc = match super::embed::open_docs(&docs) {
+        super::embed::OpenDocs::Busy(_) => return LiveRead::Busy,
+        super::embed::OpenDocs::Docs(d) => match d.first() { Some(doc) => doc.clone(), None => return LiveRead::None },
+        _ => return LiveRead::None,
+    };
     let r = super::embed::gui_call(&gui, "kiapi.common.commands.GetItems", json!({"header": {"document": doc}, "types": ["KOT_SCH_SYMBOL"]})).await;
-    if r["ok"] != true { return None }
-    let items = r["message"]["items"].as_array()?;
+    if r["ok"] != true { return LiveRead::None }
+    let Some(items) = r["message"]["items"].as_array() else { return LiveRead::None };
     // a multi-unit part is one part (its first unit), as in the files
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let ps: Vec<bom::Part> = items.iter().filter_map(part_of_item).filter(|p| p.inbom && seen.insert(p.reference.clone())).collect();
-    Some(ps)
+    if ps.is_empty() { LiveRead::None } else { LiveRead::Parts(ps) }
+}
+/// The parts the GUI KiCad holds for the project now (its open schematic, unsaved edits included); None when no GUI KiCad has the
+/// schematic open or it would not answer (busy: `refresh` keeps what it showed).
+pub async fn live_parts(pro: &str) -> Option<Vec<bom::Part>> {
+    match live_read(pro).await { LiveRead::Parts(ps) => Some(ps), _ => None }
 }
 
 /// A project's name for its symbols' instances: the `.kicad_pro`'s stem.
 pub fn project_name(pro: &str) -> String { std::path::Path::new(pro).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
-fn stamps(paths: &[String]) -> Vec<String> { paths.iter().map(|p| format!("{:?}", watch::stamp(p))).collect() }
+fn stamps(paths: &[String]) -> Vec<watch::Stamp> { paths.iter().map(|p| watch::stamp(p)).collect() }
 
-struct Watched { sch: String, seen: Instant, paths: Vec<String>, stamps: Vec<String>, last: Value, ps: Vec<bom::Part>, source: String }
+struct Watched { sch: String, seen: Instant, paths: Vec<String>, stamps: Vec<watch::Stamp>, last: Value, ps: Vec<bom::Part>, source: String }
 static W: OnceLock<Mutex<HashMap<String, Watched>>> = OnceLock::new();
 fn w() -> &'static Mutex<HashMap<String, Watched>> { W.get_or_init(Default::default) }
 static HUB: Mutex<Option<Weak<Hub>>> = Mutex::new(None);
@@ -152,26 +194,36 @@ pub fn parts_now(pro: &str, sch: &str) -> (Vec<bom::Part>, Vec<String>) {
     let paths = shs.iter().map(|s| s.path.clone()).collect();
     (bom::parts(&project_name(pro), &shs), paths)
 }
-/// Whether the project's GUI KiCad answers busy (AS_BUSY) right now.
-async fn busy_now(pro: &str) -> bool {
-    let Some(gui) = super::embed::gui_route(pro) else { return false };
-    let docs = super::embed::gui_call(&gui, "kiapi.common.commands.GetOpenDocuments", json!({"type": "DOCTYPE_SCHEMATIC"})).await;
-    matches!(super::embed::open_docs(&docs), super::embed::OpenDocs::Busy(_))
-}
 /// Read and publish a project's BOM now: from the GUI KiCad when it has the schematic open (its unsaved edits too), else from the files.
 /// Published only when it changed (the time it was read aside).
 pub async fn refresh(hub: &Arc<Hub>, pro: &str) {
-    let Some((sch, known, old)) = w().lock().unwrap().get(pro).map(|x| (x.sch.clone(), x.paths.clone(), x.stamps.clone())) else { return };
+    let Some((sch, known, old, prev_source)) = w().lock().unwrap().get(pro).map(|x| (x.sch.clone(), x.paths.clone(), x.stamps.clone(), x.source.clone())) else { return };
     // a busy KiCad (a task running) may hold the schematic with unsaved edits: what is shown stays, never swapped for the files
-    if busy_now(pro).await { return }
-    let live = live_parts(pro).await.filter(|l| !l.is_empty());
-    // the files are read when they changed (or never were): their sheets are what is watched while KiCad is closed
-    let files = if known.is_empty() || stamps(&known) != old || live.is_none() {
+    let live = match live_read(pro).await { LiveRead::Busy => return, LiveRead::Parts(l) => Some(l), LiveRead::None => None };
+    // check stamps and read files off the async runtime; skip re-parsing unchanged files when already showing "file"
+    let need_file_fallback = live.is_none() && prev_source != "file";
+    let files = {
         let (p2, s2) = (pro.to_string(), sch.clone());
-        tokio::task::spawn_blocking(move || parts_now(&p2, &s2)).await.ok()
-    } else { None };
-    let (ps, source) = match (live, &files) { (Some(l), _) => (l, "kicad"), (None, Some((f, _))) => (f.clone(), "file"), (None, None) => return };
-    if let Some(x) = w().lock().unwrap().get_mut(pro) { if let Some((_, paths)) = files { x.stamps = stamps(&paths); x.paths = paths; } x.ps = ps; x.source = source.into(); }
+        tokio::task::spawn_blocking(move || {
+            let changed = known.is_empty() || stamps(&known) != old;
+            if changed || need_file_fallback {
+                let (ps, paths) = parts_now(&p2, &s2);
+                let new_stamps = stamps(&paths);
+                Some((ps, paths, new_stamps))
+            } else { None }
+        }).await.ok().flatten()
+    };
+    let next = match (live, files) {
+        (Some(l), f) => Some((l, "kicad", f.map(|(_, paths, st)| (paths, st)))),
+        (None, Some((f, paths, st))) => Some((f, "file", Some((paths, st)))),
+        (None, None) => None,
+    };
+    if let Some((ps, source, meta)) = next {
+        if let Some(x) = w().lock().unwrap().get_mut(pro) {
+            if let Some((paths, st)) = meta { x.paths = paths; x.stamps = st; }
+            x.ps = ps; x.source = source.into();
+        }
+    }
     publish(hub, pro).await;
 }
 /// Publish a project's BOM from the parts last read (again when a stock answer came in), when it changed (the time it was read aside).
@@ -193,6 +245,18 @@ pub async fn publish(hub: &Arc<Hub>, pro: &str) {
     mgmt::publish(hub, "bom", pro, d).await;
 }
 
+/// All non-DNP lookup keys currently known for `pro` (used by `mgmt.bom.recheck`).
+pub fn project_keys(pro: &str) -> Vec<String> {
+    let ps = w().lock().unwrap().get(pro).map(|x| x.ps.clone()).unwrap_or_else(|| parts_now(pro, &sch_of(pro)).0);
+    let mut keys = Vec::new();
+    for l in lines(&ps) {
+        if l["dnp"] == true { continue }
+        if let Some(k) = parts::key_of(l["fab"].as_str().unwrap_or(""), l["mpn"].as_str().unwrap_or("")) {
+            if !keys.contains(&k) { keys.push(k); }
+        }
+    }
+    keys
+}
 /// The project's root schematic.
 pub fn sch_of(pro: &str) -> String {
     let sch = super::project::read(std::path::Path::new(pro).parent().and_then(|p| p.to_str()).unwrap_or("")).sch;
@@ -227,13 +291,17 @@ pub fn start(hub: &Arc<Hub>) {
                 if let Some(hub) = hub { let ks: Vec<String> = w().lock().unwrap().keys().cloned().collect(); for k in ks { publish(&hub, &k).await } }
             }
             let Some(hub) = HUB.lock().unwrap().as_ref().and_then(Weak::upgrade) else { return };
-            let due: Vec<String> = {
+            let live = tick % LIVE_EVERY == 0;
+            let snap: Vec<(String, Vec<String>, Vec<watch::Stamp>, bool)> = {
                 let mut m = w().lock().unwrap();
                 m.retain(|_, x| x.seen.elapsed() < WATCH_FOR);
-                // a saved sheet; or, while a GUI KiCad has the project, every LIVE_EVERY (what the person edits shows without a save)
-                let live = tick % LIVE_EVERY == 0;
-                m.iter().filter(|(k, x)| x.paths.is_empty() || stamps(&x.paths) != x.stamps || (live && super::embed::gui_route(k).is_some())).map(|(k, _)| k.clone()).collect()
+                // snapshot under lock and stat sheets off the async runtime
+                m.iter().map(|(k, x)| (k.clone(), x.paths.clone(), x.stamps.clone(), live && super::embed::gui_route(k).is_some())).collect()
             };
+            if snap.is_empty() { continue }
+            let due: Vec<String> = tokio::task::spawn_blocking(move || {
+                snap.into_iter().filter(|(_, paths, old, live_due)| *live_due || paths.is_empty() || stamps(paths) != *old).map(|(k, _, _, _)| k).collect()
+            }).await.unwrap_or_default();
             for pro in due { refresh(&hub, &pro).await }
         }
     });
@@ -307,5 +375,35 @@ mod tests {
         assert_eq!(paths.len(), 2); assert_eq!(ps.iter().map(|p| p.reference.as_str()).collect::<Vec<_>>(), ["R1", "R2"]);
         let before = stamps(&paths); std::thread::sleep(Duration::from_millis(20)); std::fs::write(&sub, format!("(kicad_sch (version 20250114) {} {})", sym("R2"), sym("R3"))).unwrap();
         assert_ne!(before, stamps(&paths), "a saved sheet is seen");
+    }
+    #[test] fn cyclic_sheets_terminate_and_visit_each_sheet_once() {
+        let d = crate::plat::tmp::dir("bomcycle"); let a = d.join("a.kicad_sch"); let b = d.join("b.kicad_sch");
+        std::fs::write(&a, "(kicad_sch (version 20250114) (sheet (at 0 0) (size 10 10) (uuid \"s1\") (property \"Sheetname\" \"B\" (at 0 0 0)) (property \"Sheetfile\" \"b.kicad_sch\" (at 0 0 0))))").unwrap();
+        std::fs::write(&b, "(kicad_sch (version 20250114) (sheet (at 0 0) (size 10 10) (uuid \"s2\") (property \"Sheetname\" \"A\" (at 0 0 0)) (property \"Sheetfile\" \"a.kicad_sch\" (at 0 0 0))))").unwrap();
+        let shs = read_sheets(a.to_str().unwrap());
+        assert_eq!(shs.len(), 2);
+        assert_eq!(shs[0].path, a.to_str().unwrap());
+        assert_eq!(shs[1].path, b.to_str().unwrap());
+    }
+    #[test] fn readiness_summarizes_stock_blockers_and_extended_parts() {
+        let ps = vec![
+            part("R1", "10k", "0402", "RC1", "C1", false),
+            part("C1", "100n", "0402", "CL1", "C2", false),
+            part("U1", "LDO", "SOT-223", "AMS1117", "C3", false),
+            part("U2", "MCU", "QFN-48", "STM32", "", false),
+            part("J1", "HDR", "PinHeader", "", "", false),
+            part("R9", "0R", "0402", "", "", true),
+        ];
+        let q = |k: &str| match k {
+            "fab:C1" => Some(parts::Quote { stock: 5000, class: "basic".into(), breaks: vec![(1, 0.01)], ..Default::default() }),
+            "fab:C2" => Some(parts::Quote { stock: 12, class: "preferred".into(), breaks: vec![(1, 0.02)], ..Default::default() }),
+            "fab:C3" => Some(parts::Quote { stock: 0, class: "extended".into(), breaks: vec![(1, 0.2)], ..Default::default() }),
+            "mpn:STM32" => Some(parts::Quote { stock: -1, missing: true, ..Default::default() }),
+            _ => None,
+        };
+        let d = data(&ps, "file", 0, 5, &q);
+        let r = &d["readiness"];
+        assert_eq!((r["total"].as_u64(), r["in_stock"].as_u64(), r["low"].as_u64(), r["out"].as_u64(), r["unknown"].as_u64(), r["unassigned"].as_u64()), (Some(5), Some(1), Some(1), Some(1), Some(1), Some(1)));
+        assert_eq!((r["basic"].as_u64(), r["preferred"].as_u64(), r["extended"].as_u64(), r["extended_fee_est"].as_u64(), r["issues"].as_u64(), r["ready"].as_bool()), (Some(1), Some(1), Some(1), Some(3), Some(4), Some(false)));
     }
 }

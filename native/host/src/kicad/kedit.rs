@@ -6,8 +6,13 @@
 //! The rules here are pure (rows, selectors, the raw messages an op becomes) and tested without a KiCad; [`run`] drives them
 //! over any `call(type, message)`, which the MCP layer gives it as the same gated `kicad_ipc` every other call goes through
 //! (the document's one-writer lock, the approval refusals, the co-editing actor name, the save's commit to main).
+mod graphics;
+mod reload;
 use serde_json::{json, Map, Value};
 use std::{future::Future, pin::Pin};
+pub mod batch;
+
+pub mod attrs;
 
 const C: &str = "kiapi.common.commands.";
 const B: &str = "kiapi.board.commands.";
@@ -38,31 +43,15 @@ pub const IPC_RESULT_MAX_CHARS: usize = 8_000;
 /// Max characters for the top-level `nets` summary on schematic edits.
 pub const NETS_MAX_CHARS: usize = 6_000;
 
-fn finalization_reserve(total: std::time::Duration, path: &str, ops: &Value) -> std::time::Duration {
-    use std::time::Duration;
-    if path.ends_with(".kicad_pcb") && writes(ops) {
-        (total / 4).min(Duration::from_secs(60))
-    } else { Duration::ZERO }
-}
-
-#[test]
-fn reserve_only_for_board_writes() {
-    use std::time::Duration as D;
-    let ops = json!([{"move": "R1", "by": [1, 0]}]);
-    assert_eq!(finalization_reserve(D::from_secs(270), "a.kicad_pcb", &ops), D::from_secs(60));
-    assert_eq!(finalization_reserve(D::from_secs(80), "a.kicad_pcb", &ops), D::from_secs(20));
-    assert_eq!(finalization_reserve(D::from_secs(80), "a.kicad_sch", &ops), D::ZERO);
-    assert_eq!(finalization_reserve(D::from_secs(80), "a.kicad_pcb", &json!([{"find":"via"}])), D::ZERO);
-}
-
-/// Per-step and overall wall-clock timeouts for `kicad_edit`, keeping every step bounded well under the 300 s MCP timeout.
+/// Per-step and overall wall-clock timeouts for `kicad_edit`, with defaults below the 300 s MCP timeout.
 #[derive(Clone, Debug)]
 pub struct Timeouts {
-    /// Overall wall-clock budget for the entire `kicad_edit` call.
+    /// Operation budget. Post-commit refill and save share up to 60 s of additional time.
     pub total: std::time::Duration,
     /// Timeout for a single IPC command (open, get, commit, update, create, delete, refill, etc.).
     pub ipc: std::time::Duration,
-    pub heavy: std::time::Duration,
+    /// Optional transport override plus response headroom for heavy commands.
+    pub heavy: Option<std::time::Duration>,
     /// Max wait for KiCad's task gate (`AS_BUSY`) per IPC call.
     pub busy_wait: std::time::Duration,
     /// Poll interval while waiting on KiCad's task gate.
@@ -84,22 +73,50 @@ pub struct Timeouts {
 }
 impl Default for Timeouts {
     fn default() -> Self {
-        let p = super::deadlines::Policy::current();
         Self {
-            total: std::time::Duration::from_secs(210.max(p.heavy + 90)),
-            ipc: std::time::Duration::from_secs(p.ordinary + 15),
-            heavy: std::time::Duration::from_secs(p.heavy + 15),
+            total: std::time::Duration::from_secs(210),
+            heavy: None,
+            ipc: std::time::Duration::from_secs(45),
             busy_wait: std::time::Duration::from_secs(45),
             busy_step: BUSY_STEP,
             lib_wait: std::time::Duration::from_secs(45),
-            route: std::time::Duration::from_secs(60.max(p.heavy)),
+            route: std::time::Duration::from_secs(60),
             check_before: std::time::Duration::from_secs(45),
-            save: std::time::Duration::from_secs(60.max(p.heavy + 15)),
+            save: std::time::Duration::from_secs(60),
             nets: std::time::Duration::from_secs(30),
             check_after: std::time::Duration::from_secs(45),
             cleanup: std::time::Duration::from_secs(5),
         }
     }
+}
+impl Timeouts {
+    /// Reads optional `BACKPLANE_KEDIT_*_TIMEOUT_SECS` overrides while preserving exact [`Timeouts::default`] when unset (#2429).
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+    pub fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut t = Self::default();
+        let mut secs = |name: &str, lo: u64, hi: u64| -> Option<std::time::Duration> {
+            get(name).and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).map(|n| std::time::Duration::from_secs(n.clamp(lo, hi)))
+        };
+        let wire = secs("BACKPLANE_KICAD_HEAVY_TIMEOUT_SECS", 5, 900)
+            .or_else(|| secs("BACKPLANE_KICAD_IPC_TIMEOUT_SECS", 5, 900));
+        t.heavy = wire.map(|d| d + std::time::Duration::from_secs(5));
+        if let Some(d) = secs("BACKPLANE_KEDIT_TOTAL_TIMEOUT_SECS", 30, 1800) { t.total = d; }
+        if let Some(d) = secs("BACKPLANE_KEDIT_IPC_TIMEOUT_SECS", 5, 600) { t.ipc = d; }
+        if let Some(d) = secs("BACKPLANE_KEDIT_ROUTE_TIMEOUT_SECS", 5, 900) { t.route = d; }
+        if let Some(d) = secs("BACKPLANE_KEDIT_SAVE_TIMEOUT_SECS", 5, 600) { t.save = d; }
+        t
+    }
+}
+
+fn timing_log_enabled(a: &Value) -> bool {
+    a["timings"].as_bool() == Some(true)
+        || std::env::var("BACKPLANE_KICAD_TIMING_LOG").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn ipc_timed_out(e: &str) -> bool {
+    e.contains("timed out") || e.contains("KiCad did not answer")
 }
 
 fn fmt_dur(d: std::time::Duration) -> String {
@@ -132,6 +149,8 @@ pub trait Call: Sync {
     fn routed(&self, path: &str) -> String { path.to_string() }
     /// A new sheet's folder, made before KiCad is to write the sheet's file there (KiCad makes one level at most).
     fn make_dir(&self, _dir: &str) {}
+    /// The KiCad runtime's `(root, version)` for library table discovery (`lib_inspect` / `lib_search`).
+    fn kicad_runtime(&self) -> (String, String) { (String::new(), String::new()) }
 }
 /// KiCad's task gate (a check or refill is running: AS_BUSY "a task is running: ...") is waited out, asked again every BUSY_STEP for at most
 /// BUSY_WAIT, so a check that happens to run does not fail a whole edit. Any other refusal (an open dialog, which the answer names) is the answer.
@@ -149,42 +168,52 @@ fn record_duration(id: u64, kind: &str, name: &str, started: std::time::Instant,
     eprintln!("kicad_timing edit={id} kind={kind} name={name} elapsed_ms={} status={status}", started.elapsed().as_millis());
 }
 
-#[derive(Clone)]
 struct Patient<'a> {
     edit_id: u64,
     c: &'a dyn Call,
     step: std::time::Duration,
     wait: std::time::Duration,
     ipc: std::time::Duration,
-    heavy: std::time::Duration,
+    heavy: Option<std::time::Duration>,
     save: std::time::Duration,
     total: std::time::Duration,
     deadline: std::time::Instant,
+    /// Set once `CMA_COMMIT` lands so post-commit zone refill and `SaveDocument` are not starved
+    /// by an almost-expired op deadline (#2422).
+    post_commit: std::sync::atomic::AtomicBool,
 }
 impl Call for Patient<'_> {
     fn call<'b>(&'b self, ty: &'b str, msg: Value) -> Fut<'b> { Box::pin(async move {
         let short = ty.rsplit('.').next().unwrap_or(ty);
-        let step_max = if short == "SaveDocument" { self.save } else if super::deadlines::heavy_command(short) { self.heavy } else { self.ipc };
-        let busy_until = (std::time::Instant::now() + self.wait).min(self.deadline);
+        let step_max = if short == "SaveDocument" { self.save } else { self.ipc };
+        let step_max = match self.heavy {
+            Some(heavy) if super::ipc::is_heavy_command(short) => step_max.max(heavy),
+            _ => step_max,
+        };
+        let after_commit = self.post_commit.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(short, "RefillZones" | "GetItems" | "SaveDocument");
+        let grace = std::time::Duration::from_secs(if after_commit { 60 } else { 0 });
+        let hard = self.deadline + grace;
+        let busy_until = (std::time::Instant::now() + self.wait).min(hard);
         loop {
-            let now = std::time::Instant::now();
-            if now >= self.deadline {
-                return Err(format!("kicad_edit timed out after {} before IPC call {short}", fmt_dur(self.total)));
+            let remaining = hard.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("kicad_edit timed out after {} before IPC call {short} (BACKPLANE_KEDIT_TOTAL_TIMEOUT_SECS, request not sent)", fmt_dur(self.total + grace)));
             }
-            let rem = self.deadline.saturating_duration_since(now);
-            let limit = step_max.min(rem);
+            let limit = step_max.min(remaining);
+            let ipc_started = std::time::Instant::now();
             let res = match tokio::time::timeout(limit, self.c.call(ty, msg.clone())).await {
                 Ok(r) => {
-                    record_duration(self.edit_id, "ipc", short, now, match &r {
+                    record_duration(self.edit_id, "ipc", short, ipc_started, match &r {
                         Ok(_) => "ok", Err(e) if task_busy(e) => "busy",
-                        Err(e) if e.contains("timed out") || e.contains("did not answer") => "timeout",
-                        Err(_) => "error",
+                        Err(e) if ipc_timed_out(e) => "timeout", Err(_) => "error",
                     });
                     r
                 }
                 Err(_) => {
-                    record_duration(self.edit_id, "ipc", short, now, "timeout");
-                    return Err(format!("IPC call {short} timed out after {}", fmt_dur(limit)))
+                    record_duration(self.edit_id, "ipc", short, ipc_started, "timeout");
+                    let why = if remaining <= step_max { " (BACKPLANE_KEDIT_TOTAL_TIMEOUT_SECS budget reached)" } else { "" };
+                    return Err(format!("IPC call {short} timed out after {}{why}", fmt_dur(limit)));
                 }
             };
             match res {
@@ -208,14 +237,49 @@ impl Call for Patient<'_> {
     fn exists(&self, path: &str) -> Option<bool> { self.c.exists(path) }
     fn routed(&self, path: &str) -> String { self.c.routed(path) }
     fn make_dir(&self, dir: &str) { self.c.make_dir(dir) }
+    fn kicad_runtime(&self) -> (String, String) { self.c.kicad_runtime() }
 }
 /// A route's net name against a board net: as written, or a root-sheet net without its sheet's "/" ("N1" for "/N1", the name the
 /// person and the schematic's label give it).
 pub fn net_match(p: &str, n: &str) -> bool { glob(p, n) || (!p.starts_with('/') && n.starts_with('/') && !n[1..].contains('/') && glob(p, &n[1..])) }
+fn zone_dimension(key: &str, value: &Value) -> Result<f64, String> {
+    let n = value.as_f64().ok_or_else(|| format!("zone.{key} must be a number in mm"))?;
+    let min = if key == "clearance" { 0.0 } else { 0.000001 };
+    if n < min || n * 1e6 > i32::MAX as f64 { return Err(format!("zone.{key} is outside the supported range in mm")) }
+    Ok(n)
+}
+fn zone_layers(v: &Value) -> Result<Vec<String>, String> {
+    let ls = v.as_array().filter(|a| !a.is_empty()).ok_or("zone.layers needs at least one copper layer")?;
+    ls.iter().map(|l| {
+        let layer = layer_enum(l.as_str().ok_or("zone layer must be text")?);
+        if matches!(layer.as_str(), "BL_F_Cu" | "BL_B_Cu") || (1..=30).any(|i| layer == format!("BL_In{i}_Cu")) { Ok(layer) }
+        else { Err(format!("expected a copper layer, got {l}")) }
+    }).collect()
+}
+fn zone_conn_enum(s: &str) -> Result<&'static str, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "thermal" | "zcs_thermal" => Ok("ZCS_THERMAL"),
+        "full" | "solid" | "zcs_full" | "zcs_solid" => Ok("ZCS_FULL"),
+        "none" | "zcs_none" => Ok("ZCS_NONE"),
+        "pth" | "tht" | "pth_thermal" | "tht_thermal" | "zcs_pth_thermal" | "zcs_tht_thermal" => Ok("ZCS_PTH_THERMAL"),
+        "inherited" | "zcs_inherited" => Ok("ZCS_INHERITED"),
+        _ => Err(format!("invalid zone pad_connection `{s}`: expected thermal, full, pth_thermal, none, or inherited")),
+    }
+}
+fn zone_conn_name(s: &str) -> &str {
+    match s {
+        "ZCS_THERMAL" => "thermal",
+        "ZCS_FULL" => "full",
+        "ZCS_NONE" => "none",
+        "ZCS_PTH_THERMAL" => "pth_thermal",
+        "ZCS_INHERITED" => "inherited",
+        other => other,
+    }
+}
 /// Whether the ops change anything (a call of finds, library reloads, dry-run netlist imports and raw reads alone does not).
 pub fn writes(ops: &Value) -> bool {
     ops.as_array().into_iter().flatten().any(|o| match verb(o) {
-        "find" | "reload_library" | "" => false,
+        "find" | "corridor" | "check" | "reload_library" | "lib_inspect" | "lib_search" | "" => false,
         "import_netlist" => o["import_netlist"]["dry_run"].as_bool() != Some(true),
         "ipc" => !super::ipc::is_read(&full_type(o["ipc"]["type"].as_str().unwrap_or(""))),
         _ => true,
@@ -483,7 +547,10 @@ pub fn kind_types(kind: &str) -> Option<(&'static [&'static str], bool)> {
         _ => return None,
     })
 }
-pub const KINDS: &str = "board: footprint, pad, track, arc, via, zone, text, shape, net; schematic: symbol, wire, label, junction, no_connect, sheet";
+fn kind_types_for(kind: &str, board: bool) -> Option<(&'static [&'static str], bool)> {
+    if kind == "text" && !board { Some((&["KOT_SCH_TEXT"], false)) } else { kind_types(kind) }
+}
+pub const KINDS: &str = "board: footprint, pad, track, arc, via, zone, text, shape, net; schematic: symbol, wire, label, text, junction, no_connect, sheet";
 
 fn fields_of(kind: &str, raw: &Value) -> Value {
     let mut m = Map::new();
@@ -495,12 +562,22 @@ fn fields_of(kind: &str, raw: &Value) -> Value {
 pub fn row(kind: &str, raw: &Value, with_fields: bool) -> Value {
     let id = raw["id"]["value"].as_str().unwrap_or("");
     let mut r = match kind {
+        "shape" | "text" => graphics::row(kind, raw),
         "footprint" => json!({"id": id, "ref": text3(&raw["reference_field"]), "value": text3(&raw["value_field"]), "at": xy(&raw["position"]), "rot": raw["orientation"]["value_degrees"].as_f64().unwrap_or(0.0), "layer": layer_name(raw["layer"].as_str().unwrap_or(""))}),
         "track" | "arc" => json!({"id": id, "from": xy(&raw["start"]), "to": xy(&raw["end"]), "width": mm(&raw["width"]["value_nm"]), "layer": layer_name(raw["layer"].as_str().unwrap_or("")), "net": raw["net"]["name"].as_str().unwrap_or("")}),
         "via" => json!({"id": id, "at": xy(&raw["position"]), "size": mm(&raw["pad_stack"]["copper_layers"][0]["size"]["x_nm"]), "drill": mm(&raw["pad_stack"]["drill"]["diameter"]["x_nm"]), "net": raw["net"]["name"].as_str().unwrap_or("")}),
-        "zone" => json!({"id": id, "name": raw["name"].as_str().unwrap_or(""), "net": raw["copper_settings"]["net"]["name"].as_str().unwrap_or(""), "layers": raw["layers"].as_array().into_iter().flatten().map(|l| layer_name(l.as_str().unwrap_or(""))).collect::<Vec<_>>(),
-            "priority": raw["priority"].as_u64().unwrap_or(0), "clearance": mm(&raw["copper_settings"]["clearance"]["value_nm"]), "min_width": mm(&raw["copper_settings"]["min_thickness"]["value_nm"]),
-            "corners": raw["outline"]["polygons"][0]["outline"]["nodes"].as_array().map_or(0, |n| n.len()), "type": raw["type"].as_str().unwrap_or("")}),
+        "zone" => {
+            let mut z = json!({"id": id, "name": raw["name"].as_str().unwrap_or(""), "net": raw["copper_settings"]["net"]["name"].as_str().unwrap_or(""), "layers": raw["layers"].as_array().into_iter().flatten().map(|l| layer_name(l.as_str().unwrap_or(""))).collect::<Vec<_>>(),
+                "priority": raw["priority"].as_u64().unwrap_or(0), "clearance": mm(&raw["copper_settings"]["clearance"]["value_nm"]), "min_width": mm(&raw["copper_settings"]["min_thickness"]["value_nm"]),
+                "corners": raw["outline"]["polygons"][0]["outline"]["nodes"].as_array().map_or(0, |n| n.len()), "type": raw["type"].as_str().unwrap_or("")});
+            if raw["copper_settings"]["connection"].is_object() {
+                let conn = &raw["copper_settings"]["connection"];
+                z["pad_connection"] = json!(zone_conn_name(conn["zone_connection"].as_str().unwrap_or("")));
+                z["thermal_gap"] = json!(mm(&conn["thermal_spokes"]["gap"]["value_nm"]));
+                z["thermal_bridge_width"] = json!(mm(&conn["thermal_spokes"]["width"]["value_nm"]));
+            }
+            z
+        }
         "symbol" => json!({"id": id, "ref": text2(&raw["reference_field"]), "value": text2(&raw["value_field"]), "at": xy(&raw["position"]), "rot": sso(&raw["transform"]["orientation"]), "lib": lib_id(if raw["lib_id"].is_object() { &raw["lib_id"] } else { &raw["definition"]["id"] }),
             "unit": raw["unit"]["unit"].as_u64().unwrap_or(1), "sheet": raw["path"]["path_human_readable"].as_str().unwrap_or("/")}),
         "wire" => json!({"id": id, "from": xy(&raw["start"]), "to": xy(&raw["end"]), "type": raw["type"].as_str().unwrap_or("")}),
@@ -511,7 +588,10 @@ pub fn row(kind: &str, raw: &Value, with_fields: bool) -> Value {
         "junction" | "no_connect" => json!({"id": id, "at": xy(&raw["position"])}),
         _ => return raw.clone(),
     };
-    if with_fields && matches!(kind, "footprint" | "symbol") { r["fields"] = fields_of(kind, raw); }
+    if matches!(kind, "footprint" | "symbol") {
+        attrs::enrich_item_attrs(kind, raw, &mut r);
+        if with_fields { r["fields"] = fields_of(kind, raw); }
+    }
     r
 }
 /// A footprint's pads as rows: where a track may land.
@@ -523,6 +603,7 @@ pub fn pad_rows(fp: &Value) -> Vec<Value> {
             let mut row = json!({"id": p["id"]["value"].as_str().unwrap_or(""), "ref": r, "pad": p["number"].as_str().unwrap_or(""), "net": p["net"]["name"].as_str().unwrap_or(""), "at": xy(&p["position"]), "pin": p["symbol_pin"]["name"].as_str().unwrap_or("")});
             // its copper: size, turn and side (what a hand-placed track must clear), so the board file is not read for them
             if c["size"].is_object() { row["size"] = json!([mm(&c["size"]["x_nm"]), mm(&c["size"]["y_nm"])]); row["rot"] = json!(st["angle"]["value_degrees"].as_f64().unwrap_or(0.0)); row["layer"] = json!(layer) }
+            attrs::enrich_pad_row(p, &mut row);
             row }).collect()
 }
 
@@ -547,6 +628,7 @@ pub fn matches(sel: &Value, row: &Value) -> bool {
         "kind" | "fields" | "raw" | "limit" => true,
         "sheet" => row.get("sheet").map_or(true, |s| same(want, s) || want.as_str().is_some_and(|w| s.as_str().is_some_and(|s| s.trim_matches('/') == w.trim_matches('/')))),
         "near" => { let (Some((x, y)), r) = (pair(want), want[2].as_f64().unwrap_or(0.5)) else { return false };
+            if row.get("shape_type").is_some() { return graphics::near(row, x, y, r) }
             // a track or wire is near along its whole length, anything else at its place
             match (pair(&row["from"]), pair(&row["to"])) {
                 (Some((ax, ay)), Some((bx, by))) => { let (dx, dy) = (bx - ax, by - ay); let l2 = dx * dx + dy * dy; let t = if l2 == 0.0 { 0.0 } else { (((x - ax) * dx + (y - ay) * dy) / l2).clamp(0.0, 1.0) };
@@ -554,7 +636,11 @@ pub fn matches(sel: &Value, row: &Value) -> bool {
                 _ => pair(&row["at"]).is_some_and(|(a, b)| ((a - x).powi(2) + (b - y).powi(2)).sqrt() <= r + 1e-9),
             } }
         "id" => same(want, &row["id"]),
-        _ => row.get(k).is_some_and(|got| same(want, got)),
+        "layer" if want.as_str().is_some_and(|l| l.starts_with("BL_")) => same(&json!(layer_name(want.as_str().unwrap())), &row["layer"]),
+        _ => match row.get(k) {
+            Some(got) => same(want, got),
+            None => attrs::default_attr_value(row, k).is_some_and(|d| same(want, &json!(d))),
+        },
     })
 }
 
@@ -617,6 +703,7 @@ fn raw_by_lib(it: &Value) -> bool {
 }
 /// Apply a row's keys to the raw item (`set`). Says whether a footprint's body (its `definition`) changed, so the update may leave it out.
 pub fn apply(kind: &str, raw: &mut Value, with: &Value) -> Result<bool, String> {
+    if matches!(kind, "shape" | "text") { graphics::apply(kind, raw, with)?; return Ok(false) }
     let Some(o) = with.as_object() else { return Err("with is an object of row keys".into()) };
     let mut body = false;
     for (k, v) in o {
@@ -649,17 +736,23 @@ pub fn apply(kind: &str, raw: &mut Value, with: &Value) -> Result<bool, String> 
             ("via", "size") => { let d = to_xy(n()?, n()?); for l in raw["pad_stack"]["copper_layers"].as_array_mut().into_iter().flatten() { l["size"] = d.clone() } }
             ("via", "drill") => raw["pad_stack"]["drill"]["diameter"] = to_xy(n()?, n()?),
             ("zone", "name") => raw["name"] = json!(s()?),
+            ("zone", key) if raw["type"] == "ZT_RULE_AREA" && !matches!(key, "layers" | "priority") => return Err(format!("a keepout cannot have {key}")),
             ("zone", "net") => raw["copper_settings"]["net"] = json!({"name": s()?}),
-            ("zone", "priority") => raw["priority"] = json!(n()? as u64),
-            ("zone", "clearance") => raw["copper_settings"]["clearance"] = json!({"value_nm": nm(n()?)}),
-            ("zone", "min_width") => raw["copper_settings"]["min_thickness"] = json!({"value_nm": nm(n()?)}),
-            ("zone", "layers") => raw["layers"] = json!(v.as_array().ok_or("layers is a list")?.iter().map(|l| layer_enum(l.as_str().unwrap_or(""))).collect::<Vec<_>>()),
+            ("zone", "priority") => raw["priority"] = json!(v.as_u64().filter(|p| *p <= u32::MAX as u64).ok_or("zone.priority must be an unsigned integer")?),
+            ("zone", "clearance") => raw["copper_settings"]["clearance"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
+            ("zone", "min_width" | "min_thickness") => raw["copper_settings"]["min_thickness"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
+            ("zone", "pad_connection" | "connection" | "zone_connection") => raw["copper_settings"]["connection"]["zone_connection"] = json!(zone_conn_enum(&s()?)?),
+            ("zone", "thermal_gap") => raw["copper_settings"]["connection"]["thermal_spokes"]["gap"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
+            ("zone", "thermal_bridge_width" | "thermal_spoke_width") => raw["copper_settings"]["connection"]["thermal_spokes"]["width"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
+            ("zone", "thermal_angle") => return Err("KiCad does not apply thermal_angle to zones".into()),
+            ("zone", "layers") => raw["layers"] = json!(zone_layers(v)?),
             ("symbol", "ref") => raw["reference_field"]["text"]["text"] = json!(s()?),
             ("symbol", "value") => raw["value_field"]["text"]["text"] = json!(s()?),
             ("symbol", "rot") => raw["transform"]["orientation"] = json!(format!("SSO_{}", n()? as i64)),
             ("symbol", "fields") => for (name, t) in v.as_object().ok_or("fields is {name: text}")? { sym_field(raw, name, t.as_str().ok_or("a field's value is text")?) },
             ("symbol", "footprint") => sym_field(raw, "Footprint", &s()?),
             ("label", "text") => raw["text"]["text"] = json!(s()?),
+            _ if attrs::apply_item_attr(kind, raw, k, v)? => {}
             _ => return Err(format!("{kind} has no settable `{k}` (its row's keys, or raw: {{...}} merged into KiCad's own item)")),
         }
     }
@@ -684,12 +777,14 @@ fn slim(kind: &str, mut raw: Value, body: bool) -> Value {
 }
 
 /// The raw items one `add` entry becomes (board or schematic).
-pub fn build(item: &Value) -> Result<Vec<Value>, String> {
+pub fn build(item: &Value) -> Result<Vec<Value>, String> { build_for(item, true) }
+fn build_for(item: &Value, board: bool) -> Result<Vec<Value>, String> {
     if item["@type"].is_string() { return Ok(vec![item.clone()]) }
     if item["sheet"].is_object() { return Ok(vec![build_sheet(&item["sheet"])?]) }
-    let Some((k, v)) = item.as_object().and_then(|o| o.iter().find(|(k, _)| k.as_str() != "sheet")) else { return Err("an item to add is {track|via|wire|label|junction|no_connect|symbol|sheet: ...} or KiCad's own item with @type".into()) };
+    let Some((k, v)) = item.as_object().and_then(|o| o.iter().find(|(k, _)| k.as_str() != "sheet")) else { return Err("an item to add is {track|via|zone|shape|text|wire|label|junction|no_connect|symbol|sheet: ...} or KiCad's own item with @type".into()) };
     let text = |key: &str| v[key].as_str().unwrap_or("").to_string();
     Ok(match k.as_str() {
+        "shape" | "text" => vec![graphics::build(k, v, board)?],
         "track" => vec![json!({"@type": format!("{BT}Track"), "start": point(&v["from"], "from")?, "end": point(&v["to"], "to")?, "width": {"value_nm": nm(v["width"].as_f64().ok_or("track.width in mm")?)},
             "layer": layer_enum(v["layer"].as_str().ok_or("track.layer, e.g. F.Cu")?), "net": {"name": text("net")}})],
         "via" => { let (size, drill) = (v["size"].as_f64().ok_or("via.size in mm")?, v["drill"].as_f64().ok_or("via.drill in mm")?);
@@ -713,8 +808,68 @@ pub fn build(item: &Value) -> Result<Vec<Value>, String> {
             let mut fs: Vec<Value> = v["fields"].as_object().into_iter().flatten().map(|(n, t)| sch_field(n, t.as_str().unwrap_or(""), &s)).collect();
             if let Some(f) = v["footprint"].as_str() { fs.retain(|x| x["name"] != "Footprint"); fs.push(sch_field("Footprint", f, &s)) }
             if !fs.is_empty() { s["user_fields"] = json!(fs) }
+            attrs::apply_symbol_attrs_from_spec(&mut s, v)?;
             vec![s] }
-        other => return Err(format!("cannot add `{other}`: track, via, wire, label, junction, no_connect, symbol, sheet, or KiCad's own item with @type")),
+        "zone" => {
+            let pts = v["outline"].as_array().ok_or("zone.outline is [[x, y], ...] in mm (at least 3 points)")?;
+            if pts.len() < 3 { return Err("zone.outline needs at least 3 points".into()) }
+            let mut nodes = Vec::new();
+            for pt in pts {
+                let (x, y) = pair(pt).ok_or("zone.outline point is [x, y] in mm")?;
+                if pt.as_array().unwrap().len() != 2 || x.abs().max(y.abs()) * 1e6 > i32::MAX as f64 { return Err("invalid zone.outline point".into()) }
+                nodes.push(json!({"point": to_xy(x, y)}));
+            }
+            if nodes.first() == nodes.last() { nodes.pop(); }
+            if nodes.len() < 3 || nodes.windows(2).any(|w| w[0] == w[1]) { return Err("zone.outline needs distinct corners".into()) }
+            let ls = match (v.get("layer"), v.get("layers")) {
+                (Some(_), Some(_)) => return Err("give either zone.layer or zone.layers".into()),
+                (_, Some(ls)) => zone_layers(ls)?,
+                (Some(l), _) => zone_layers(&json!([l]))?,
+                _ => vec!["BL_F_Cu".to_string()],
+            };
+            let mut is_keepout = false;
+            let flags = ["keepout", "keepout_tracks", "keepout_vias", "keepout_copper", "keepout_pads", "keepout_footprints"];
+            for key in flags {
+                if let Some(flag) = v.get(key) {
+                    let on = flag.as_bool().ok_or_else(|| format!("zone.{key} must be boolean"))?;
+                    is_keepout |= on || key != "keepout";
+                }
+            }
+            if is_keepout && v["keepout"] == false { return Err("keepout flags conflict with keepout: false".into()) }
+            let mut settings = v.as_object().unwrap().clone();
+            settings.retain(|k, _| !matches!(k.as_str(), "layer" | "layers" | "outline") && !flags.contains(&k.as_str()));
+            if settings.contains_key("raw") { return Err("use @type for raw zone creation".into()) }
+            let mut z = json!({
+                "@type": format!("{BT}Zone"),
+                "layers": ls,
+                "outline": {"polygons": [{"outline": {"nodes": nodes, "closed": true}}]},
+            });
+            if is_keepout {
+                if settings.keys().any(|k| !matches!(k.as_str(), "name" | "priority")) { return Err("a keepout cannot have copper settings".into()) }
+                z["type"] = json!("ZT_RULE_AREA");
+                z["rule_area_settings"] = json!({
+                    "keepout_copper": v["keepout_copper"].as_bool().unwrap_or(true),
+                    "keepout_tracks": v["keepout_tracks"].as_bool().unwrap_or(true),
+                    "keepout_vias": v["keepout_vias"].as_bool().unwrap_or(true),
+                    "keepout_pads": v["keepout_pads"].as_bool().unwrap_or(false),
+                    "keepout_footprints": v["keepout_footprints"].as_bool().unwrap_or(false),
+                });
+            } else {
+                let clearance = v["clearance"].as_f64().unwrap_or(0.2);
+                let min = v["min_thickness"].as_f64().or_else(|| v["min_width"].as_f64()).unwrap_or(0.2);
+                z["type"] = json!("ZT_COPPER");
+                z["copper_settings"] = json!({
+                    "fill_mode": "ZFM_SOLID", "island_mode": "IRM_ALWAYS", "corner_smoothing": "ZCSM_NONE",
+                    "clearance": {"value_nm": nm(clearance)}, "min_thickness": {"value_nm": nm(min)},
+                    "connection": {"zone_connection": "ZCS_THERMAL", "thermal_spokes": {
+                        "gap": {"value_nm": nm(clearance.max(0.25))}, "width": {"value_nm": nm(min.max(0.25))}
+                    }}
+                });
+            }
+            apply("zone", &mut z, &Value::Object(settings))?;
+            vec![z]
+        }
+        other => return Err(format!("cannot add `{other}`: track, via, zone, shape, text, wire, label, junction, no_connect, symbol, sheet, or KiCad's own item with @type")),
     })
 }
 /// What a call is told whose `path` is not there and that does not ask for it to be made (`create`).
@@ -788,6 +943,7 @@ pub fn placed(template: &Value, v: &Value) -> Value {
     if let Some(x) = v["value"].as_str() { s["value_field"]["text"]["text"] = json!(x) }
     for (n, t) in v["fields"].as_object().into_iter().flatten() { sym_field(&mut s, n, t.as_str().unwrap_or("")) }
     if let Some(f) = v["footprint"].as_str() { sym_field(&mut s, "Footprint", f) }
+    let _ = attrs::apply_symbol_attrs_from_spec(&mut s, v);
     s
 }
 
@@ -843,13 +999,12 @@ pub fn lib_type_enum(s: &str) -> Result<&'static str, String> {
         _ => Err(format!("unknown library type `{s}` (use symbol, footprint, or design_block)")),
     }
 }
-/// Normalize a library table scope ("project" | "global" | "both" | "LTS_*") to KiCad's `LibraryTableScope` enum.
+/// Normalize a library table scope for ReloadLibrary to KiCad's `LibraryTableScope` enum.
 pub fn lib_scope_enum(s: &str) -> Result<&'static str, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "project" | "lts_project" => Ok("LTS_PROJECT"),
         "global" | "lts_global" => Ok("LTS_GLOBAL"),
-        "both" | "all" | "lts_both" => Ok("LTS_BOTH"),
-        _ => Err(format!("unknown library scope `{s}` (use project, global, or both)")),
+        _ => Err(format!("unknown library scope `{s}` (use project or global)")),
     }
 }
 /// Build `ReloadLibrary` or `LoadAllLibraries` for one `reload_library` op.
@@ -859,11 +1014,11 @@ pub fn reload_library_msg(v: &Value, board: bool) -> Result<(String, Value), Str
         Value::Bool(true) => Ok((format!("{C}LoadAllLibraries"), json!({}))),
         Value::Bool(false) => Err("reload_library takes true, \"all\", a library nickname (or list), or {type?, scope?, nickname?, all?}".into()),
         Value::String(s) if s.eq_ignore_ascii_case("all") => Ok((format!("{C}LoadAllLibraries"), json!({}))),
-        Value::String(s) if !s.trim().is_empty() => Ok((format!("{C}ReloadLibrary"), json!({"type": default_lt, "scope": "LTS_BOTH", "nickname": [s.trim()] }))),
+        Value::String(s) if !s.trim().is_empty() => Ok((format!("{C}ReloadLibrary"), json!({"type": default_lt, "scope": "LTS_PROJECT", "nickname": [s.trim()] }))),
         Value::Array(a) => {
             let nicks: Vec<String> = a.iter().map(|x| x.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| "reload_library list entries must be non-empty library nicknames".to_string())).collect::<Result<_, _>>()?;
             if nicks.is_empty() { return Err("reload_library list cannot be empty".into()) }
-            Ok((format!("{C}ReloadLibrary"), json!({"type": default_lt, "scope": "LTS_BOTH", "nickname": nicks})))
+            Ok((format!("{C}ReloadLibrary"), json!({"type": default_lt, "scope": "LTS_PROJECT", "nickname": nicks})))
         }
         Value::Object(o) => {
             if o.get("all").and_then(Value::as_bool) == Some(true) {
@@ -886,8 +1041,8 @@ pub fn reload_library_msg(v: &Value, board: bool) -> Result<(String, Value), Str
             };
             let scope = match o.get("scope") {
                 Some(Value::String(s)) => lib_scope_enum(s)?,
-                Some(_) => return Err("reload_library.scope is project, global, or both".into()),
-                None => "LTS_BOTH",
+                Some(_) => return Err("reload_library.scope is project or global".into()),
+                None => "LTS_PROJECT",
             };
             let mut msg = json!({"type": lt, "scope": scope});
             if let Some(n) = o.get("nickname").or_else(|| o.get("nicknames")).or_else(|| o.get("name")) {
@@ -1379,11 +1534,10 @@ pub fn full_type(ty: &str) -> String {
 // ---- the driver ------------------------------------------------------------------------------------------------------------
 
 struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
-    /// The commit's name, the op (1-based) whose `find` ended a commit early, and each new symbol as KiCad itself places it (by its add entry's text).
-    message: String, split: usize, templates: std::collections::HashMap<String, Value>,
-    /// The root schematic's folder, the files of the sheets this call made (absolute), and whether the commit that ended early ended after
-    /// its op's new sheets (they are kept with what came before) rather than before the op.
-    dir: String, new_sheets: Vec<String>, split_incl: bool,
+    /// The commit's name, any earlier commit split state, any KIIDs left ambiguous after an incomplete rollback, and each new symbol as KiCad itself places it (by its add entry's text).
+    message: String, split_state: batch::SplitState, ambiguous_retained: Vec<String>, templates: std::collections::HashMap<String, Value>,
+    /// The root schematic's folder and the files of the sheets this call made (absolute).
+    dir: String, new_sheets: Vec<String>,
     /// The new symbols of this call by reference (their templates: where their pins are), the parts it added or exchanged (the answer names
     /// their nets), whether LoadAllLibraries was sent (once; headless it starts a load, the live editor refuses it), and how long apart a
     /// library's status is asked while it loads.
@@ -1456,13 +1610,15 @@ const SHOWN: usize = 24;
 /// The row kind of one of KiCad's own items, by its type.
 fn kind_of(raw: &Value) -> &'static str {
     match raw["@type"].as_str().unwrap_or("").rsplit('.').next().unwrap_or("") {
+        "BoardGraphicShape" => "shape", "BoardText" | "SchematicText" => "text",
         "Track" => "track", "Arc" => "arc", "Via" => "via", "Zone" => "zone", "FootprintInstance" => "footprint", "SchematicSymbolInstance" => "symbol", "SchematicLine" => "wire",
         "LocalLabel" | "GlobalLabel" | "HierarchicalLabel" => "label", "Junction" => "junction", "NoConnectMarker" | "NoConnect" => "no_connect", "SheetSymbol" => "sheet", _ => "",
     }
 }
 
-const ALL_OPS: &str = "find, move, set, add, delete, route, place, place_footprint, netclass, rule, refill, reload_library, import_netlist, page_settings, title_block, revert, close, ipc";
-fn verb(op: &Value) -> &str { const V: &[&str] = &["find", "move", "set", "add", "delete", "ipc", "netclass", "rule", "refill", "route", "place", "place_footprint", "reload_library", "import_netlist", "page_settings", "title_block", "revert", "close"]; op.as_object().and_then(|o| V.iter().find(|v| o.contains_key(**v))).copied().unwrap_or("") }
+const ALL_OPS: &str = "find, move, set, flip, add, delete, route, corridor, place, place_footprint, check, netclass, rule, refill, reload_library, import_netlist, page_settings, title_block, revert, close, ipc, lib_inspect, lib_search";
+mod route;
+fn verb(op: &Value) -> &str { const V: &[&str] = &["find", "move", "set", "flip", "add", "delete", "ipc", "netclass", "rule", "refill", "route", "corridor", "place", "place_footprint", "check", "reload_library", "import_netlist", "page_settings", "title_block", "revert", "close", "lib_inspect", "lib_search"]; op.as_object().and_then(|o| V.iter().find(|v| o.contains_key(**v))).copied().unwrap_or("") }
 /// A selector from an op's target: an object as it is; text or a list of texts are references of the document's parts.
 fn selector(target: &Value, board: bool) -> Value {
     if target.is_object() { let mut t = target.clone(); if t["kind"].is_null() { t["kind"] = json!(if board { "footprint" } else { "symbol" }) } t }
@@ -1475,8 +1631,14 @@ fn status_bad(r: &Value, key: &str) -> Option<String> {
 impl Run<'_> {
     async fn open(c: &dyn Call, path: &str) -> Result<Value, String> {
         let ty = if path.ends_with(".kicad_pcb") { "DOCTYPE_PCB" } else if path.ends_with(".kicad_sch") { "DOCTYPE_SCHEMATIC" } else { return Err("path is the board (.kicad_pcb) or the schematic (.kicad_sch) to edit".into()) };
-        if let Ok(r) = c.call(&format!("{C}GetOpenDocuments"), json!({"type": ty})).await { if let Some(d) = r["documents"].get(0) { return Ok(d.clone()) } }
-        Ok(c.call(&format!("{C}OpenDocument"), json!({"type": ty, "path": path})).await?["document"].clone())
+        if let Ok(r) = c.call(&format!("{C}GetOpenDocuments"), json!({"type": ty})).await {
+            if let Some(d) = r["documents"].as_array().and_then(|docs| crate::agents::design::match_open_document(docs, path, ty)) {
+                return Ok(d);
+            }
+        }
+        let doc = c.call(&format!("{C}OpenDocument"), json!({"type": ty, "path": path})).await?["document"].clone();
+        crate::agents::design::match_open_document(std::slice::from_ref(&doc), path, ty)
+            .ok_or_else(|| format!("OpenDocument for {path} returned a different document ({})", doc["board_filename"].as_str().unwrap_or("unnamed")))
     }
     fn header(&self, sheet: &Value) -> Value { let mut d = self.doc.clone(); if !sheet.is_null() { d["sheet_path"] = sheet.clone() } json!({"document": d}) }
     async fn sheets(&mut self) -> Result<Vec<(String, Value)>, String> {
@@ -1498,7 +1660,7 @@ impl Run<'_> {
     /// Every raw item of a kind, with the sheet it is on (Null on a board; a symbol's own path).
     async fn items(&mut self, kind: &str) -> Result<Vec<(Value, Value)>, String> {
         if let Some(v) = self.cache.get(kind) { return Ok(v.clone()) }
-        let (types, board) = kind_types(kind).ok_or(format!("unknown kind `{kind}` ({KINDS})"))?;
+        let (types, board) = kind_types_for(kind, self.board).ok_or(format!("unknown kind `{kind}` ({KINDS})"))?;
         if board != self.board { return Err(format!("`{kind}` is a {} kind; this document is the {}", if board { "board" } else { "schematic" }, if self.board { "board" } else { "schematic" })) }
         let mut out = vec![];
         if self.board || kind == "symbol" {
@@ -1577,14 +1739,22 @@ impl Run<'_> {
     async fn place_from_library(&mut self, ty: &str, msg: Value) -> Result<Value, String> {
         let nick = msg["lib_id"]["library_nickname"].as_str().unwrap_or("").to_string();
         let lt = if ty.ends_with("PlaceSymbolFromLibrary") { "LT_SYMBOL" } else { "LT_FOOTPRINT" };
+        let lib_deadline = (std::time::Instant::now() + self.timeouts.lib_wait).min(self.deadline);
         let mut wait = LibWait::default();
         loop {
+            if std::time::Instant::now() >= lib_deadline {
+                return Err(format!("library load for `{nick}` timed out after {}", fmt_dur(self.timeouts.lib_wait)));
+            }
             let made = self.c.call(ty, msg.clone()).await;
             let e = match made { Ok(v) => return Ok(v["item"].clone()), Err(e) if e.contains("not found") => e, Err(e) => return Err(e) };
             if !self.lib_kicked { self.lib_kicked = true; let _ = self.c.call(&format!("{C}LoadAllLibraries"), json!({})).await; }
             let seen = self.c.call(&format!("{C}GetLibraryStatuses"), json!({"types": ["LT_SYMBOL", "LT_FOOTPRINT"], "scope": "LTS_BOTH"})).await.ok().map(|r| lib_seen(&r, &nick, lt));
             match wait.next(&nick, seen) {
-                LibStep::Wait => tokio::time::sleep(self.lib_step).await,
+                LibStep::Wait => {
+                    let rem = lib_deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() { return Err(format!("{e}; library load for `{nick}` timed out after {}", fmt_dur(self.timeouts.lib_wait))); }
+                    tokio::time::sleep(self.lib_step.min(rem)).await;
+                }
                 LibStep::Retry => {}
                 LibStep::Fail(why) => return Err(if why.is_empty() { e } else { format!("{e}; {why}") }),
             }
@@ -1711,7 +1881,7 @@ impl Run<'_> {
     }
     /// KiCad shows a commit's changes only once it ends: what reads the document after a change (a find, a route, a placement) ends the commit so far.
     async fn settle(&mut self, i: usize) -> Result<(), String> {
-        if self.commit.is_some() { let m = self.message.clone(); self.end("CMA_COMMIT", &m).await?; self.split = i + 1; self.split_incl = false; self.cache.clear() }
+        if self.commit.is_some() { let m = self.message.clone(); self.end("CMA_COMMIT", &m).await?; self.split_state = batch::SplitState::BeforeOp(i + 1); self.cache.clear() }
         Ok(())
     }
     /// The folder of the file a sheet is drawn in (Null: the root schematic's): where a new sheet's `file` is looked for, as KiCad resolves it
@@ -1764,7 +1934,7 @@ impl Run<'_> {
                 let mut rw = row("sheet", &it, false); if let Some(o) = rw.as_object_mut() { o.remove("id"); if o.get("page").is_some_and(|p| p == "") { o.remove("page"); } } out.push(rw); made.push((n.parent.clone(), it)) }
         }
         // the hierarchy has them once the commit ends: what comes next in this call draws in them
-        let m = self.message.clone(); self.end("CMA_COMMIT", &m).await?; self.split = i + 1; self.split_incl = true; self.cache.clear(); self.sheets = None;
+        let m = self.message.clone(); self.end("CMA_COMMIT", &m).await?; self.split_state = batch::SplitState::SheetsInOp { op: i + 1, only_sheets: false }; self.cache.clear(); self.sheets = None;
         // each symbol's Sheetfile as it was asked (the sheet keeps the file it was made with): a commit of its own, so nothing that fails
         // later in the call can leave a whole path in the schematic
         self.begin().await?;
@@ -1809,7 +1979,7 @@ impl Run<'_> {
         let rows: Vec<Value> = items.iter().take(SHOWN).map(|(raw, _, _)| { let mut r = row(kind, raw, fields); if let Some(o) = r.as_object_mut() { o.remove("id"); } r }).collect();
         let only = std::mem::take(&mut self.only);
         for (raw, sheet, body) in items {
-            if kind == "zone" { self.refill.push(raw["id"].clone()) }
+            if kind == "zone" { if raw["type"] == "ZT_RULE_AREA" { self.refill_all = true } else { self.refill.push(raw["id"].clone()) } }
             // one field of a footprint, as that field's text alone (the fixed API keeps the rest of the field and of the part)
             let it = if !only.is_empty() { let mut p = json!({"@type": raw["@type"], "id": raw["id"]}); for k in &only { p[*k] = json!({"text": {"text": {"text": raw[*k]["text"]["text"]["text"]}}}) } p } else { slim(kind, raw, body) };
             match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.push(it), None => by.push((sheet, vec![it])) }
@@ -1822,21 +1992,86 @@ impl Run<'_> {
         Ok(if n <= SHOWN { json!(rows) } else { json!(n) })
     }
     async fn update_body(&mut self, kind: &str, items: Vec<(Value, Value)>) -> Result<Value, String> { self.update(kind, items.into_iter().map(|(r, s)| (r, s, true)).collect()).await }
+    // Let KiCad mirror the entire footprint (including custom pads, fields and local geometry).
+    async fn flip(&mut self, picked: Vec<(Value, Value)>, target: Option<&str>) -> Result<Value, String> {
+        let mut ids = vec![];
+        for (fp, _) in picked {
+            let layer = fp["layer"].as_str().ok_or("missing footprint layer")?;
+            if !matches!(layer, "BL_F_Cu" | "BL_B_Cu") { return Err(format!("unexpected footprint layer {layer}")) }
+            if target == Some(layer) { continue }
+            if fp["id"]["value"].as_str().unwrap_or("").is_empty() { return Err("missing footprint id".into()) }
+            ids.push(fp["id"].clone());
+        }
+        let mut rows = vec![];
+        if !ids.is_empty() {
+            self.begin().await?;
+            let r = self.c.call(&format!("{B}FlipItems"), json!({"header": self.header(&Value::Null), "items": ids, "direction": "BFD_LEFT_RIGHT"})).await?;
+            if let Some(bad) = status_bad(&r, "flipped_items") { return Err(bad) }
+            let results = r["flipped_items"].as_array().ok_or("FlipItems returned no results")?;
+            if r["status"] != "IRS_OK" || results.len() != ids.len() {
+                return Err(format!("FlipItems returned {} for {} of {} footprints", r["status"], results.len(), ids.len()))
+            }
+            for (result, id) in results.iter().zip(&ids) {
+                let item = &result["item"];
+                if result["status"]["code"] != "ISC_OK" || item["id"] != *id || target.is_some_and(|t| item["layer"] != t) {
+                    return Err(format!("KiCad did not confirm the flip of {id}"))
+                }
+                if rows.len() < SHOWN { rows.push(row("footprint", item, false)) }
+            }
+            self.refill_all = true;
+        }
+        let changed = if ids.len() <= SHOWN { json!(rows) } else { json!(ids.len()) };
+        Ok(if target.is_some() { json!({"updated": changed}) } else { json!({"flipped": changed}) })
+    }
     async fn op(&mut self, i: usize, op: &Value) -> Result<Value, String> {
         if self.closed { return Err("the document was closed by an earlier op".into()) }
         // what the check's `new` is about: the nets a route names, the parts placed, moved or set by reference, a new track's net; anything else
         // (a delete, a rule, a selector) has no such list, and then every new finding is this edit's
-        match verb(op) { "find" | "route" | "place" | "reload_library" | "revert" | "close" => {}
+        match verb(op) { "find" | "corridor" | "route" | "place" | "check" | "reload_library" | "revert" | "close" | "lib_inspect" | "lib_search" => {}
             "import_netlist" => if op["import_netlist"]["dry_run"].as_bool() != Some(true) { self.touch_all = true },
             "place_footprint" => for it in match &op["place_footprint"] { Value::Array(a) => a.clone(), o => vec![o.clone()] } {
                 match it["ref"].as_str().or(it["reference"].as_str()) { Some(r) if !r.is_empty() => self.touched.push(r.to_string()), _ => self.touch_all = true }
             },
-            v @ ("move" | "set") => match &op[v] { Value::String(r) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true },
+            v @ ("move" | "set" | "flip") => {
+                if v == "set" {
+                    if let Ok(Some(psel)) = attrs::pad_selector(&op[v], self.board) {
+                        match attrs::pad_touched_refs(&psel) { Some(rs) => self.touched.extend(rs), None => self.touch_all = true }
+                    } else if let Ok(Some(fop)) = attrs::extract_field_op(v, op, self.board) {
+                        match &fop.parent_sel["ref"] { Value::String(r) if !r.contains(['*', '?']) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true }
+                    } else {
+                        match &op[v] { Value::String(r) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true }
+                    }
+                } else if v == "move" {
+                    if let Ok(Some(fop)) = attrs::extract_field_op(v, op, self.board) {
+                        match &fop.parent_sel["ref"] { Value::String(r) if !r.contains(['*', '?']) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true }
+                    } else {
+                        match &op[v] { Value::String(r) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true }
+                    }
+                } else {
+                    match &op[v] { Value::String(r) => self.touched.push(r.clone()), Value::Array(a) => self.touched.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string))), _ => self.touch_all = true }
+                }
+            }
             "add" => for it in match &op["add"] { Value::Array(a) => a.clone(), o => vec![o.clone()] } { match it["track"]["net"].as_str().or(it["via"]["net"].as_str()).or(it["symbol"]["ref"].as_str()) { Some(n) if !n.is_empty() => self.touched.push(n.to_string()), _ => self.touch_all = true } },
             _ => self.touch_all = true }
         match verb(op) {
+            v @ ("lib_inspect" | "lib_search") => {
+                let (rt_root, rt_ver) = self.c.kicad_runtime();
+                let doc_path = self.c.routed(&self.path);
+                let arg = op[v].clone();
+                let verb_s = v.to_string();
+                let board = self.board;
+                tokio::task::spawn_blocking(move || {
+                    let idx = super::klib::LibIndex::for_path(&doc_path, &rt_root, &rt_ver);
+                    super::klib::run_op(&idx, &verb_s, &arg, board)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            }
             "find" => {
-                let sel = if let Some(k) = op["find"].as_str() { json!({"kind": k}) } else { selector(&op["find"], self.board) }; let kind = sel["kind"].as_str().unwrap_or("").to_string(); let limit = sel["limit"].as_u64().map_or(ROWS, |n| n as usize);
+                let sel = if let Ok(Some(psel)) = attrs::pad_selector(&op["find"], self.board) { psel }
+                    else if let Some(k) = op["find"].as_str() { json!({"kind": k}) }
+                    else { selector(&op["find"], self.board) };
+                let kind = sel["kind"].as_str().unwrap_or("").to_string(); let limit = sel["limit"].as_u64().map_or(ROWS, |n| n as usize);
                 if kind == "net" { let r = self.c.call(&format!("{B}GetNets"), json!({"board": self.doc})).await?;
                     let names: Vec<&str> = r["nets"].as_array().into_iter().flatten().filter_map(|n| n["name"].as_str()).filter(|n| !n.is_empty() && sel["name"].as_str().map_or(true, |p| glob(p, n))).collect();
                     let total = names.len();
@@ -1849,7 +2084,7 @@ impl Run<'_> {
                 self.settle(i).await?;
                 let wf = sel["fields"].as_bool().unwrap_or(false);
                 let rows: Vec<Value> = if kind == "pad" { let fsel = json!({"kind": "footprint", "ref": sel["ref"].clone()}); let fps = if sel["ref"].is_null() { self.items("footprint").await? } else { self.pick(&fsel).await? };
-                        fps.iter().flat_map(|(f, _)| pad_rows(f)).filter(|r| matches(&sel, r)).collect() }
+                        fps.iter().flat_map(|(f, _)| pad_rows(f)).filter(|r| attrs::pad_matches(&sel, r)).collect() }
                     else if sel["raw"].as_bool().unwrap_or(false) { self.pick(&sel).await?.into_iter().map(|(raw, _)| raw).collect() }
                     else { self.pick(&sel).await?.iter().map(|(raw, _)| row(&kind, raw, wf)).collect() };
                 let n = rows.len(); let (mut kept, mut size) = (vec![], 0usize);
@@ -1861,8 +2096,92 @@ impl Run<'_> {
                 if n > shown { out["total"] = json!(n); out["truncated"] = json!(n - shown); out["more"] = json!(format!("{} more: narrow the selector (ref, net, layer, a smaller near){}", n - shown, if shown < limit.min(n) { "" } else { " or give limit" })) }
                 Ok(out)
             }
-            v @ ("move" | "set") => {
+            v @ ("move" | "set" | "flip") => {
+                // P2-5: addressable schematic/footprint field placement (`set`/`move` with `field`)
+                if let Some(fop) = attrs::extract_field_op(v, op, self.board)? {
+                    if self.commit.is_some() { self.settle(i).await?; }
+                    let kind = fop.parent_sel["kind"].as_str().unwrap_or(if self.board { "footprint" } else { "symbol" }).to_string();
+                    let picked = self.pick(&fop.parent_sel).await?;
+                    if picked.is_empty() { return Err(format!("nothing matches {}", fop.parent_sel)) }
+                    if let Some(want) = fop.parent_sel["ref"].as_array() {
+                        for w in want.iter().filter_map(Value::as_str).filter(|w| !w.contains(['*', '?'])) {
+                            if !picked.iter().any(|(r, _)| row(&kind, r, false)["ref"] == json!(w)) { return Err(format!("no {kind} `{w}`")) }
+                        }
+                    }
+                    let mut ups = vec![];
+                    let mut field_rows = vec![];
+                    for (mut raw, sheet) in picked {
+                        let res = attrs::apply_field_op(&kind, &mut raw, &fop)?;
+                        if kind == "symbol" {
+                            let r = text2(&raw["reference_field"]).to_string();
+                            self.planned.remove(&r);
+                            self.expect.extend(res.expect);
+                        }
+                        field_rows.extend(res.rows);
+                        ups.push((raw, sheet, res.body));
+                    }
+                    let before = self.deferred;
+                    let _ = self.update(&kind, ups).await?;
+                    let n = field_rows.len();
+                    let shown = if n <= SHOWN { json!(field_rows) } else { json!(n) };
+                    return Ok(if self.deferred > before { json!({"updated": shown, "deferred": self.deferred - before}) } else { json!({"updated": shown}) });
+                }
+                // P1-3: first-class `set` for board `pad` items (updates owning footprint definition + IPC readback)
+                if v == "set" {
+                    if let Some(psel) = attrs::pad_selector(&op[v], self.board)? {
+                        let with: Map<String, Value> = op.as_object().map(|o| o.iter().filter(|(k, _)| k.as_str() != "set").map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+                        if with.is_empty() { return Err("set pad takes size, shape, teardrop, mask_margin, paste_margin, net, ...".into()) }
+                        let with_val = Value::Object(with);
+                        if self.commit.is_some() { self.settle(i).await?; }
+                        let fps = if psel.get("ref").is_some_and(|r| !r.is_null()) {
+                            let fsel = json!({"kind": "footprint", "ref": psel["ref"].clone()});
+                            self.pick(&fsel).await?
+                        } else {
+                            self.items("footprint").await?
+                        };
+                        let (mod_fps, expected_pads) = attrs::apply_pads_on_footprints(fps, &psel, &with_val)?;
+                        self.refill_all = true;
+                        let before = self.deferred;
+                        self.begin().await?;
+                        let mut by: Vec<(Value, Vec<Value>)> = vec![];
+                        for (raw, sheet) in mod_fps {
+                            let it = slim("footprint", raw, true);
+                            match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.push(it), None => by.push((sheet, vec![it])) }
+                        }
+                        let mut returned_items = vec![];
+                        for (sheet, its) in by {
+                            let r = self.c.call(&format!("{C}UpdateItems"), json!({"header": self.header(&sheet), "items": its})).await?;
+                            if let Some(bad) = status_bad(&r, "updated_items") { return Err(bad) }
+                            for entry in r["updated_items"].as_array().into_iter().flatten() {
+                                if entry["status"]["code"] == "ISC_DEFERRED" { self.deferred += 1; }
+                                returned_items.push(entry.clone());
+                            }
+                        }
+                        let (actual_pads, warnings) = attrs::extract_pad_readback(&returned_items, &expected_pads, &with_val);
+                        let n = actual_pads.len();
+                        let shown = if n <= SHOWN { json!(actual_pads) } else { json!(n) };
+                        let mut out = json!({"updated": shown});
+                        if self.deferred > before { out["deferred"] = json!(self.deferred - before); }
+                        if !warnings.is_empty() { out["warnings"] = json!(warnings); }
+                        return Ok(out);
+                    }
+                }
                 let sel = selector(&op[v], self.board); let kind = sel["kind"].as_str().unwrap_or("").to_string();
+                let side = v == "set" && kind == "footprint" && (op.get("layer").is_some() || op.get("side").is_some());
+                let target = if v == "flip" || side {
+                    if !self.board || kind != "footprint" { return Err("flip applies only to PCB footprints".into()) }
+                    if op.as_object().unwrap().len() != (if side { 2 } else { 1 }) { return Err("flip or set the side in its own op".into()) }
+                    let target = if side {
+                        Some(match op.get("side").unwrap_or(&op["layer"]).as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                            "front" | "top" | "f.cu" | "bl_f_cu" => "BL_F_Cu",
+                            "back" | "bottom" | "b.cu" | "bl_b_cu" => "BL_B_Cu",
+                            _ => return Err("footprint side must be front (F.Cu) or back (B.Cu)".into()),
+                        })
+                    } else { None };
+                    // Resolve against the actual side after any earlier edit in the batch.
+                    self.settle(i).await?;
+                    target
+                } else { None };
                 let mut picked = self.pick(&sel).await?;
                 // a symbol this call added a moment ago is in the document only once its commit has ended
                 let mine = match &sel["ref"] { Value::String(r) => self.planned.contains_key(r), Value::Array(a) => a.iter().filter_map(Value::as_str).any(|r| self.planned.contains_key(r)), _ => false };
@@ -1870,6 +2189,7 @@ impl Run<'_> {
                 if picked.is_empty() { return Err(format!("nothing matches {sel}")) }
                 // every reference asked for by name must be there: a typo is an error, not a smaller edit
                 if let Some(want) = sel["ref"].as_array() { for w in want.iter().filter_map(Value::as_str).filter(|w| !w.contains(['*', '?'])) { if !picked.iter().any(|(r, _)| row(&kind, r, false)["ref"] == json!(w)) { return Err(format!("no {kind} `{w}`")) } } }
+                if v == "flip" || side { return self.flip(picked, target).await }
                 let mut with = op.as_object().map(|o| o.iter().filter(|(k, _)| if v == "move" { !matches!(k.as_str(), "move" | "by" | "to") } else { k.as_str() != "set" }).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>()).unwrap_or_default();
                 if v == "move" { if let Some(to) = op.get("to") { with.insert("at".into(), to.clone()); } if op.get("by").is_none() && with.is_empty() { return Err("move takes by: [dx, dy], to: [x, y] and/or rot".into()) } }
                 else if with.is_empty() { return Err("set takes the row keys to change (value, fields, at, rot, name, clearance, ...)".into()) }
@@ -1907,12 +2227,16 @@ impl Run<'_> {
             }
             "add" => {
                 let mut list = match &op["add"] { Value::Array(a) => a.clone(), o => vec![o.clone()] }; let mut note = Map::new();
+                if !self.board && list.iter().any(|it| it.get("zone").is_some()) { return Err("zones require a PCB".into()) }
                 // new sheets first: what else this op adds may be drawn in them
                 let mut sheets_made = vec![];
                 if list.iter().any(|it| it["sheet"].is_object()) {
                     let (sh, rest): (Vec<Value>, Vec<Value>) = list.into_iter().partition(|it| it["sheet"].is_object());
                     sheets_made = self.add_sheets(i, op, &sh).await?; self.sch_added = true; list = rest;
-                    if list.is_empty() { return Ok(json!({"created": sheets_made, "new_sheets": NEW_SHEETS})) }
+                    if list.is_empty() {
+                        self.split_state = batch::SplitState::SheetsInOp { op: i + 1, only_sheets: true };
+                        return Ok(json!({"created": sheets_made, "new_sheets": NEW_SHEETS}));
+                    }
                 }
                 if !self.board {
                     self.sch_added = true;
@@ -1952,7 +2276,7 @@ impl Run<'_> {
                 }
                 self.begin().await?; let mut ids = std::mem::take(&mut sheets_made); let mut by: Vec<(Value, Vec<Value>)> = vec![]; let mut quiet = 0usize;
                 for it in &list { let sheet = self.sheet(if it["sheet"].is_null() { &op["sheet"] } else { &it["sheet"] }).await?;
-                    let raws = match self.templates.get(&it.to_string()) { Some(t) if !self.field_fixes => vec![placed(t, &it["symbol"])], _ => build(it)? }; match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.extend(raws), None => by.push((sheet, raws)) } }
+                    let raws = match self.templates.get(&it.to_string()) { Some(t) if !self.field_fixes => vec![placed(t, &it["symbol"])], _ => build_for(it, self.board)? }; match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.extend(raws), None => by.push((sheet, raws)) } }
                 for (sheet, raws) in by {
                     let r = self.c.call(&format!("{C}CreateItems"), json!({"header": self.header(&sheet), "items": raws})).await?;
                     if let Some(bad) = status_bad(&r, "created_items") { return Err(bad) }
@@ -1965,7 +2289,7 @@ impl Run<'_> {
                         else if list.len() > 6 && matches!(k, "wire" | "junction" | "label") { quiet += 1; continue }
                         ids.push(rw) }
                 }
-                if self.board && list.iter().any(|it| it["track"].is_object() || it["via"].is_object()) { self.refill_all = true }
+                if self.board && list.iter().any(|it| it["track"].is_object() || it["via"].is_object() || it["zone"].is_object()) { self.refill_all = true }
                 let total_ids = ids.len();
                 let mut out = if total_ids > CAP_ITEMS {
                     ids.truncate(CAP_ITEMS);
@@ -1978,20 +2302,37 @@ impl Run<'_> {
                 Ok(out)
             }
             "delete" => {
-                let t = &op["delete"];
-                let ids: Vec<(Value, Value)> = if t.is_object() { let sel = selector(t, self.board); if sel.as_object().is_some_and(|o| o.len() < 2) { return Err("delete needs more than a kind: say which (id, ref, net, near, ...)".into()) }
+                let spec = batch::parse_delete(op, self.board)?;
+                let ids: Vec<(Value, Value)> = match spec.target {
+                    batch::DeleteTarget::Selector(sel) => {
                         // what this call added a moment ago is in the document only once its commit has ended (#1192: add then delete by ref)
                         self.settle(i).await?;
-                        self.pick(&sel).await?.into_iter().map(|(raw, sheet)| (raw["id"].clone(), sheet)).collect() }
-                    else { let sheet = self.sheet(&op["sheet"]).await?; match t { Value::Array(a) => a.iter().map(|i| (json!({"value": i}), sheet.clone())).collect(), i => vec![(json!({"value": i}), sheet)] } };
-                if ids.is_empty() { return Err(format!("nothing matches {t}")) }
-                self.begin().await?; let n = ids.len(); let mut by: Vec<(Value, Vec<Value>)> = vec![];
+                        self.pick(&sel).await?.into_iter().map(|(raw, sheet)| (raw["id"].clone(), sheet)).collect()
+                    }
+                    batch::DeleteTarget::Ids(list) => {
+                        let sheet = self.sheet(&op["sheet"]).await?;
+                        list.into_iter().map(|id| (json!({"value": id}), sheet.clone())).collect()
+                    }
+                };
+                if ids.is_empty() {
+                    if spec.optional { return Ok(json!({"deleted": 0})) }
+                    return Err(format!("nothing matches {}", &op["delete"]))
+                }
+                self.begin().await?; let mut by: Vec<(Value, Vec<Value>)> = vec![];
                 for (id, sheet) in ids { match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.push(id), None => by.push((sheet, vec![id])) } }
+                let mut n = 0usize;
                 for (sheet, ids) in by {
+                    let sent_n = ids.len();
                     let r = self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&sheet), "item_ids": ids})).await?;
-                    if let Some(bad) = r["deleted_items"].as_array().into_iter().flatten().find(|d| !matches!(d["status"].as_str().unwrap_or("IDS_OK"), "IDS_OK" | "IDS_DEFERRED")) { return Err(format!("{} {}", bad["status"].as_str().unwrap_or(""), bad["id"]["value"].as_str().unwrap_or(""))) }
+                    n += batch::check_delete_response(&r, sent_n, spec.optional)?;
                 }
                 Ok(json!({"deleted": n}))
+            }
+            "corridor" => {
+                if !self.board { return Err("corridor needs a board".into()) }
+                self.settle(i).await?;
+                let (board, classes) = self.model().await?;
+                super::kroute::corridor::measure(&board, &classes, &op["corridor"])
             }
             "route" => {
                 use super::kroute as kr;
@@ -2011,12 +2352,10 @@ impl Run<'_> {
                     for o in board.items.iter().filter(|o| matches!(o.kind, kr::Kind::Track | kr::Kind::Via) && !o.net.is_empty() && o.net != pad.net && o.layers & pad.layers != 0) {
                         if !crossing.contains(&o.net) && (pts.iter().any(|q| o.shape.dist(*q) < need - 1e-6) || pad.shape.dist(o.shape.anchor(pts[0])) < need - 1e-6) { crossing.push(o.net.clone()) } } } }
                 for n in &crossing { if !nets.contains(n) { nets.push(n.clone()) } }
-                // ripup: the nets' own tracks and vias go first, and they are routed afresh
-                let mut ripped = 0usize; let rip: Vec<String> = if op["ripup"].as_bool().unwrap_or(false) { nets.clone() } else { crossing.clone() };
-                if !rip.is_empty() { let nets = &rip; let mut ids = vec![];
-                    for k in ["track", "arc", "via"] { for (raw, _) in self.items(k).await? { if raw["net"]["name"].as_str().is_some_and(|n| nets.iter().any(|x| x == n)) { ids.push(raw["id"].clone()) } } }
-                    if !ids.is_empty() { ripped = ids.len(); self.begin().await?; self.refill_all = true; self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&Value::Null), "item_ids": ids})).await?; }
-                    board.items.retain(|it| !(matches!(it.kind, kr::Kind::Track | kr::Kind::Via) && nets.contains(&it.net))) }
+                let atomic = op.get("atomic").map(|v| v.as_bool().ok_or("route atomic must be boolean")).transpose()?.unwrap_or(false);
+                let rip = if op["ripup"].as_bool().unwrap_or(false) { nets.clone() } else { crossing.clone() };
+                let plan = self.stage_ripup(&mut board, &rip).await?;
+                let ripped = plan.ids.len();
                 let layers = op["layers"].as_array().into_iter().flatten().map(|l| { let l = l.as_str().unwrap_or(""); board.layer(l).ok_or(format!("no copper layer `{l}`: {}", board.layers.join(", "))) }).collect::<Result<Vec<_>, _>>()?;
                 let via = op["via"]["size"].as_f64().zip(op["via"]["drill"].as_f64()); let vias = op["vias"].as_bool().unwrap_or(true);
                 let width = |n: &str| op["width"].as_f64().unwrap_or_else(|| mm(&classes[n]["board"]["track_width"]["value_nm"]));
@@ -2036,7 +2375,7 @@ impl Run<'_> {
                 type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>)>;
                 let route_started = std::time::Instant::now();
                 let route_result = tokio::time::timeout(route_limit + std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
-                    let mut best: Option<Res> = None; let mut budgeted = false; let mut attempted: std::collections::HashSet<String> = Default::default();
+                    let mut best: Option<Res> = None; let mut budgeted = false;
                     let out_of = |d: Option<std::time::Instant>| d.map_or(false, |d| std::time::Instant::now() >= d);
                     // how many nets a pass has routed, then how few it failed: a budget cut mid-pass keeps the most-routed attempt
                     let score = |r: &Res| (r.iter().filter(|x| x.1.is_ok()).count(), std::cmp::Reverse(r.iter().filter(|x| x.1.is_err()).count()));
@@ -2045,7 +2384,6 @@ impl Run<'_> {
                         // a net with no way on the signal layers is tried once more with the plane layers too
                         for n in &order {
                             if out_of(Some(deadline)) { cut = true; break }
-                            attempted.insert(n.clone());
                             let snap = b.clone(); let o = kr::Opts { width: wof[n], layers: layers.clone(), vias, via, planes: false, deadline: Some(deadline) };
                             let r = match kr::route_net(&mut b, n, &o) { Err(_) if layers.is_empty() && b.planes != 0 => { b = snap; kr::route_net(&mut b, n, &kr::Opts { planes: true, ..o }) } r => r };
                             res.push((n.clone(), r));
@@ -2058,8 +2396,9 @@ impl Run<'_> {
                         if cut { budgeted = true; break 'passes } // (the pass's routed nets went into best above)
                         if order.len() < 2 { break }
                         if n == 0 || next == order { break } order = next }
-                    let unrouted: Vec<String> = all.into_iter().filter(|n| !attempted.contains(n)).collect();
-                    (best.unwrap_or_default(), wof, budgeted, unrouted) })).await;
+                    let best = best.unwrap_or_default();
+                    let unrouted: Vec<String> = all.into_iter().filter(|n| !best.iter().any(|(net, _)| net == n)).collect();
+                    (best, wof, budgeted, unrouted) })).await;
                 record_duration(self.edit_id, "compute", "route", route_started, match &route_result {
                     Err(_) => "timeout", Ok(Err(_)) => "error",
                     Ok(Ok((_, _, true, _))) => "budget_exhausted", _ => "ok",
@@ -2067,7 +2406,7 @@ impl Run<'_> {
                 let (res, wof, budgeted, unrouted) = route_result
                     .map_err(|_| format!("board routing timed out after {} (try routing fewer nets per kicad_edit call)", fmt_dur(route_limit)))?
                     .map_err(|e| format!("the router stopped: {e}"))?;
-                let (mut items, mut routed, mut failed) = (vec![], vec![], vec![]); self.touched.extend(wof.keys().cloned());
+                let (mut items, mut routed, mut failed) = (vec![], vec![], vec![]);
                 for (net, r) in res { let (r, why) = match r { Ok(r) => (r, None), Err((r, e)) => (r, Some(e)) };
                     for (a, z, l) in &r.tracks { items.push(json!({"@type": format!("{BT}Track"), "start": to_xy(a.0, a.1), "end": to_xy(z.0, z.1), "width": {"value_nm": nm(wof[&net])}, "layer": layer_enum(&copper[*l]), "net": {"name": net}})) }
                     for (p, s) in &r.vias { let (a, z) = (layer_enum(&copper[s.from]), layer_enum(&copper[s.to]));
@@ -2080,10 +2419,23 @@ impl Run<'_> {
                     // where it went (the viewer's Follow brings itself there; the person reads it as the extent of the new copper)
                     { let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN]; for (a, z, _) in &r.tracks { for p in [a, z] { b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)] } } for (p, _) in &r.vias { b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)] }
                       if b[0] <= b[2] { row["box"] = json!([b[0], b[1], b[2], b[3]]) } }
-                    match why { None => routed.push(row), Some(e) => failed.push(json!({"net": net, "why": e})) } }
+                    row["tracks"] = json!(r.tracks.len());
+                    match why {
+                        None => routed.push(row),
+                        Some(e) => {
+                            row["why"] = json!(e);
+                            if let Some(fields) = r.diagnostics.as_object() { row.as_object_mut().unwrap().extend(fields.clone()) }
+                            failed.push(row)
+                        }
+                    }
+                }
+                if atomic && (budgeted || !failed.is_empty() || !unrouted.is_empty()) {
+                    return Ok(plan.skipped(&routed, &failed, &unrouted, &crossing, budgeted))
+                }
+                self.touched.extend(wof.keys().cloned());
                 // a part's nets (its pads moved: a footprint was exchanged): what is left of an old track past where it still joins something is
                 // cut back to there, or taken away when it joins nothing (KiCad calls it a dangling track)
-                let mut trimmed = 0usize;
+                let (mut gone, mut cut): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
                 if !self.vacated.is_empty() {
                     let mut open: Vec<(String, kr::P)> = self.vacated.iter().map(|v| (v.0.clone(), kr::P(v.1, v.2))).collect();
                     let pt = |v: &Value| kr::P(mm(&v["x_nm"]), mm(&v["y_nm"]));
@@ -2091,7 +2443,6 @@ impl Run<'_> {
                         .map(|r| { let (a, z, w, l) = (pt(&r["start"]), pt(&r["end"]), mm(&r["width"]["value_nm"]), format!("{}|{}", r["net"]["name"].as_str().unwrap_or(""), r["layer"].as_str().unwrap_or(""))); (r, a, z, w, l, true) }).collect();
                     let new: Vec<(kr::P, kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Track"))).map(|i| (pt(&i["start"]), pt(&i["end"]), mm(&i["width"]["value_nm"]), format!("{}|{}", i["net"]["name"].as_str().unwrap_or(""), i["layer"].as_str().unwrap_or("")))).collect();
                     let vias: Vec<(kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Via"))).map(|i| (pt(&i["position"]), mm(&i["pad_stack"]["copper_layers"][0]["size"]["x_nm"]) / 2.0, i["net"]["name"].as_str().unwrap_or("").to_string())).collect();
-                    let (mut gone, mut cut): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
                     for _ in 0..40 { let mut changed = false;
                         for k in 0..old.len() { if !old[k].5 { continue } let (a, z, w, key) = (old[k].1, old[k].2, old[k].3, old[k].4.clone()); let net = key.split('|').next().unwrap_or("").to_string();
                             // only a track with an end where a pad stood (or where a track taken away for that ended)
@@ -2111,18 +2462,18 @@ impl Run<'_> {
                                 old[k].1 = na; old[k].2 = nz; old[k].0["start"] = to_xy(na.0, na.1); old[k].0["end"] = to_xy(nz.0, nz.1); cut.retain(|c: &Value| c["id"] != old[k].0["id"]); cut.push(old[k].0.clone()); changed = true }
                         }
                         if !changed { break } }
-                    cut.retain(|c| !gone.contains(&c["id"])); trimmed = gone.len() + cut.len(); self.vacated.clear();
-                    if trimmed > 0 { self.begin().await?; self.refill_all = true;
-                        if !cut.is_empty() { let r = self.c.call(&format!("{C}UpdateItems"), json!({"header": self.header(&Value::Null), "items": cut})).await?; if let Some(bad) = status_bad(&r, "updated_items") { return Err(bad) } }
-                        if !gone.is_empty() { self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&Value::Null), "item_ids": gone})).await?; } }
+                    cut.retain(|c| !gone.contains(&c["id"]));
                 }
+                let trimmed = gone.len() + cut.len();
+                self.vacated.clear();
                 // a new track that ends part way along another of its net: that one is broken there, as KiCad's own router breaks a track at a
                 // junction (an end on the middle of a track is a dangling end to KiCad's check)
                 let mut broken: Vec<Value> = vec![];
                 if !items.is_empty() {
                     let pt = |v: &Value| kr::P(mm(&v["x_nm"]), mm(&v["y_nm"])); let is_track = |i: &Value| i["@type"].as_str().is_some_and(|t| t.ends_with(".Track"));
                     let ends: Vec<(kr::P, String, String)> = items.iter().filter(|i| is_track(i)).flat_map(|i| [(pt(&i["start"]), i["net"]["name"].as_str().unwrap_or("").to_string(), i["layer"].as_str().unwrap_or("").to_string()), (pt(&i["end"]), i["net"]["name"].as_str().unwrap_or("").to_string(), i["layer"].as_str().unwrap_or("").to_string())]).collect();
-                    let mut lines: Vec<(Value, bool)> = self.items("track").await?.into_iter().map(|(r, _)| (r, true)).filter(|(r, _)| ends.iter().any(|e| r["net"]["name"] == e.1.as_str())).collect();
+                    let mut lines: Vec<(Value, bool)> = self.items("track").await?.into_iter().map(|(r, _)| (r, true)).filter(|(r, _)| !rip.iter().any(|n| r["net"]["name"] == n.as_str()) && !gone.contains(&r["id"]) && ends.iter().any(|e| r["net"]["name"] == e.1.as_str()))
+                        .map(|(r, old)| (cut.iter().find(|v| v["id"] == r["id"]).cloned().unwrap_or(r), old)).collect();
                     lines.extend(items.iter().filter(|i| is_track(i)).cloned().map(|i| (i, false)));
                     let mut k = 0; let mut extra: Vec<Value> = vec![]; let mut changed: Vec<usize> = vec![];
                     while k < lines.len() { let (a, z) = (pt(&lines[k].0["start"]), pt(&lines[k].0["end"]));
@@ -2135,13 +2486,30 @@ impl Run<'_> {
                     let n_new = items.iter().filter(|i| is_track(i)).count(); let old_n = lines.len() - n_new - extra.len();
                     let mut fresh: Vec<Value> = lines[old_n..old_n + n_new].iter().map(|l| l.0.clone()).collect(); fresh.extend(extra); fresh.extend(items.iter().filter(|i| !is_track(i)).cloned()); items = fresh;
                 }
-                if !items.is_empty() { self.begin().await?; self.refill_all = true;
-                    if !broken.is_empty() { let r = self.c.call(&format!("{C}UpdateItems"), json!({"header": self.header(&Value::Null), "items": broken})).await?; if let Some(bad) = status_bad(&r, "updated_items") { return Err(bad) } }
-                    let r = self.c.call(&format!("{C}CreateItems"), json!({"header": self.header(&Value::Null), "items": items})).await?; if let Some(bad) = status_bad(&r, "created_items") { return Err(bad) } }
+                // All writes share one commit. A split of a trimmed track supersedes its trim.
+                let deferred = self.deferred;
+                self.route_delete(&plan.ids).await?;
+                self.route_delete(&gone).await?;
+                cut.retain(|v| !broken.iter().any(|t| t["id"] == v["id"]));
+                broken.extend(cut);
+                if !broken.is_empty() {
+                    self.begin().await?; self.refill_all = true;
+                    let r = self.c.call(&format!("{C}UpdateItems"), json!({"header": self.header(&Value::Null), "items": broken})).await?;
+                    route::check_items(&r, "updated_items", broken.len())?;
+                    self.deferred += r["updated_items"].as_array().into_iter().flatten().filter(|i| i["status"]["code"] == "ISC_DEFERRED").count();
+                }
+                if !items.is_empty() {
+                    self.begin().await?; self.refill_all = true;
+                    let r = self.c.call(&format!("{C}CreateItems"), json!({"header": self.header(&Value::Null), "items": items})).await?;
+                    route::check_items(&r, "created_items", items.len())?;
+                    if !failed.is_empty() { route::partial_ids(&mut failed, &items, &r) }
+                }
                 // nets that were already whole are counted, not listed
                 let whole = routed.iter().filter(|r| r["length"] == 0.0).count(); routed.retain(|r| r["length"] != 0.0);
                 let routed_total = routed.len();
                 let mut out = if routed_total > CAP_ITEMS { routed.truncate(CAP_ITEMS); json!({"routed": routed, "routed_total": routed_total, "routed_truncated": routed_total - CAP_ITEMS}) } else { json!({"routed": routed}) };
+                if atomic { out["atomic"] = json!(true); out["applied"] = json!(true); }
+                if self.deferred > deferred { out["deferred"] = json!(self.deferred - deferred); }
                 if ripped > 0 { out["ripped_up"] = json!(ripped) }
                 if !crossing.is_empty() {
                     let ct = crossing.len();
@@ -2155,6 +2523,49 @@ impl Run<'_> {
                 }
                 if budgeted { out["budgeted"] = json!(true); if !unrouted.is_empty() { out["unrouted"] = json!(unrouted); out["note"] = json!("the time budget ran out: the nets in `unrouted` were not routed; the copper routed is kept and saved. Send the same op again for those nets (ripup: false keeps what is there).") } }
                 Ok(out)
+            }
+            // Check.kedit: a dry run of planned copper against the board's own numbers (kroute::check_item): what it would violate,
+            // before a track is created. Nothing is written, and KiCad's own DRC stays the judge of what the model does not know.
+            "check" => {
+                if !self.board { return Err("check checks a board's clearances: give a .kicad_pcb".into()) }
+                use super::kroute as kr;
+                let c = &op["check"];
+                let (board, classes) = self.model().await?;
+                let tracks = c["tracks"].as_array().cloned().unwrap_or_default();
+                let vias = c["vias"].as_array().cloned().unwrap_or_default();
+                if tracks.is_empty() && vias.is_empty() { return Err("check takes tracks: [{a: [x, y], b: [x, y], width, net, layer}] and/or vias: [{at: [x, y], size, drill, net}] in millimetres".into()) }
+                let num = |v: f64| (v * 1000.0).round() / 1000.0;
+                let viol = |vs: &[kr::Viol]| json!(vs.iter().map(|v| json!({"against": v.against, "need": num(v.need), "actual": num(v.actual), "at": [num(v.at.0), num(v.at.1)]})).collect::<Vec<_>>());
+                let mut rows = vec![];
+                for (i, t) in tracks.iter().enumerate() {
+                    let (ax, ay) = pair(&t["a"]).ok_or(format!("check's track {}: a is [x, y] in mm", i + 1))?;
+                    let (bx, by) = pair(&t["b"]).ok_or(format!("check's track {}: b is [x, y] in mm", i + 1))?;
+                    let net = t["net"].as_str().unwrap_or("").to_string();
+                    let lname = t["layer"].as_str().unwrap_or("");
+                    let li = board.layer(lname).ok_or(format!("check's track {}: layer `{}` is none of this board's copper layers ({})", i + 1, lname, board.layers.join(", ")))?;
+                    let width = t["width"].as_f64().filter(|w| *w > 0.0).unwrap_or_else(|| mm(&classes[&net]["board"]["track_width"]["value_nm"]));
+                    if width <= 0.0 { return Err(format!("check's track {}: no track width for `{net}` (its net class says none): give width", i + 1)) }
+                    let shape = kr::Shape::Capsule(kr::P(ax, ay), kr::P(bx, by), width / 2.0);
+                    let vs = kr::check_item(&board, &shape, 1 << li, &net, kr::Kind::Track, 0.0);
+                    let mut o = json!({"check": i + 1, "what": "track", "net": net, "layer": lname, "width": num(width), "clearance": num(board.net_clearance(&net)), "ok": vs.is_empty()});
+                    if net.is_empty() { o["note"] = json!("no net: the board's minimum clearance kept") }
+                    if !vs.is_empty() { o["violations"] = viol(&vs) }
+                    rows.push(o);
+                }
+                for (i, v) in vias.iter().enumerate() {
+                    let (x, y) = pair(&v["at"]).ok_or(format!("check's via {}: at is [x, y] in mm", i + 1))?;
+                    let size = v["size"].as_f64().filter(|s| *s > 0.0).ok_or(format!("check's via {}: size is its pad's diameter in mm", i + 1))?;
+                    let drill = v["drill"].as_f64().unwrap_or(0.0);
+                    let net = v["net"].as_str().unwrap_or("").to_string();
+                    let layers = match v["layers"].as_array() { Some(ls) => ls.iter().filter_map(|l| l.as_str().and_then(|l| board.layer(l))).fold(0u64, |m, i| m | 1 << i), None => (1u64 << board.layers.len()) - 1 };
+                    let shape = kr::Shape::Circle(kr::P(x, y), size / 2.0);
+                    let vs = kr::check_item(&board, &shape, layers, &net, kr::Kind::Via, drill);
+                    let mut o = json!({"check": i + 1, "what": "via", "net": net, "at": [num(x), num(y)], "size": num(size), "clearance": num(board.net_clearance(&net)), "ok": vs.is_empty()});
+                    if net.is_empty() { o["note"] = json!("no net: the board's minimum clearance kept") }
+                    if !vs.is_empty() { o["violations"] = viol(&vs) }
+                    rows.push(o);
+                }
+                Ok(json!({"checks": rows}))
             }
             "place" => {
                 use super::kroute as kr;
@@ -2171,7 +2582,7 @@ impl Run<'_> {
                     let trot = fp(tref)?["orientation"]["value_degrees"].as_f64().unwrap_or(0.0);
                     let mine: Vec<&kr::Item> = board.items.iter().filter(|i| i.kind == kr::Kind::Pad && i.of.0 == r).collect();
                     let pad = match op["pad"].as_str() { Some(p) => p.to_string(), None => mine.iter().find(|i| !t.net.is_empty() && i.net == t.net).map(|i| i.of.1.clone()).ok_or(format!("{r} has no pad on {target}'s net `{}`: say which with pad", t.net))? };
-                    if mine.iter().any(|i| i.layers & t.layers == 0) { return Err(format!("{r} is not on {target}'s side of the board: flip it first (ipc FlipItems)")) }
+                    if mine.iter().any(|i| i.layers & t.layers == 0) { return Err(format!("{r} is not on {target}'s side of the board: flip it first with the flip op")) }
                     let turns: Vec<f64> = (0..4).map(|k| norm(trot + 90.0 * k as f64 - rot)).collect();
                     let (by, turn, d) = kr::place(&board, &r, &pad, at, t.shape.anchor(at), within, &turns)?;
                     for it in board.items.iter_mut().filter(|i| i.kind == kr::Kind::Pad && i.of.0 == r) { it.shape = it.shape.moved(at, turn, by) }
@@ -2197,22 +2608,9 @@ impl Run<'_> {
             "refill" => { self.wrote = true; self.end("CMA_COMMIT", "").await?; let zs = match &op["refill"] { Value::Array(a) => a.iter().map(|i| json!({"value": i})).collect(), _ => vec![] };
                 self.c.call(&format!("{B}RefillZones"), json!({"board": self.doc, "zones": zs})).await?; Ok(json!({"refilled": true})) }
             "reload_library" => {
-                let (ty, msg) = reload_library_msg(&op["reload_library"], self.board)?;
-                let r = brief(self.c.call(&ty, msg.clone()).await?);
                 self.lib_kicked = false;
                 self.templates.clear();
-                let mut out = if ty.ends_with("LoadAllLibraries") {
-                    json!({"reloaded": "all"})
-                } else {
-                    let mut o = json!({"reloaded": msg.get("nickname").cloned().unwrap_or(json!("all")), "type": msg["type"], "scope": msg["scope"]});
-                    if let Some(m) = r.as_object() { for (k, v) in m { o[k.as_str()] = v.clone(); } }
-                    o
-                };
-                if ty.ends_with("LoadAllLibraries") {
-                    if let Some(t) = msg.get("type") { out["type"] = t.clone(); }
-                    if let Some(m) = r.as_object() { for (k, v) in m { out[k.as_str()] = v.clone(); } }
-                }
-                Ok(out)
+                reload::execute(self.c, &op["reload_library"], self.board).await
             }
             "import_netlist" => {
                 if !self.board { return Err("import_netlist is for a board (.kicad_pcb)".into()) }
@@ -2262,21 +2660,99 @@ impl Run<'_> {
             }
             "place_footprint" => {
                 if !self.board { return Err("place_footprint is for a board (.kicad_pcb)".into()) }
-                let list = match &op["place_footprint"] { Value::Array(a) => a.clone(), o => vec![o.clone()] };
-                if list.is_empty() { return Err("place_footprint needs at least one footprint entry".into()) }
+                let (entries, any_post) = batch::prepare_place_footprint_batch(&op["place_footprint"], self.header(&Value::Null))?;
+                // If an earlier op left an open commit and this op needs a post-placement UpdateItems
+                // commit boundary, settle earlier ops first so `split_state` stays exact on failure.
+                if any_post { self.settle(i).await?; }
                 self.begin().await?;
-                let mut placed_rows = vec![];
-                for entry in &list {
-                    let (msg, post) = place_footprint_msg(entry, self.header(&Value::Null))?;
-                    let lib = format!("{}:{}", msg["lib_id"]["library_nickname"].as_str().unwrap_or(""), msg["lib_id"]["entry_name"].as_str().unwrap_or(""));
-                    let mut item = self.place_from_library(&format!("{B}PlaceFootprintFromLibrary"), msg).await.map_err(|e| format!("footprint {lib}: {e}"))?;
-                    if !post.is_empty() {
-                        let body = apply("footprint", &mut item, &Value::Object(post.clone()))?;
+                let mut staged: Vec<(Value, Map<String, Value>, bool)> = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let mut item = self.place_from_library(&format!("{B}PlaceFootprintFromLibrary"), entry.msg).await.map_err(|e| format!("footprint {}: {e}", entry.lib))?;
+                    let body = if !entry.post.is_empty() {
+                        apply("footprint", &mut item, &Value::Object(entry.post.clone()))?
+                    } else {
+                        false
+                    };
+                    staged.push((item, entry.post, body));
+                }
+                // KiCad's `PlaceFootprintFromLibrary` stages new footprints inside `BOARD_COMMIT` without
+                // inserting them into `board()` until `EndCommit(CMA_COMMIT)`. Calling `UpdateItems`
+                // before that commit ends fails with `ISC_NONEXISTENT` (`board()->ResolveItem`).
+                if any_post {
+                    let m = self.message.clone();
+                    let placed_ids: Vec<Value> = staged.iter().map(|(it, _, _)| it["id"].clone()).collect();
+                    let placed_id_strs: Vec<String> = placed_ids
+                        .iter()
+                        .filter_map(|id| id["value"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect();
+                    if let Err(ce) = self.end("CMA_COMMIT", &m).await {
+                        self.ambiguous_retained = placed_id_strs;
+                        return Err(format!(
+                            "commit of staged footprint placement failed ({ce}); placed footprint(s) [{}] may remain on the board — inspect the board before retrying",
+                            self.ambiguous_retained.join(", ")
+                        ));
+                    }
+                    self.cache.clear();
+                    let mut updated = Ok(());
+                    for (item, post, body) in &staged {
+                        if post.is_empty() { continue }
                         if self.field_fixes && post.keys().all(|k| matches!(k.as_str(), "value" | "ref")) {
                             self.only = post.keys().map(|k| if k == "value" { "value_field" } else { "reference_field" }).collect();
                         }
-                        self.update("footprint", vec![(item.clone(), Value::Null, body)]).await?;
+                        if let Err(e) = self.update("footprint", vec![(item.clone(), Value::Null, *body)]).await {
+                            updated = Err(e);
+                            break;
+                        }
                     }
+                    if let Err(e) = updated {
+                        let mut rb_errors: Vec<String> = vec![];
+                        let mut retained: Vec<String> = placed_id_strs.clone();
+                        if let Err(de) = self.end("CMA_DROP", "").await {
+                            rb_errors.push(format!("drop failed: {de}"));
+                        }
+                        if !placed_ids.is_empty() {
+                            match self.begin().await {
+                                Err(be) => rb_errors.push(format!("rollback BeginCommit failed: {be}")),
+                                Ok(()) => match self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&Value::Null), "item_ids": placed_ids})).await {
+                                    Err(de) => {
+                                        rb_errors.push(format!("rollback DeleteItems failed: {de}"));
+                                        let _ = self.end("CMA_DROP", "").await;
+                                    }
+                                    Ok(dr) => {
+                                        let rep = batch::check_rollback_delete(&dr, &placed_id_strs);
+                                        rb_errors.extend(rep.errors);
+                                        if let Err(ce) = self.end("CMA_COMMIT", &m).await {
+                                            rb_errors.push(format!("rollback EndCommit failed: {ce}"));
+                                        } else {
+                                            retained = rep.retained_or_uncertain;
+                                        }
+                                        self.cache.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if !rb_errors.is_empty() || !retained.is_empty() {
+                            self.ambiguous_retained = if retained.is_empty() { placed_id_strs } else { retained };
+                            return Err(format!(
+                                "{e}; rollback of placed footprint(s) [{}] was incomplete ({}) — inspect the board before retrying",
+                                self.ambiguous_retained.join(", "),
+                                rb_errors.join("; ")
+                            ));
+                        }
+                        return Err(e);
+                    }
+                    if let Err(ce) = self.end("CMA_COMMIT", &m).await {
+                        self.ambiguous_retained = placed_id_strs;
+                        return Err(format!(
+                            "commit of footprint field updates failed ({ce}); placed footprint(s) [{}] remain on the board — inspect the board before retrying",
+                            self.ambiguous_retained.join(", ")
+                        ));
+                    }
+                    self.split_state = batch::SplitState::ThroughOp(i + 1);
+                    self.cache.clear();
+                }
+                let mut placed_rows = Vec::with_capacity(staged.len());
+                for (item, post, _) in staged {
                     let mut r = row("footprint", &item, post.contains_key("fields"));
                     if let Some(rf) = r["ref"].as_str().filter(|s| !s.is_empty()) { self.added.push(rf.to_string()); }
                     let pads: Vec<Value> = pad_rows(&item).into_iter().map(|mut p| { if let Some(o) = p.as_object_mut() { o.remove("id"); o.remove("pin"); } p }).collect();
@@ -2347,37 +2823,72 @@ pub async fn run_with_timeouts(
     timeouts: Timeouts,
     spill_dir: Option<&std::path::Path>,
 ) -> Result<Value, String> {
-    let ops = match &a["ops"] { Value::Array(o) if !o.is_empty() => o.clone(), _ => return Err(format!("ops is a list of edits: {ALL_OPS}")) };
-    if let Some((i, _)) = ops.iter().enumerate().find(|(_, o)| verb(o).is_empty()) { return Err(format!("op {}: an op is one of {ALL_OPS}", i + 1)) }
-    // Keep the outer MCP deadline intact. Unspent work time rolls forward, but
-    // neither routing nor a slow refill can consume the last save window.
-    let finish = std::time::Instant::now() + timeouts.total;
-    let reserve = finalization_reserve(timeouts.total, path, &a["ops"]);
-    let deadline = finish - reserve;
+    run_with_timeouts_err(c, path, a, timeouts, spill_dir)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// [`run_with_timeouts`] returning a structured [`batch::RunError`] so callers (e.g. `tool_kicad_edit`)
+/// can expose `committed_through` and resumable `dropped_ops` on partial-commit failures.
+pub async fn run_with_timeouts_err(
+    c: &dyn Call,
+    path: &str,
+    a: &Value,
+    timeouts: Timeouts,
+    spill_dir: Option<&std::path::Path>,
+) -> Result<Value, batch::RunError> {
+    let ops = match &a["ops"] {
+        Value::Array(o) if !o.is_empty() => o.clone(),
+        _ => return Err(batch::RunError::plain(format!("ops is a list of edits: {ALL_OPS}"))),
+    };
+    let board = if path.ends_with(".kicad_pcb") {
+        true
+    } else if path.ends_with(".kicad_sch") {
+        false
+    } else {
+        return Err(batch::RunError::plain(
+            "path is the board (.kicad_pcb) or the schematic (.kicad_sch) to edit".into(),
+        ));
+    };
+    batch::validate_ops(&ops, board, path).map_err(batch::RunError::plain)?;
+    let started = std::time::Instant::now();
+    let deadline = started + timeouts.total;
+    let want_timings = timing_log_enabled(a);
+    let mut route_ms: u64 = 0;
     static NEXT_EDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let edit_id = if std::env::var("BACKPLANE_KICAD_TIMINGS").as_deref() == Ok("1") {
         NEXT_EDIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     } else { 0 };
-    let patient = Patient { edit_id, c, step: timeouts.busy_step, wait: timeouts.busy_wait, ipc: timeouts.ipc, heavy: timeouts.heavy, save: timeouts.save, total: timeouts.total, deadline };
-    let commit = Patient { deadline: finish - reserve * 5 / 6, ..patient.clone() };
-    let refill = Patient { deadline: finish - reserve / 3, ..patient.clone() };
-    let save = Patient { deadline: finish, ..patient.clone() };
+    let patient = Patient {
+        edit_id,
+        c,
+        step: timeouts.busy_step,
+        wait: timeouts.busy_wait,
+        ipc: timeouts.ipc,
+        heavy: timeouts.heavy,
+        save: timeouts.save,
+        total: timeouts.total,
+        deadline,
+        post_commit: std::sync::atomic::AtomicBool::new(false),
+    };
     let c: &dyn Call = &patient;
     // If every op is `close`, avoid opening a document that is already closed.
     let doc = if ops.iter().all(|o| verb(o) == "close") {
-        let ty = if path.ends_with(".kicad_pcb") { "DOCTYPE_PCB" } else if path.ends_with(".kicad_sch") { "DOCTYPE_SCHEMATIC" } else { return Err("path is the board (.kicad_pcb) or the schematic (.kicad_sch) to edit".into()) };
-        match c.call(&format!("{C}GetOpenDocuments"), json!({"type": ty})).await.ok().and_then(|r| r["documents"].get(0).cloned()) {
+        let ty = if board { "DOCTYPE_PCB" } else { "DOCTYPE_SCHEMATIC" };
+        match c.call(&format!("{C}GetOpenDocuments"), json!({"type": ty})).await.ok().and_then(|r| r["documents"].as_array().and_then(|docs| crate::agents::design::match_open_document(docs, path, ty))) {
             Some(d) => d,
             None => return Ok(json!({"results": ops.iter().map(|_| json!({"closed": path, "already_closed": true})).collect::<Vec<_>>()})),
         }
     } else {
-        Run::open(c, path).await.map_err(|e| if e.contains("timed out") { format!("document open: {e}") } else { e })?
+        Run::open(c, path)
+            .await
+            .map_err(|e| batch::RunError::plain(if ipc_timed_out(&e) { format!("document open: {e}") } else { e }))?
     };
-    let mut r = Run { edit_id, c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board: path.ends_with(".kicad_pcb"), closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
-        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split: 0, templates: Default::default(), timeouts: timeouts.clone(), deadline,
-        dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![], split_incl: false };
+    let mut r = Run { edit_id, c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board, closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
+        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline,
+        dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![] };
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
-    let will_save = writes(&a["ops"]) && ops.iter().any(|o| !matches!(verb(o), "find" | "reload_library" | "revert" | "close" | ""));
+    let will_save = writes(&a["ops"]) && ops.iter().any(|o| !matches!(verb(o), "find" | "reload_library" | "lib_inspect" | "lib_search" | "revert" | "close" | ""));
     let checking = will_save && a["save"].as_bool().unwrap_or(true) && a["check"].as_bool().unwrap_or(true);
     let mut check_before_note: Option<String> = None;
     let before = if checking {
@@ -2400,88 +2911,176 @@ pub async fn run_with_timeouts(
         Value::Null
     };
 
+    let ops_started = std::time::Instant::now();
     let mut results = vec![];
     for (i, op) in ops.iter().enumerate() {
-        let op_started = std::time::Instant::now();
-        let step_res = if op_started >= deadline {
+        let is_route = verb(op) == "route";
+        let op_t0 = std::time::Instant::now();
+        let step_res = if std::time::Instant::now() >= deadline {
             Err(format!("kicad_edit timed out after {}", fmt_dur(timeouts.total)))
         } else {
             r.op(i, op).await
         };
-        record_duration(edit_id, "operation", verb(op), op_started, if step_res.is_ok() { "ok" } else { "error" });
+        if is_route { route_ms += op_t0.elapsed().as_millis() as u64; }
+        record_duration(edit_id, "operation", verb(op), op_t0, if step_res.is_ok() { "ok" } else { "error" });
         match step_res {
             Ok(v) => results.push(v),
             Err(e) => {
-                r.c = &save;
                 let _ = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
-                let ran: Vec<&str> = ops[..i].iter().map(verb).filter(|v| matches!(*v, "netclass" | "rule" | "refill" | "reload_library" | "import_netlist" | "page_settings" | "title_block" | "revert" | "close" | "ipc")).collect();
-                let ran = if ran.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran.join(", ")) };
+                let ran_vec: Vec<String> = ops[..i]
+                    .iter()
+                    .map(verb)
+                    .filter(|v| batch::is_nontransactional_verb(v))
+                    .map(str::to_string)
+                    .collect();
+                let ran = if ran_vec.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran_vec.join(", ")) };
+                let retained_ids = std::mem::take(&mut r.ambiguous_retained);
+                let replay_unsafe = !retained_ids.is_empty();
                 // an op that needed the changes so far in the document (a find, a delete or set of what this call added, a symbol's placement)
                 // ended that commit: what came before it stays, and is saved so the file and the document agree
-                if r.split > 0 && !r.closed {
-                    let at = format!("op {} ({})", r.split, verb(&ops[r.split - 1]));
-                    // (new sheets end the commit after themselves: they are kept with what came before them)
-                    if r.split_incl {
-                        let kept = format!("The new sheets of {at} and the changes before them");
-                        if !a["save"].as_bool().unwrap_or(true) { return Err(format!("op {} ({}): {e}. {kept} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. Do not add those sheets again.", i + 1, verb(op))) }
-                        let saved = match r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc})).await { Ok(s) if s["not_saved"].is_string() => format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")), Ok(_) => "committed and are saved".to_string(), Err(se) => format!("committed in KiCad but the save failed ({se}): they are not on disk") };
-                        return Err(format!("op {} ({}): {e}. {kept} were already {saved}; what else {at} adds and the later ops were dropped{ran}. Do not add those sheets again: send the rest, with sheet: \"name\" for what goes in one.", i + 1, verb(op)));
-                    }
-                    if !a["save"].as_bool().unwrap_or(true) { return Err(format!("op {} ({}): {e}. The changes before {at} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}.", i + 1, verb(op))) }
-                    let saved = match tokio::time::timeout(timeouts.save, r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc}))).await {
-                        Ok(Ok(s)) if s["not_saved"].is_string() => format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")),
-                        Ok(Ok(_)) => "committed and are saved".to_string(),
-                        Ok(Err(se)) => format!("committed in KiCad but the save failed ({se}): they are not on disk"),
-                        Err(_) => format!("committed in KiCad but the save timed out after {}: they may not be on disk", fmt_dur(timeouts.save)),
+                if r.split_state != batch::SplitState::None && !r.closed {
+                    let want_save = a["save"].as_bool().unwrap_or(true);
+                    let (saved_text, saved_ok) = if !want_save {
+                        (String::new(), Some(false))
+                    } else {
+                        match tokio::time::timeout(timeouts.save, r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc}))).await {
+                            Ok(Ok(s)) if s["not_saved"].is_string() => (format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")), Some(true)),
+                            Ok(Ok(_)) => ("committed and are saved".to_string(), Some(true)),
+                            Ok(Err(se)) => (format!("committed in KiCad but the save failed ({se}): they are not on disk"), Some(false)),
+                            Err(_) => (format!("committed in KiCad but the save timed out after {}: they may not be on disk", fmt_dur(timeouts.save)), Some(false)),
+                        }
                     };
-                    return Err(format!("op {} ({}): {e}. The changes before {at} were already {saved}; {at}'s own and the later ones were dropped{ran}.", i + 1, verb(op)));
+                    let mut report = batch::build_split_report(&ops, i, r.split_state, saved_ok, ran_vec);
+                    if let Some(ref mut rep) = report {
+                        if replay_unsafe {
+                            rep.replay_unsafe = true;
+                            rep.retained_ids = retained_ids.clone();
+                        }
+                    }
+                    let ct = report.as_ref().map(|rep| rep.committed_through).unwrap_or(0);
+                    let message = if replay_unsafe {
+                        let prior = if !want_save {
+                            "committed in KiCad (not saved: save is false)".to_string()
+                        } else {
+                            saved_text.clone()
+                        };
+                        format!(
+                            "op {} ({}): {e}. Earlier changes through op {ct} were already {prior}; state of op {} ({}) is uncertain (retained_ids: [{}]) — inspect the document before retrying{ran}. [committed_through: {ct}]",
+                            i + 1,
+                            verb(op),
+                            i + 1,
+                            verb(op),
+                            retained_ids.join(", ")
+                        )
+                    } else {
+                        match r.split_state {
+                            batch::SplitState::SheetsInOp { op: split, .. } => {
+                                let at = format!("op {split} ({})", verb(&ops[split - 1]));
+                                let kept = format!("The new sheets of {at} and the changes before them");
+                                if !want_save {
+                                    format!("op {} ({}): {e}. {kept} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. Do not add those sheets again. [committed_through: {ct}]", i + 1, verb(op))
+                                } else {
+                                    format!("op {} ({}): {e}. {kept} were already {saved_text}; what else {at} adds and the later ops were dropped{ran}. Do not add those sheets again: send the rest, with sheet: \"name\" for what goes in one. [committed_through: {ct}]", i + 1, verb(op))
+                                }
+                            }
+                            batch::SplitState::ThroughOp(split) => {
+                                let at = format!("op {split} ({})", verb(&ops[split - 1]));
+                                if !want_save {
+                                    format!("op {} ({}): {e}. The changes through {at} were already committed in KiCad (not saved: save is false); the later ops were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
+                                } else {
+                                    format!("op {} ({}): {e}. The changes through {at} were already {saved_text}; the later ops were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
+                                }
+                            }
+                            batch::SplitState::BeforeOp(split) => {
+                                let at = format!("op {split} ({})", verb(&ops[split - 1]));
+                                if !want_save {
+                                    format!("op {} ({}): {e}. The changes before {at} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
+                                } else {
+                                    format!("op {} ({}): {e}. The changes before {at} were already {saved_text}; {at}'s own and the later ones were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
+                                }
+                            }
+                            batch::SplitState::None => unreachable!(),
+                        }
+                    };
+                    let kept_results = results.into_iter().take(ct).collect();
+                    return Err(batch::RunError {
+                        message,
+                        split: report,
+                        partial_results: kept_results,
+                        retained_ids,
+                        replay_unsafe,
+                    });
                 }
-                return Err(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped{ran}.", i + 1, verb(op)));
+                if replay_unsafe {
+                    return Err(batch::RunError::ambiguous(
+                        format!("op {} ({}): {e}{ran}.", i + 1, verb(op)),
+                        retained_ids,
+                    ));
+                }
+                return Err(batch::RunError::plain(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped{ran}.", i + 1, verb(op))));
             }
         }
     }
     if r.closed {
         return Ok(json!({"results": results}));
     }
-    let deadline = finish;
-    r.c = &commit;
+    let ops_ms = ops_started.elapsed().as_millis() as u64;
+    let commit_t0 = std::time::Instant::now();
     let message = r.message.clone();
-    let pending_commit = r.commit.is_some();
-    r.end("CMA_COMMIT", &message).await.map_err(|e|
-        format!("commit: {e}. Commit outcome unconfirmed. No save attempted. Inspect the live document before retrying."))?;
-    r.c = &refill;
+    r.end("CMA_COMMIT", &message).await.map_err(|e| {
+        batch::RunError::plain(if ipc_timed_out(&e) && !e.contains("request not sent") {
+            format!("commit timed out ({e}): KiCad may have already applied these edits in the open editor, and saving has not been confirmed — inspect the document before retrying")
+        } else {
+            e
+        })
+    })?;
+    patient.post_commit.store(true, std::sync::atomic::Ordering::Relaxed);
+    let commit_ms = commit_t0.elapsed().as_millis() as u64;
+    let refill_t0 = std::time::Instant::now();
+    let refill: Result<(), String> = async {
+        if r.refill_all {
+            r.refill.clear();
+            r.refill_every_zone().await?;
+        }
+        if !r.refill.is_empty() {
+            let zs = std::mem::take(&mut r.refill);
+            r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await?;
+        }
+        Ok(())
+    }.await;
+    let refill_ms = refill_t0.elapsed().as_millis() as u64;
     let mut out = json!({"results": results});
-    let refill_result = if r.refill_all {
-        r.refill.clear();
-        r.refill_every_zone().await
-    } else if !r.refill.is_empty() {
-        let zs = std::mem::take(&mut r.refill);
-        r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await.map(|_| ())
-    } else { Ok(()) };
-    if let Err(e) = refill_result {
-        if !r.wrote { return Err(format!("zone refill: {e}")) }
-        // Never race a possibly still-running refill with SaveDocument.
-        out["committed"] = json!(pending_commit || r.split > 0);
-        out["refill_status"] = json!("unconfirmed");
-        out["save_status"] = json!("not_attempted");
+    if let Err(e) = refill {
+        let refill_err = format!("zone refill: {e}");
+        if want_timings {
+            out["timings_ms"] = json!({"ops": ops_ms, "route": route_ms, "commit": commit_ms, "refill": refill_ms, "save": 0, "total": started.elapsed().as_millis() as u64});
+        }
+        out["committed"] = json!(true);
+        if ipc_timed_out(&e) { out["refill_timed_out"] = json!(true); }
+        out["refill_error"] = json!(refill_err.clone());
         out["saved"] = json!(false);
-        out["not_saved"] = json!(format!("Zone refill: {e}. Changes were applied in KiCad. Do not replay the edits. Verify the live board and refill before saving."));
+        out["not_saved"] = json!(format!("{refill_err}. The edit is already committed in the open editor, but saving has not been confirmed — do not send this call again. Send {{refill: []}} alone to refill and save."));
         cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
-        return Ok(out)
+        return Ok(out);
     }
-    r.c = &save;
+    let mut save_ms: u64 = 0;
     let mut saved_texts: Option<Vec<String>> = None;
     if r.wrote && a["save"].as_bool().unwrap_or(true) {
+        let save_t0 = std::time::Instant::now();
         // the edit is committed (and its zones refilled) before the save: a refused or failed save is said with it, never as the call's
         // error, which reads as "nothing happened" and has the agent make every change a second time (#1169)
         let s = match r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc})).await {
-            Ok(s) => s,
+            Ok(s) => { save_ms = save_t0.elapsed().as_millis() as u64; s },
             Err(e) => {
-                out["committed"] = json!(pending_commit || r.split > 0);
-                out["save_status"] = json!("unconfirmed");
-                out["saved"] = json!(false); out["not_saved"] = json!(format!("{e} Save unconfirmed. Check the file and live editor. The edit itself is made in the open editor: do not send this call again."));
+                save_ms = save_t0.elapsed().as_millis() as u64;
+                out["saved"] = json!(false);
+                out["not_saved"] = json!(format!("{e} The edit itself is made in the open editor: do not send this call again."));
+                if want_timings {
+                    out["timings_ms"] = json!({"ops": ops_ms, "route": route_ms, "commit": commit_ms, "refill": refill_ms, "save": save_ms, "total": started.elapsed().as_millis() as u64});
+                }
                 cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
-                return Ok(out) }
+                return Ok(out)
+            }
         };
         // the save gate's word (nothing to write; only KiCad's own load change) is not a save; a save says what else it wrote
         if s["not_saved"].is_string() { out["saved"] = json!(false); out["not_saved"] = s["not_saved"].clone() } else { out["saved"] = json!(path) }
@@ -2490,7 +3089,7 @@ pub async fn run_with_timeouts(
         // what was set on symbols is read back from the saved sheet files, never taken on the API's word (a sub-sheet's symbol most of all)
         if r.deferred == 0 { if let Some(ref texts) = saved_texts {
             let wrong: Vec<String> = r.expect.iter().filter(|(rf, n, v)| !file_prop(texts, rf, n, v)).map(|(rf, n, _)| format!("{rf} {n}")).collect();
-            if !wrong.is_empty() { return Err(format!("saved, but the schematic's files do not show: {}. KiCad did not take those; read them with find and set them again.", wrong.join(", "))) }
+            if !wrong.is_empty() { return Err(batch::RunError::plain(format!("saved, but the schematic's files do not show: {}. KiCad did not take those; read them with find and set them again.", wrong.join(", ")))) }
         } }
         // the parts this call added, with the net each pin is now on (the saved schematic's own netlist)
         if out["saved"].is_string() && !r.board && !r.added.is_empty() {
@@ -2563,6 +3162,14 @@ pub async fn run_with_timeouts(
         if let Some(lint) = merge_schematic_lint(quality, stats.as_ref(), geom.as_ref()) {
             out["schematic_lint"] = lint;
         }
+    }
+    if want_timings {
+        let total_ms = started.elapsed().as_millis() as u64;
+        out["timings_ms"] = json!({"ops": ops_ms, "route": route_ms, "commit": commit_ms, "refill": refill_ms, "save": save_ms, "total": total_ms});
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("kicad_edit timings ({path}): ops={ops_ms}ms route={route_ms}ms commit={commit_ms}ms refill={refill_ms}ms save={save_ms}ms total={total_ms}ms\n"),
+        );
     }
     cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
     Ok(out)
@@ -2786,12 +3393,18 @@ mod tests {
                 "OpenDocument" => { *self.open.lock().unwrap() = true; json!({"document": {"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}}) }
                 "GetItems" => match msg["types"][0].as_str().unwrap_or("") {
                     "KOT_PCB_FOOTPRINT" => json!({"items": [fp("R1", "10k", 1000000, 2000000), fp("R2", "10k", 3000000, 2000000), fp("C1", "1u", 5000000, 5000000)]}),
+                    "KOT_PCB_SHAPE" => json!({"items":[{"@type":format!("{BT}BoardGraphicShape"),"id":{"value":"edge1"},"layer":"BL_Edge_Cuts","shape":{"segment":{"start":{},"end":to_xy(10.,0.)}}}]}),
                     "KOT_PCB_TRACE" => json!({"items": [{"id": {"value": "t1"}, "start": {"x_nm": "146200000", "y_nm": "112400000"}, "end": {"x_nm": "153800000", "y_nm": "112400000"}, "width": {"value_nm": "200000"}, "layer": "BL_F_Cu", "net": {"name": "GND"}}]}),
                     "KOT_SCH_SYMBOL" => json!({"items": [{"id": {"value": "s1"}, "path": {"path": [{"value": "root"}, {"value": "sub"}], "path_human_readable": "/sub/"}, "position": {}, "reference_field": {"text": {"text": "R1"}}, "value_field": {"text": {"text": "10K"}}}]}),
                     "KOT_PCB_ZONE" => self.zones.clone().unwrap_or_else(|| json!({"items": [{"id": {"value": "z1"}, "copper_settings": {"net": {"name": "+1V8"}}, "filled_polygons": [1, 2]}]})),
                     _ => json!({"items": []}),
                 },
                 "BeginCommit" => json!({"id": {"value": "commit-1"}}),
+                "FlipItems" => json!({"status": "IRS_OK", "flipped_items": msg["items"].as_array().unwrap().iter().map(|id| {
+                    let mut item = fp(id["value"].as_str().unwrap().trim_start_matches("id-"), "10k", 1000000, 2000000);
+                    item["layer"] = json!("BL_F_Cu");
+                    json!({"status":{"code":"ISC_OK"}, "item":item})
+                }).collect::<Vec<_>>()}),
                 "UpdateItems" => json!({"updated_items": msg["items"].as_array().unwrap().iter().map(|i| json!({"status": {"code": "ISC_OK"}, "item": i})).collect::<Vec<_>>()}),
                 // (a schematic item comes back whole, as KiCad answers; a board item as its id, which is all these tests read of it)
                 "CreateItems" => json!({"created_items": msg["items"].as_array().unwrap().iter().enumerate().map(|(n, i)| { let mut it = if i["@type"].as_str().is_some_and(|t| t.contains("schematic")) { i.clone() } else { json!({}) }; it["id"] = json!({"value": format!("new-{n}")}); json!({"status": {"code": "ISC_OK"}, "item": it}) }).collect::<Vec<_>>()}),
@@ -2808,6 +3421,7 @@ mod tests {
                 "PlaceFootprintFromLibrary" => json!({"item": {"id": {"value": "fp-new-1"}, "@type": format!("{BT}FootprintInstance"), "position": msg["position"], "orientation": msg.get("orientation").cloned().unwrap_or(json!({"value_degrees": 0.0})), "layer": msg["layer"],
                     "reference_field": {"text": {"text": {"text": "REF**"}}}, "value_field": {"text": {"text": {"text": msg["lib_id"]["entry_name"]}}},
                     "definition": {"id": msg["lib_id"], "items": [{"@type": format!("{BT}Pad"), "id": {"value": "np1"}, "number": "1", "net": {"name": ""}, "position": msg["position"]}]}}}),
+                "ReloadLibrary" if msg["scope"] == "LTS_PROJECT" && msg["nickname"].as_array().is_some_and(|a| a.contains(&json!("GlobalOnly"))) => json!({"code":"LCS_NOT_FOUND"}),
                 "ImportNetlist" => json!({"error_count": 0, "warning_count": 1, "new_footprint_count": 2, "report": "Updated 2 footprints"}),
                 "GetPageSettings" => json!({"page_size": "PS_A4", "orientation": "PO_LANDSCAPE"}),
                 "GetTitleBlockInfo" => json!({"title": "Old Title", "revision": "0.1", "company": "Old Co", "comment1": "Keep me"}),
@@ -2815,7 +3429,7 @@ mod tests {
                 "GetLibraryStatuses" if self.libs.is_some() => { let mut l = self.libs.as_ref().unwrap().lock().unwrap(); l.polls += 1; let p = l.polls;
                     json!({"libraries": l.rows.iter().map(|r| { let st = r.now(p); let mut e = json!({"entry": {"nickname": r.nick, "type": r.kind, "scope": "LTS_GLOBAL"}, "status": st}); if st == "LLS_ERROR" { e["error_message"] = json!("cannot read /x/A.pretty") } e }).collect::<Vec<_>>()}) }
                 "DeleteItems" => json!({"deleted_items": msg["item_ids"].as_array().unwrap().iter().map(|i| json!({"id": i, "status": "IDS_OK"})).collect::<Vec<_>>()}),
-                // a small board's own numbers, for the route op's model (two copper layers, 0.15 min clearance, 0.3 to the edge and the holes)
+                // a small board's own numbers, for the route/check op's model (two copper layers, 0.15 min clearance, 0.3 to the edge and the holes)
                 "GetBoardEnabledLayers" if self.board_rules => json!({"layers": ["BL_F_Cu", "BL_B_Cu"]}),
                 "GetBoardDesignRules" if self.board_rules => json!({"rules": {"constraints": {"min_clearance": {"value_nm": "150000"}, "copper_edge_clearance": {"value_nm": "300000"}, "hole_clearance": {"value_nm": "300000"}}}}),
                 "GetNetClassForNets" if self.board_rules => json!({"classes": {"GND": {"board": {"clearance": {"value_nm": "150000"}, "track_width": {"value_nm": "200000"}}}}}),
@@ -3004,12 +3618,12 @@ mod tests {
         }
         // KiCad refuses the named fill: the call says so (never the empty list instead)
         let mut f = fake(Some("RefillZones")); f.served = Some(crate::files::kicad::ipc::EMBEDDED); f.zones = Some(json!({"items": [{"id": {"value": "z1"}, "type": "ZT_COPPER"}]}));
-        let partial = go(&f, track).unwrap();
-        assert_eq!(partial["committed"], true);
-        assert_eq!(partial["refill_status"], "unconfirmed");
-        assert_eq!(partial["save_status"], "not_attempted");
-        assert_eq!(partial["saved"], false);
-        assert!(partial["not_saved"].as_str().unwrap().contains("Do not replay"));
+        let out = go(&f, track).unwrap();
+        assert_eq!(out["committed"], true);
+        assert_eq!(out["saved"], false);
+        assert_eq!(out["results"].as_array().unwrap().len(), 1);
+        assert!(out["refill_error"].as_str().unwrap().contains("AS_BAD_REQUEST"));
+        assert!(out.get("refill_timed_out").is_none());
         assert_eq!(tail(&f), ["EndCommit", "GetItems", "RefillZones"], "refused: no save after it, no second fill"); assert!(f.log.lock().unwrap().iter().filter(|(t, _)| t == "RefillZones").all(|(_, m)| m["zones"] != json!([])));
     }
     #[test] fn a_refused_save_is_not_the_calls_error() {
@@ -3202,6 +3816,36 @@ mod tests {
         assert!(r["note"].as_str().unwrap().contains("budget ran out"), "{}", r["note"]);
         assert!(!names(&f).iter().any(|n| n == "BeginCommit" || n == "CreateItems" || n == "SaveDocument"), "a budget cut before the first net creates nothing: {:?}", names(&f));
     }
+    /// Check.kedit: a planned track's clearances answered against the board's own numbers, before anything is created.
+    /// (the fixture's GND track runs (146.2, 112.4) - (153.8, 112.4), 0.2 wide, on F.Cu)
+    #[test] fn the_check_op_says_what_a_planned_track_would_violate() {
+        let mut f = fake(None); f.board_rules = true;
+        // 0.10 between the surfaces (centres 0.3 apart, radii 0.1 + 0.1): a violation naming the GND track, at the nearest point
+        let out = go(&f, json!({"ops": [{"check": {"tracks": [
+            {"a": [147.0, 112.7], "b": [152.0, 112.7], "width": 0.2, "net": "/SDA", "layer": "F.Cu"},
+            {"a": [147.0, 120.0], "b": [152.0, 120.0], "width": 0.2, "net": "/SDA", "layer": "F.Cu"}]}}]})).unwrap();
+        let rows = out["results"][0]["checks"].as_array().unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0]["what"].clone(), rows[0]["net"].clone(), rows[0]["layer"].clone()), (json!("track"), json!("/SDA"), json!("F.Cu")));
+        assert!(!rows[0]["ok"].as_bool().unwrap(), "{}", rows[0]);
+        let v = &rows[0]["violations"][0];
+        assert_eq!(v["against"], "track [GND]");
+        assert_eq!(v["need"], json!(0.15), "/SDA has no class: the board's minimum");
+        assert!((v["actual"].as_f64().unwrap() - 0.10).abs() < 0.01, "{v}");
+        assert!((v["at"][1].as_f64().unwrap() - 112.6).abs() < 0.02, "the nearest point on the planned track: {v}");
+        assert!(rows[1]["ok"].as_bool().unwrap(), "{}", rows[1]);
+        assert_eq!(rows[1]["clearance"], json!(0.15));
+        // the width comes from the net's class when the check gives none (none here): said, and refused without one
+        let e = go(&f, json!({"ops": [{"check": {"tracks": [{"a": [0, 0], "b": [1, 0], "net": "/X", "layer": "F.Cu"}]}}]})).unwrap_err();
+        assert!(e.contains("no track width"), "{e}");
+        // a via's copper over the trace: 0.0 apart, said with the place
+        let out = go(&f, json!({"ops": [{"check": {"vias": [{"at": [150.0, 112.4], "size": 0.6, "net": "/SDA"}, {"at": [150.0, 118.0], "size": 0.6, "net": "/SDA"}]}}]})).unwrap();
+        let rows = out["results"][0]["checks"].as_array().unwrap();
+        assert!(!rows[0]["ok"].as_bool().unwrap()); assert_eq!(rows[0]["violations"][0]["actual"], json!(0.0));
+        assert!(rows[1]["ok"].as_bool().unwrap(), "{}", rows[1]);
+        // a read-only op: no commit, no save, nothing written
+        assert!(!names(&f).iter().any(|n| n == "BeginCommit" || n == "SaveDocument"), "{:?}", names(&f));
+    }
     #[test] fn raw_commands_run_in_order_with_the_document_filled_in() {
         let f = fake(None);
         let out = go(&f, json!({"ops": [{"ipc": {"type": "GetNets", "message": {"board": "$doc"}}}, {"ipc": {"type": "kiapi.board.commands.CreateItems", "message": {"header": {"document": "$doc"}, "items": [{"@type": "x"}]}}}], "save": false})).unwrap();
@@ -3358,8 +4002,8 @@ mod tests {
         assert_eq!(reload_library_msg(&json!(true), true).unwrap(), ("kiapi.common.commands.LoadAllLibraries".into(), json!({})));
         assert_eq!(reload_library_msg(&json!("all"), false).unwrap(), ("kiapi.common.commands.LoadAllLibraries".into(), json!({})));
         assert_eq!(reload_library_msg(&json!({"all": true, "type": "symbol"}), true).unwrap(), ("kiapi.common.commands.LoadAllLibraries".into(), json!({"type": ["LT_SYMBOL"]})));
-        assert_eq!(reload_library_msg(&json!("MyLib"), false).unwrap(), ("kiapi.common.commands.ReloadLibrary".into(), json!({"type": "LT_SYMBOL", "scope": "LTS_BOTH", "nickname": ["MyLib"]})));
-        assert_eq!(reload_library_msg(&json!(["A", "B"]), true).unwrap(), ("kiapi.common.commands.ReloadLibrary".into(), json!({"type": "LT_FOOTPRINT", "scope": "LTS_BOTH", "nickname": ["A", "B"]})));
+        assert_eq!(reload_library_msg(&json!("MyLib"), false).unwrap(), ("kiapi.common.commands.ReloadLibrary".into(), json!({"type": "LT_SYMBOL", "scope": "LTS_PROJECT", "nickname": ["MyLib"]})));
+        assert_eq!(reload_library_msg(&json!(["A", "B"]), true).unwrap(), ("kiapi.common.commands.ReloadLibrary".into(), json!({"type": "LT_FOOTPRINT", "scope": "LTS_PROJECT", "nickname": ["A", "B"]})));
         assert_eq!(reload_library_msg(&json!({"type": "footprint", "scope": "project", "nickname": "Local"}), false).unwrap(),
             ("kiapi.common.commands.ReloadLibrary".into(), json!({"type": "LT_FOOTPRINT", "scope": "LTS_PROJECT", "nickname": ["Local"]})));
         assert_eq!(reload_library_msg(&json!({"type": "symbol", "scope": "project"}), true).unwrap(),
@@ -3426,6 +4070,28 @@ mod tests {
         assert!(writes(&json!([{"close": true}])));
     }
 
+    #[test] fn shape_find_set_delete_use_the_same_kiid() {
+        let f = fake(None);
+        let result = go_on(&f, "/p/b.kicad_pcb", json!({"ops":[
+            {"find":{"kind":"shape","layer":"Edge.Cuts"}},
+            {"set":{"kind":"shape","id":["edge1"]},"width":0.25},
+            {"delete":{"kind":"shape","id":"edge1"}}
+        ]})).unwrap();
+        assert!(result.to_string().contains("edge1"));
+        assert_eq!(sent(&f,"UpdateItems")["items"][0]["shape"]["attributes"]["stroke"]["width"]["value_nm"], "250000");
+        assert_eq!(sent(&f,"DeleteItems")["item_ids"],json!([{"value":"edge1"}]));
+    }
+    #[test] fn reload_only_falls_back_for_missing_implicit_project_names() {
+        assert!(reload_library_msg(&json!({"scope":"both"}), true).is_err());
+        let f = fake(None);
+        go_on(&f, "/p/b.kicad_sch", json!({"ops":[
+            {"reload_library":{"nickname":"GlobalOnly"}},
+            {"reload_library":{"nickname":"GlobalOnly","scope":"project"}},
+            {"reload_library":["Local","GlobalOnly"]}
+        ]})).unwrap();
+        let scopes = f.log.lock().unwrap().iter().filter(|(t,_)| t.ends_with("ReloadLibrary")).map(|(_,m)| m["scope"].clone()).collect::<Vec<_>>();
+        assert_eq!(json!(scopes), json!(["LTS_PROJECT","LTS_GLOBAL","LTS_PROJECT","LTS_PROJECT","LTS_PROJECT","LTS_PROJECT","LTS_GLOBAL"]));
+    }
     #[test] fn reload_library_and_import_netlist_drive_ipc() {
         // reload_library alone does not save or begin a commit
         let f = fake(None);
@@ -3434,7 +4100,7 @@ mod tests {
         assert_eq!(out["results"][1]["reloaded"], json!("all"));
         assert!(out.get("saved").is_none());
         assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "ReloadLibrary", "LoadAllLibraries"]);
-        assert_eq!(sent(&f, "ReloadLibrary"), json!({"type": "LT_SYMBOL", "scope": "LTS_BOTH", "nickname": ["Custom_Sym"]}));
+        assert_eq!(sent(&f, "ReloadLibrary"), json!({"type": "LT_SYMBOL", "scope": "LTS_PROJECT", "nickname": ["Custom_Sym"]}));
 
         // import_netlist directly from matching schematic exports via kicad-cli then calls ImportNetlist, refills zones, and saves
         let f = fake(None);
@@ -3472,14 +4138,14 @@ mod tests {
         assert_eq!(sent(&f, "SetPageSettings")["page_settings"], json!({"page_size": "PS_A3", "orientation": "PO_PORTRAIT"}));
         assert_eq!(sent(&f, "SetTitleBlockInfo")["title_block"], json!({"title": "Sensor Board", "revision": "1.2", "company": "Old Co", "comment1": "Rev note"}));
 
-        // place_footprint places from library, updates ref/value in the same commit, refills zones, and saves
+        // place_footprint places from library, commits the staged footprint before updating ref/value (P3-1), refills zones, and saves
         let f = fake(None);
         let out = go(&f, json!({"ops": [{"place_footprint": {"lib": "R_SMD:R_0603", "at": [12.5, 34.0], "rot": 90, "layer": "F.Cu", "ref": "R42", "value": "10k"}}]})).unwrap();
         assert_eq!(out["saved"], "/p/b.kicad_pcb");
         assert_eq!(out["results"][0]["placed"][0]["ref"], "R42");
         assert_eq!(out["results"][0]["placed"][0]["value"], "10k");
         assert_eq!(out["results"][0]["placed"][0]["at"], json!([12.5, 34.0]));
-        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "BeginCommit", "PlaceFootprintFromLibrary", "UpdateItems", "EndCommit", "RefillZones", "SaveDocument"]);
+        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "BeginCommit", "PlaceFootprintFromLibrary", "EndCommit", "BeginCommit", "UpdateItems", "EndCommit", "RefillZones", "SaveDocument"]);
         let pf = sent(&f, "PlaceFootprintFromLibrary");
         assert_eq!(pf["lib_id"], json!({"library_nickname": "R_SMD", "entry_name": "R_0603"}));
         assert_eq!(pf["orientation"], json!({"value_degrees": 90.0}));
@@ -3660,13 +4326,18 @@ mod tests {
             hang_check_after: bool,
             hang_nets: bool,
             ipc_delay_ms: u64,
+            post_delay_ms: u64,
             base: Fake,
         }
         impl Call for SlowCall {
             fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
                 let short = ty.rsplit('.').next().unwrap_or(ty).to_string();
                 let should_hang = self.hang_ipc == Some(short.as_str());
-                let delay = self.ipc_delay_ms;
+                let delay = if self.post_delay_ms > 0 && matches!(short.as_str(), "RefillZones" | "SaveDocument") {
+                    self.post_delay_ms
+                } else {
+                    self.ipc_delay_ms
+                };
                 Box::pin(async move {
                     if should_hang {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -3700,8 +4371,8 @@ mod tests {
         }
         let fast_timeouts = || Timeouts {
             total: std::time::Duration::from_millis(600),
+            heavy: None,
             ipc: std::time::Duration::from_millis(60),
-            heavy: std::time::Duration::from_millis(60),
             busy_wait: std::time::Duration::from_millis(60),
             busy_step: std::time::Duration::from_millis(10),
             lib_wait: std::time::Duration::from_millis(60),
@@ -3715,7 +4386,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
 
         // 1. Hanging IPC call (UpdateItems) times out promptly, names the command, and drops the commit.
-        let c = SlowCall { hang_ipc: Some("UpdateItems"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: Some("UpdateItems"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let t0 = std::time::Instant::now();
         let err = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false}), fast_timeouts(), None)).unwrap_err();
         assert!(t0.elapsed() < std::time::Duration::from_millis(400), "should fail fast, took {:?}", t0.elapsed());
@@ -3723,53 +4394,496 @@ mod tests {
         assert_eq!(sent(&c.base, "EndCommit")["action"], "CMA_DROP");
 
         // 2. Hanging OpenDocument fails fast naming document open.
-        let c = SlowCall { hang_ipc: Some("OpenDocument"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: Some("OpenDocument"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let err = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"find": "footprint"}]}), fast_timeouts(), None)).unwrap_err();
         assert!(err.contains("document open") && err.contains("OpenDocument timed out"), "{err}");
 
         // 3. Hanging SaveDocument returns Ok with saved: false and actionable not_saved message (#1169).
-        let c = SlowCall { hang_ipc: Some("SaveDocument"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: Some("SaveDocument"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false}), fast_timeouts(), None)).unwrap();
         assert_eq!(out["saved"], false);
         assert!(out["not_saved"].as_str().unwrap().contains("SaveDocument timed out"), "{out}");
 
-        assert_eq!(out["save_status"], "unconfirmed");
-        assert_eq!(out["committed"], true);
-
-        let c = SlowCall { hang_ipc: Some("RefillZones"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
-        let track = json!({"ops":[{"add":[{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}]}],"check":false});
-        let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &track, fast_timeouts(), None)).unwrap();
-        assert_eq!(out["committed"], true);
-        assert_eq!(out["refill_status"], "unconfirmed");
-        assert_eq!(out["save_status"], "not_attempted");
-        assert_eq!(out["saved"], false);
-        assert!(out["results"][0]["created"].is_array());
-        assert!(!names(&c.base).iter().any(|x| x == "SaveDocument"));
-
         // 4. Hanging check_before does not block or fail the edit; edit saves and reports check_note.
-        let c = SlowCall { hang_ipc: None, hang_check_before: true, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: None, hang_check_before: true, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}]}), fast_timeouts(), None)).unwrap();
         assert_eq!(out["saved"], "/p/b.kicad_pcb");
         assert!(out["check_note"].as_str().unwrap().contains("pre-edit DRC/ERC timed out"), "{out}");
 
         // 5. Hanging post-save check_after does not fail the saved edit; reports check.error.
-        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: true, hang_nets: false, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: true, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}]}), fast_timeouts(), None)).unwrap();
         assert_eq!(out["saved"], "/p/b.kicad_pcb");
         assert!(out["check"]["error"].as_str().unwrap().contains("post-edit DRC/ERC timed out"), "{out}");
 
         // 6. Hanging post-save schematic nets export does not fail the saved edit; reports nets_note.
-        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: false, hang_nets: true, ipc_delay_ms: 0, base: fake(None) };
+        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: false, hang_nets: true, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
         let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_sch", &json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false}), fast_timeouts(), None)).unwrap();
         assert_eq!(out["saved"], "/p/b.kicad_sch");
         assert!(out["nets_note"].as_str().unwrap().contains("schematic netlist export timed out"), "{out}");
 
         // 7. Overall wall-clock budget aborts multi-op call promptly even when each IPC call is under `ipc`.
-        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 30, base: fake(None) };
+        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 30, post_delay_ms: 0, base: fake(None) };
         let mut tight = fast_timeouts();
         tight.total = std::time::Duration::from_millis(75);
         tight.ipc = std::time::Duration::from_millis(200);
         let err = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"find": "footprint"}, {"find": "track"}, {"find": "zone"}, {"find": "footprint"}]}), tight, None)).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+
+        // 8. Post-commit zone refill timeout preserves op results, flags committed + unconfirmed save (#2422).
+        let c = SlowCall { hang_ipc: Some("RefillZones"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
+        let track_op = json!({"ops": [{"add": {"track": {"from": [1, 2], "to": [3, 2], "width": 0.2, "layer": "F.Cu", "net": "GND"}}}], "check": false});
+        let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &track_op, fast_timeouts(), None)).unwrap();
+        assert_eq!(out["committed"], json!(true), "{out}");
+        assert_eq!(out["refill_timed_out"], json!(true), "{out}");
+        assert_eq!(out["saved"], json!(false), "{out}");
+        assert!(out["results"].as_array().is_some_and(|r| !r.is_empty()), "op results must be preserved: {out}");
+        assert!(out["refill_error"].as_str().unwrap_or("").contains("RefillZones timed out"), "{out}");
+        assert!(out["not_saved"].as_str().unwrap_or("").contains("do not send this call again"), "{out}");
+
+        // 9. Commit timeout flags uncertain write so the caller inspects before retrying (#2422).
+        let c = SlowCall { hang_ipc: Some("EndCommit"), hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 0, post_delay_ms: 0, base: fake(None) };
+        let err = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false}), fast_timeouts(), None)).unwrap_err();
+        assert!(err.contains("commit timed out") && err.contains("may have already applied") && err.contains("inspect the document before retrying"), "{err}");
+
+        // 10. Post-commit RefillZones and SaveDocument are not starved when op execution leaves less than their duration on `total` (#2422).
+        let c = SlowCall { hang_ipc: None, hang_check_before: false, hang_check_after: false, hang_nets: false, ipc_delay_ms: 5, post_delay_ms: 80, base: fake(None) };
+        let mut tight_post = fast_timeouts();
+        tight_post.total = std::time::Duration::from_millis(120);
+        tight_post.ipc = std::time::Duration::from_millis(200);
+        tight_post.save = std::time::Duration::from_millis(200);
+        let out = rt.block_on(run_with_timeouts(&c, "/p/b.kicad_pcb", &track_op, tight_post, None)).unwrap();
+        assert_eq!(out["saved"], "/p/b.kicad_pcb", "post-commit refill + save must finish even past tight op deadline: {out}");
+    }
+    #[test] fn transport_and_refusal_errors_preserve_commit_outcomes() {
+        struct Failure(&'static str, &'static str, Fake);
+        impl Call for Failure {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                if ty.ends_with(self.0) { return Box::pin(async move { Err(self.1.into()) }) }
+                self.2.call(ty, msg)
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let args = json!({"ops":[{"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}}], "check":false, "timings":true});
+        let run = |c: &Failure| rt.block_on(run_with_timeouts(c, "/p/b.kicad_pcb", &args, Timeouts::default(), None));
+        let timeout = "KiCad did not answer in 30 s";
+        for error in [timeout, "KiCad answered AS_BAD_REQUEST: refused"] {
+            let c = Failure("RefillZones", error, fake(None));
+            let out = run(&c).unwrap();
+            assert_eq!(out["committed"], true);
+            assert_eq!(out["saved"], false);
+            assert!(out["refill_error"].as_str().unwrap().contains(error));
+            assert_eq!(out["refill_timed_out"].as_bool(), (error == timeout).then_some(true));
+            assert_eq!(out["results"].as_array().unwrap().len(), 1);
+            assert_eq!(out["timings_ms"]["save"], 0);
+            assert!(!c.2.log.lock().unwrap().iter().any(|(ty, _)| ty.ends_with("SaveDocument")));
+        }
+        assert!(run(&Failure("EndCommit", timeout, fake(None))).unwrap_err().contains("may have already applied"));
+        let unsent = "KiCad did not answer in 30 s (request not sent)";
+        assert_eq!(run(&Failure("EndCommit", unsent, fake(None))).unwrap_err(), unsent);
+    }
+    #[test] fn timeouts_from_lookup_and_optional_timings_breakdown() {
+        let def = Timeouts::default();
+        let unchanged = Timeouts::from_lookup(|_| None);
+        assert_eq!((unchanged.total, unchanged.ipc, unchanged.route, unchanged.save), (def.total, def.ipc, def.route, def.save));
+        let custom = Timeouts::from_lookup(|k| match k {
+            "BACKPLANE_KICAD_HEAVY_TIMEOUT_SECS" => Some("180".into()),
+            "BACKPLANE_KEDIT_TOTAL_TIMEOUT_SECS" => Some("480".into()),
+            "BACKPLANE_KEDIT_IPC_TIMEOUT_SECS" => Some("120".into()),
+            "BACKPLANE_KEDIT_ROUTE_TIMEOUT_SECS" => Some("300".into()),
+            "BACKPLANE_KEDIT_SAVE_TIMEOUT_SECS" => Some("150".into()),
+            _ => None,
+        });
+        assert_eq!(custom.heavy.unwrap().as_secs(), 185);
+        assert_eq!(custom.total.as_secs(), 480);
+        assert_eq!(custom.ipc.as_secs(), 120);
+        assert_eq!(custom.route.as_secs(), 300);
+        assert_eq!(custom.save.as_secs(), 150);
+        // Optional timings breakdown is omitted by default and populated when timings: true.
+        let f = fake(None);
+        let plain = go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false})).unwrap();
+        assert!(plain.get("timings_ms").is_none(), "timings omitted unless requested: {plain}");
+        let timed = go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}], "check": false, "timings": true})).unwrap();
+        for key in ["ops", "route", "commit", "refill", "save", "total"] {
+            assert!(timed["timings_ms"][key].is_u64(), "missing timings_ms.{key}: {timed}");
+        }
+    }
+
+    #[test] fn flip_uses_native_board_operation_and_refills_only_on_change() {
+        assert!(writes(&json!([{"flip":"R1"}])));
+        let f = fake(None);
+        let out = go(&f, json!({"ops":[{"flip":["R1","R2"]}]})).unwrap();
+        assert_eq!(out["results"][0]["flipped"][1]["layer"], "F.Cu");
+        let m = sent(&f, "FlipItems");
+        assert_eq!(m["items"], json!([{"value":"id-R1"},{"value":"id-R2"}]));
+        assert_eq!(m["direction"], "BFD_LEFT_RIGHT");
+        assert_eq!(m["header"]["document"]["board_filename"], "b.kicad_pcb");
+        assert_eq!(names(&f), ["GetOpenDocuments","OpenDocument","GetItems","BeginCommit","FlipItems","EndCommit","RefillZones","SaveDocument"]);
+        let f = fake(None);
+        let out = go(&f, json!({"ops":[{"set":"R1","side":"bottom"},{"set":"R2","layer":"F.Cu"}]})).unwrap();
+        assert_eq!(out["results"][0]["updated"], json!([]));
+        assert_eq!(sent(&f,"FlipItems")["items"], json!([{"value":"id-R2"}]));
+        assert_eq!(out["results"][1]["updated"][0]["ref"], "R2");
+        for op in [json!({"set":"R1","side":"In1.Cu"}), json!({"flip":{"kind":"track"}}), json!({"flip":["R1","R9"]})] {
+            let f = fake(None);
+            assert!(go(&f, json!({"ops":[op]})).is_err());
+            assert!(sent(&f,"FlipItems").is_null());
+        }
+        assert!(go_on(&fake(None), "/p/b.kicad_sch", json!({"ops":[{"flip":"R1"}]})).unwrap_err().contains("PCB footprints"));
+        let f = fake(Some("FlipItems"));
+        assert!(go(&f, json!({"ops":[{"flip":"R1"}]})).is_err());
+        assert_eq!(sent(&f, "EndCommit")["action"], "CMA_DROP");
+        assert!(sent(&f, "RefillZones").is_null());
+    }
+    #[test] fn zone_add_and_thermal_relief_settings_build_apply_and_refill() {
+        let copper = build(&json!({
+            "zone": {
+                "name": "GND_POUR",
+                "net": "GND",
+                "layer": "In1.Cu",
+                "clearance": 0.25,
+                "min_width": 0.2,
+                "thermal_gap": 0.3,
+                "thermal_bridge_width": 0.35,
+                "outline": [[0, 0], [50, 0], [50, 40], [0, 40]]
+            }
+        }))
+        .unwrap();
+        assert_eq!(copper.len(), 1);
+        let mut z = copper[0].clone();
+        assert_eq!(z["type"], "ZT_COPPER");
+        assert_eq!(z["layers"], json!(["BL_In1_Cu"]));
+        assert_eq!(z["copper_settings"]["connection"]["zone_connection"], "ZCS_THERMAL");
+        assert_eq!(z["copper_settings"]["connection"]["thermal_spokes"]["gap"]["value_nm"], nm(0.3));
+        assert_eq!(z["copper_settings"]["connection"]["thermal_spokes"]["width"]["value_nm"], nm(0.35));
+        assert!(apply("zone", &mut z, &json!({"thermal_angle": 45})).is_err());
+        for bad in [json!({"layers":[]}), json!({"layer":3}), json!({"layer":"In31.Cu"}), json!({"min_width":-1}), json!({"keepout":"yes"})] {
+            let mut v = json!({"outline":[[0,0],[1,0],[1,1]]});
+            merge(&mut v, &bad);
+            assert!(build(&json!({"zone":v})).is_err(), "{bad}");
+        }
+
+        let r = row("zone", &z, false);
+        assert_eq!(r["pad_connection"], "thermal");
+        assert_eq!(r["thermal_gap"], 0.3);
+        assert_eq!(r["thermal_bridge_width"], 0.35);
+
+        apply("zone", &mut z, &json!({"pad_connection": "solid", "thermal_gap": 0.4, "thermal_spoke_width": 0.5, "min_thickness": 0.25})).unwrap();
+        assert_eq!(z["copper_settings"]["connection"]["zone_connection"], "ZCS_FULL");
+        assert_eq!(z["copper_settings"]["connection"]["thermal_spokes"]["gap"]["value_nm"], nm(0.4));
+        assert_eq!(z["copper_settings"]["connection"]["thermal_spokes"]["width"]["value_nm"], nm(0.5));
+        assert_eq!(z["copper_settings"]["min_thickness"]["value_nm"], nm(0.25));
+        assert_eq!(row("zone", &z, false)["pad_connection"], "full");
+        assert!(apply("zone", &mut z, &json!({"pad_connection": "bogus"})).is_err());
+
+        // Rule area / keepout zone
+        let ko = build(&json!({
+            "zone": {
+                "name": "ANT_KO",
+                "layers": ["F.Cu", "B.Cu"],
+                "keepout": true,
+                "keepout_tracks": false,
+                "outline": [[0, 0], [10, 0], [10, 10]]
+            }
+        }))
+        .unwrap();
+        assert_eq!(ko[0]["type"], "ZT_RULE_AREA");
+        assert_eq!(ko[0]["layers"], json!(["BL_F_Cu", "BL_B_Cu"]));
+        assert_eq!(ko[0]["rule_area_settings"]["keepout_copper"], true);
+        assert_eq!(ko[0]["rule_area_settings"]["keepout_tracks"], false);
+        assert!(build(&json!({"zone": {"outline": [[0, 0], [1, 1]]}})).is_err());
+
+        // Adding a copper zone through kicad_edit triggers CreateItems + RefillZones.
+        let f = fake(None);
+        go(&f, json!({"ops": [{"add": [{"zone": {"net": "GND", "layer": "B.Cu", "outline": [[0, 0], [20, 0], [20, 20]]}}]}], "save": false})).unwrap();
+        assert!(names(&f).contains(&"CreateItems".to_string()));
+        assert!(names(&f).contains(&"RefillZones".to_string()));
+    }
+
+    #[test] fn p1_6_precommit_validation_optional_delete_and_resumable_split_report() {
+        // 1. Pre-commit batch validation catches late-op schema/typo errors before ANY KiCad IPC call.
+        let f = fake(None);
+        let e = go(&f, json!({"ops": [
+            {"import_netlist": true},
+            {"move": "R1", "by": [1, 0]},
+            {"set": "R2", "exclude_from_bom": true}
+        ]})).unwrap_err();
+        assert!(e.starts_with("op 3 (set):") && e.contains("exclude_from_bom"), "{e}");
+        assert!(names(&f).is_empty(), "pre-commit validation must send zero IPC calls: {:?}", names(&f));
+
+        let f = fake(None);
+        let e = go(&f, json!({"ops": [
+            {"move": "R1", "by": [1, 0]},
+            {"delete": {"kind": "shape", "limit": 1, "optional": true}}
+        ]})).unwrap_err();
+        assert!(e.contains("delete needs more than a kind"), "{e}");
+        assert!(names(&f).is_empty(), "unsafe delete must fail before any IPC call: {:?}", names(&f));
+
+        // 2. `delete {optional: true}` returns `{deleted: 0}` on 0-match without aborting the batch.
+        let f = fake(None);
+        let out = go_on(&f, "/p/b.kicad_sch", json!({"ops": [
+            {"add": [{"symbol": {"lib": "Device:R", "ref": "R9", "at": [1, 2]}}]},
+            {"delete": {"kind": "junction", "near": [0, 0, 5000], "optional": true}},
+            {"delete": {"kind": "symbol", "ref": "NOPE"}, "optional": true},
+            {"set": "R1", "value": "4.7k"}
+        ]})).unwrap();
+        assert_eq!(out["results"][1], json!({"deleted": 0}));
+        assert_eq!(out["results"][2], json!({"deleted": 0}));
+        assert_eq!(out["results"][3]["updated"][0]["value"], json!("4.7k"));
+        assert!(!names(&f).contains(&"DeleteItems".to_string()), "zero-match optional delete sends no DeleteItems");
+
+        // `delete {optional: true}` by raw UUID skips IDS_NONEXISTENT cleanly and counts actual deletes.
+        struct PartialDel;
+        impl Call for PartialDel {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                Box::pin(async move {
+                    Ok(match ty.rsplit('.').next().unwrap_or("") {
+                        "GetOpenDocuments" => json!({"documents": [{"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}]}),
+                        "BeginCommit" => json!({"id": {"value": "c1"}}),
+                        "DeleteItems" => json!({"deleted_items": [
+                            {"id": msg["item_ids"][0], "status": "IDS_OK"},
+                            {"id": msg["item_ids"][1], "status": "IDS_NONEXISTENT"}
+                        ]}),
+                        _ => json!({}),
+                    })
+                })
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt.block_on(run(&PartialDel, "/p/b.kicad_pcb", &json!({"ops": [{"delete": ["u1", "u2"], "optional": true}]}))).unwrap();
+        assert_eq!(out["results"][0], json!({"deleted": 1}));
+        let err = rt.block_on(run(&PartialDel, "/p/b.kicad_pcb", &json!({"ops": [{"delete": ["u1", "u2"]}]}))).unwrap_err();
+        assert!(err.contains("IDS_NONEXISTENT"), "{err}");
+
+        // 3. Resumable split report (`committed_through` + `dropped_ops` + `attach_to_json`).
+        let f = fake(None);
+        let ops = json!([
+            {"add": [{"symbol": {"lib": "Device:R", "ref": "R9", "at": [1, 2]}}]},
+            {"delete": {"kind": "symbol", "ref": "R1"}},
+            {"set": ["Q99"], "value": "1k"},
+            {"set": ["R1"], "value": "2k"}
+        ]);
+        let run_err = rt.block_on(run_with_timeouts_err(&f, "/p/b.kicad_sch", &json!({"ops": ops}), Timeouts::default(), None)).unwrap_err();
+        assert!(run_err.message.contains("committed_through: 1"), "{}", run_err.message);
+        let rep = run_err.split.as_ref().expect("split report expected");
+        assert_eq!(rep.committed_through, 1);
+        assert_eq!(rep.failed_op, 3);
+        assert_eq!(rep.saved, Some(true));
+        assert_eq!(rep.dropped_op_indices, vec![2, 3, 4]);
+        assert_eq!(rep.dropped_ops, ops.as_array().unwrap()[1..].to_vec());
+        let mut tool_json = json!({"error": run_err.message, "served_by": "headless"});
+        run_err.attach_to_json(&mut tool_json);
+        assert_eq!(tool_json["committed_through"], json!(1));
+        assert_eq!(tool_json["failed_op"], json!(3));
+        assert_eq!(tool_json["committed_saved"], json!(true));
+        assert_eq!(tool_json["dropped_op_indices"], json!([2, 3, 4]));
+        assert_eq!(tool_json["dropped_ops"].as_array().unwrap().len(), 3);
+    }
+
+    #[test] fn p3_1_place_footprint_after_import_netlist_commits_before_update_items() {
+        // Strict fake enforcing KiCad's real BOARD_COMMIT visibility rule:
+        // `PlaceFootprintFromLibrary` inside an open `BeginCommit` stages the new footprint in
+        // `staged` only; `board()->ResolveItem` (`UpdateItems`) returns `ISC_NONEXISTENT` until
+        // `EndCommit(CMA_COMMIT)` moves `staged` into `committed`!
+        struct StrictBoard {
+            in_commit: std::sync::Mutex<bool>,
+            staged: std::sync::Mutex<Vec<String>>,
+            committed: std::sync::Mutex<Vec<String>>,
+            log: std::sync::Mutex<Vec<String>>,
+            fail_update: bool,
+        }
+        impl StrictBoard {
+            fn new(fail_update: bool) -> Self {
+                Self {
+                    in_commit: false.into(),
+                    staged: vec![].into(),
+                    committed: vec![].into(),
+                    log: vec![].into(),
+                    fail_update,
+                }
+            }
+        }
+        impl Call for StrictBoard {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                Box::pin(async move {
+                    let short = ty.rsplit('.').next().unwrap_or(ty).to_string();
+                    self.log.lock().unwrap().push(short.clone());
+                    Ok(match short.as_str() {
+                        "GetOpenDocuments" => json!({"documents": [{"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}]}),
+                        "ImportNetlist" => json!({"error_count": 0, "warning_count": 0, "new_footprint_count": 1, "report": "OK"}),
+                        "BeginCommit" => {
+                            *self.in_commit.lock().unwrap() = true;
+                            json!({"id": {"value": "c1"}})
+                        }
+                        "PlaceFootprintFromLibrary" => {
+                            let uuid = "3381aaaa-0000-0000-0000-000000000001".to_string();
+                            if *self.in_commit.lock().unwrap() {
+                                self.staged.lock().unwrap().push(uuid.clone());
+                            } else {
+                                self.committed.lock().unwrap().push(uuid.clone());
+                            }
+                            json!({"item": {
+                                "id": {"value": uuid},
+                                "@type": format!("{BT}FootprintInstance"),
+                                "position": msg["position"],
+                                "orientation": msg.get("orientation").cloned().unwrap_or(json!({"value_degrees": 0.0})),
+                                "layer": msg["layer"],
+                                "reference_field": {"text": {"text": {"text": "REF**"}}},
+                                "value_field": {"text": {"text": {"text": msg["lib_id"]["entry_name"]}}},
+                                "definition": {"id": msg["lib_id"], "items": []}
+                            }})
+                        }
+                        "EndCommit" => {
+                            *self.in_commit.lock().unwrap() = false;
+                            let mut st = self.staged.lock().unwrap();
+                            if msg["action"] == "CMA_COMMIT" {
+                                self.committed.lock().unwrap().extend(st.drain(..));
+                            } else {
+                                st.clear();
+                            }
+                            json!({})
+                        }
+                        "UpdateItems" => {
+                            let committed = self.committed.lock().unwrap();
+                            let mut out = vec![];
+                            for it in msg["items"].as_array().into_iter().flatten() {
+                                let id = it["id"]["value"].as_str().unwrap_or("");
+                                if self.fail_update {
+                                    out.push(json!({"status": {"code": "ISC_INVALID_DATA", "error_message": "simulated update failure"}, "item": it}));
+                                } else if committed.iter().any(|c| c == id) {
+                                    out.push(json!({"status": {"code": "ISC_OK"}, "item": it}));
+                                } else {
+                                    out.push(json!({"status": {"code": "ISC_NONEXISTENT", "error_message": format!("an item with UUID {id} does not exist")}, "item": it}));
+                                }
+                            }
+                            json!({"updated_items": out})
+                        }
+                        "DeleteItems" => {
+                            let mut committed = self.committed.lock().unwrap();
+                            for id in msg["item_ids"].as_array().into_iter().flatten() {
+                                let s = id["value"].as_str().unwrap_or("");
+                                committed.retain(|c| c != s);
+                            }
+                            json!({"deleted_items": msg["item_ids"].as_array().unwrap().iter().map(|i| json!({"id": i, "status": "IDS_OK"})).collect::<Vec<_>>()})
+                        }
+                        _ => json!({}),
+                    })
+                })
+            }
+            fn export_netlist<'a>(&'a self, _sch: &'a str) -> Fut<'a> {
+                Box::pin(async { Ok(json!("/tmp/test-p3-1.net")) })
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Exact P3-1 repro: `import_netlist` + `place_footprint` (with `ref` + `value`) in one call!
+        let board = StrictBoard::new(false);
+        let out = rt.block_on(run(&board, "/p/b.kicad_pcb", &json!({"ops": [
+            {"import_netlist": true},
+            {"place_footprint": {"lib": "TwistLock:TL6_Target", "at": [10.0, 20.0], "ref": "J1", "value": "TL6"}}
+        ]}))).unwrap();
+        assert_eq!(out["results"][1]["placed"][0]["ref"], json!("J1"));
+        assert_eq!(out["results"][1]["placed"][0]["value"], json!("TL6"));
+        assert_eq!(board.committed.lock().unwrap().len(), 1);
+        let calls = board.log.lock().unwrap().clone();
+        let place_i = calls.iter().position(|c| c == "PlaceFootprintFromLibrary").unwrap();
+        let end_i = calls[place_i..].iter().position(|c| c == "EndCommit").unwrap() + place_i;
+        let upd_i = calls.iter().position(|c| c == "UpdateItems").unwrap();
+        assert!(end_i < upd_i, "placement commit must end before UpdateItems: {calls:?}");
+
+        // Without post-placement updates (`ref`/`value`/`fields`), stays in a single commit.
+        let board_plain = StrictBoard::new(false);
+        rt.block_on(run(&board_plain, "/p/b.kicad_pcb", &json!({"ops": [
+            {"place_footprint": {"lib": "TwistLock:TL6_Target", "at": [10.0, 20.0]}}
+        ]}))).unwrap();
+        let plain_calls = board_plain.log.lock().unwrap().clone();
+        assert!(!plain_calls.contains(&"UpdateItems".to_string()));
+        assert_eq!(plain_calls.iter().filter(|c| *c == "BeginCommit").count(), 1);
+
+        // If UpdateItems fails after committing placement, the just-placed footprint is cleaned up via DeleteItems.
+        let board_fail = StrictBoard::new(true);
+        let err = rt.block_on(run(&board_fail, "/p/b.kicad_pcb", &json!({"ops": [
+            {"place_footprint": {"lib": "TwistLock:TL6_Target", "at": [10.0, 20.0], "ref": "J1"}}
+        ]}))).unwrap_err();
+        assert!(err.contains("ISC_INVALID_DATA"), "{err}");
+        assert!(board_fail.committed.lock().unwrap().is_empty(), "failed post-update must roll back placed footprint");
+
+        // If rollback DeleteItems returns IDS_DEFERRED, disclose retained_ids and mark replay_unsafe (never claim clean drop).
+        struct DeferredRollback;
+        impl Call for DeferredRollback {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                Box::pin(async move {
+                    Ok(match ty.rsplit('.').next().unwrap_or("") {
+                        "GetOpenDocuments" => json!({"documents": [{"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}]}),
+                        "BeginCommit" => json!({"id": {"value": "c1"}}),
+                        "PlaceFootprintFromLibrary" => json!({"item": {
+                            "id": {"value": "3381-deferred"},
+                            "@type": format!("{BT}FootprintInstance"),
+                            "position": msg["position"],
+                            "layer": msg["layer"],
+                            "reference_field": {"text": {"text": {"text": "REF**"}}},
+                            "value_field": {"text": {"text": {"text": "TL6"}}},
+                            "definition": {"id": msg["lib_id"], "items": []}
+                        }}),
+                        "UpdateItems" => json!({"updated_items": [{"status": {"code": "ISC_INVALID_DATA", "error_message": "fail"}, "item": msg["items"][0]}]}),
+                        "DeleteItems" => json!({"deleted_items": [{"id": msg["item_ids"][0], "status": "IDS_DEFERRED"}]}),
+                        _ => json!({}),
+                    })
+                })
+            }
+        }
+        let derr = rt.block_on(run_with_timeouts_err(&DeferredRollback, "/p/b.kicad_pcb", &json!({"ops": [
+            {"place_footprint": {"lib": "TwistLock:TL6_Target", "at": [10.0, 20.0], "ref": "J1"}}
+        ]}), Timeouts::default(), None)).unwrap_err();
+        assert!(derr.replay_unsafe && derr.retained_ids == vec!["3381-deferred".to_string()], "{derr:?}");
+        assert!(derr.message.contains("3381-deferred") && !derr.message.contains("Nothing was saved"), "{}", derr.message);
+        let mut dj = json!({"error": derr.message});
+        derr.attach_to_json(&mut dj);
+        assert_eq!(dj["replay_unsafe"], json!(true));
+        assert_eq!(dj["retained_ids"], json!(["3381-deferred"]));
+        assert!(dj.get("dropped_ops").is_none());
+    }
+
+    #[test]
+    fn two_pcbs_sharing_project_open_exact_filename_and_verify_reply() {
+        struct DualPcb {
+            wrong_open_reply: bool,
+            seen: std::sync::Mutex<Vec<String>>,
+        }
+        impl Call for DualPcb {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                Box::pin(async move {
+                    let short = ty.rsplit('.').next().unwrap_or(ty).to_string();
+                    self.seen.lock().unwrap().push(short.clone());
+                    Ok(match short.as_str() {
+                        "GetOpenDocuments" => json!({"documents": [
+                            {"type": "DOCTYPE_PCB", "board_filename": "main.kicad_pcb", "project": {"name": "dual", "path": "/p"}}
+                        ]}),
+                        "OpenDocument" => {
+                            let bf = if self.wrong_open_reply {
+                                "main.kicad_pcb"
+                            } else {
+                                msg["path"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("")
+                            };
+                            json!({"document": {"type": "DOCTYPE_PCB", "board_filename": bf, "project": {"name": "dual", "path": "/p"}}})
+                        }
+                        "GetItems" => json!({"items": []}),
+                        _ => json!({}),
+                    })
+                })
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // When main.kicad_pcb is open and aux.kicad_pcb is requested, OpenDocument is called for aux.kicad_pcb
+        let ok_call = DualPcb { wrong_open_reply: false, seen: Default::default() };
+        let res = rt.block_on(run(&ok_call, "/p/aux.kicad_pcb", &json!({"ops": [{"find": "footprint"}]})));
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(*ok_call.seen.lock().unwrap(), vec!["GetOpenDocuments", "OpenDocument", "GetItems"]);
+
+        // If OpenDocument itself returns the wrong board, Run::open refuses before any read/write
+        let bad_call = DualPcb { wrong_open_reply: true, seen: Default::default() };
+        let err = rt.block_on(run(&bad_call, "/p/aux.kicad_pcb", &json!({"ops": [{"find": "footprint"}]}))).unwrap_err();
+        assert!(err.contains("returned a different document"), "{err}");
     }
 }

@@ -159,7 +159,10 @@ impl Agents {
         let short = ty.rsplit('.').next().unwrap_or("").to_string();
         if !doc_kind.is_empty() && msg.to_string().contains("\"$") {
             let gui = crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(path)).is_some();
-            let doc = match self.kicad_call(thread, path, "kiapi.common.commands.GetOpenDocuments", json!({"type": doc_kind})).await { Ok(v) => v["message"]["documents"].get(0).cloned(), Err(_) => None };
+            let doc = match self.kicad_call(thread, path, "kiapi.common.commands.GetOpenDocuments", json!({"type": doc_kind})).await {
+                Ok(v) => v["message"]["documents"].as_array().and_then(|docs| match_open_document(docs, path, doc_kind)),
+                Err(_) => None,
+            };
             match doc { Some(d) => kedit::fill(&mut msg, &d),
                 // the person's KiCad has the project but not this document: Backplane opens its editor there (never the person)
                 None if gui => match crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(path)) {
@@ -188,15 +191,21 @@ impl Agents {
     }
     /// The open document of `path`'s kind (its specifier), opened if it is not.
     async fn kicad_open(self: &Arc<Self>, thread: &str, path: &str, kind: &str) -> Result<Value, String> {
-        if let Ok(v) = self.kicad_call(thread, path, "kiapi.common.commands.GetOpenDocuments", json!({"type": kind})).await { if let Some(d) = v["message"]["documents"].get(0) { return Ok(d.clone()) } }
-        Ok(self.kicad_call(thread, path, "kiapi.common.commands.OpenDocument", json!({"type": kind, "path": path})).await?["message"]["document"].clone())
+        if let Ok(v) = self.kicad_call(thread, path, "kiapi.common.commands.GetOpenDocuments", json!({"type": kind})).await {
+            if let Some(d) = v["message"]["documents"].as_array().and_then(|docs| match_open_document(docs, path, kind)) {
+                return Ok(d);
+            }
+        }
+        let doc = self.kicad_call(thread, path, "kiapi.common.commands.OpenDocument", json!({"type": kind, "path": path})).await?["message"]["document"].clone();
+        match_open_document(std::slice::from_ref(&doc), path, kind)
+            .ok_or_else(|| format!("OpenDocument for {path} returned a different document ({})", doc["board_filename"].as_str().unwrap_or("unnamed")))
     }
     /// The MCP tool `kicad_edit` (kicad/kedit.rs): a whole edit in one call, each of its commands through [`Self::kicad_call`].
     pub async fn tool_kicad_edit(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         use crate::files::kicad::kedit;
         // `file`: the KiCad that has the project could not open the document, so this edit goes to the file through the headless KiCad
         // beside it (`started`: this edit started that KiCad, retired after)
-        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String>, file: std::sync::atomic::AtomicBool, started: std::sync::atomic::AtomicBool }
+        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String>, rt_root: String, rt_version: String, file: std::sync::atomic::AtomicBool, started: std::sync::atomic::AtomicBool }
         impl kedit::Call for Via<'_> {
             fn call<'b>(&'b self, ty: &'b str, msg: Value) -> kedit::Fut<'b> { Box::pin(async move {
                 use std::sync::atomic::Ordering::SeqCst;
@@ -240,6 +249,7 @@ impl Agents {
             fn exists(&self, path: &str) -> Option<bool> { Some(std::path::Path::new(&kc::route(path)).symlink_metadata().is_ok()) }
             fn routed(&self, path: &str) -> String { kc::route(path) }
             fn make_dir(&self, dir: &str) { let _ = std::fs::create_dir_all(kc::route(dir)); }
+            fn kicad_runtime(&self) -> (String, String) { (self.rt_root.clone(), self.rt_version.clone()) }
         }
         let path = a["path"].as_str().unwrap_or("");
         if !crate::plat::fs::is_abs(path) { return fail("path must be the absolute path of the board (.kicad_pcb) or schematic (.kicad_sch) to edit") }
@@ -248,6 +258,11 @@ impl Agents {
         // plan_apply becomes the ordinary ops that draw the plan, in this call's one commit
         use crate::files::kicad::sch_tool;
         let all_ops: Vec<Value> = a["ops"].as_array().cloned().unwrap_or_default();
+        // Structured library inspection/search (P1-7): pure read-only, answered offline when sent on its own
+        if !all_ops.is_empty() && !creating && all_ops.iter().all(crate::files::kicad::klib::is_lib_op) {
+            let routed = kc::route(path);
+            return crate::files::kicad::klib::run_offline(&self.hub, &routed, &all_ops).await;
+        }
         let offline = all_ops.iter().filter(|o| sch_tool::offline_verb(o).is_some()).count();
         if offline > 0 {
             if offline != all_ops.len() || creating { return fail("pins, localsym, plan_check, audit, nets and render are answered without opening the document: send them in a call of their own, with no other ops and no create") }
@@ -277,6 +292,18 @@ impl Agents {
         // what an agent may never send is refused before anything is opened or locked
         for op in a["ops"].as_array().into_iter().flatten() {
             if let Some(why) = crate::files::kicad::ipc::approval_refused(&kedit::full_type(op["ipc"]["type"].as_str().unwrap_or("")), &op["ipc"]["message"]) { return fail(&why) }
+        }
+        // P1-6: pure local schema/op-shape validation runs across the entire ops array BEFORE
+        // `kicad_create` writes any new files to disk or any KiCad IPC command is sent.
+        if !a["ops"].is_null() && !a["ops"].is_array() {
+            return fail("ops must be a list of edits");
+        }
+        if !no_ops && (path.ends_with(".kicad_pcb") || path.ends_with(".kicad_sch")) {
+            if let Some(ops) = a["ops"].as_array() {
+                if let Err(e) = kedit::batch::validate_ops(ops, path.ends_with(".kicad_pcb"), path) {
+                    return fail(&e);
+                }
+            }
         }
         // the person is at work in this KiCad: a change waits for the agent to have seen what they are doing, as after a kicad_ipc read's `person`
         let pro_for_gate = crate::files::kicad::ipc::pro_of(path);
@@ -309,12 +336,13 @@ impl Agents {
             if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) }
             return (true, v)
         }
-        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: crate::files::kicad::ipc::runtime(&self.hub).await.caps, file: false.into(), started: false.into() };
+        let rt = crate::files::kicad::ipc::runtime(&self.hub).await;
+        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: rt.caps, rt_root: rt.root, rt_version: rt.version, file: false.into(), started: false.into() };
         let spill_dir = std::path::PathBuf::from(&self.hub.cfg.home).join("cache").join("kicad-edit");
         // which KiCad served this call's requests, counted as they are sent (ipc::SERVED, this call's own)
         use crate::files::kicad::ipc::{Served, SERVED};
         let (r, served) = SERVED.scope(std::cell::RefCell::new(Served::default()), async {
-            let r = kedit::run_with_timeouts(&via, path, a, kedit::Timeouts::default(), Some(&spill_dir)).await;
+            let r = kedit::run_with_timeouts_err(&via, path, a, kedit::Timeouts::from_env(), Some(&spill_dir)).await;
             (r, SERVED.with(|s| s.borrow().word()))
         }).await;
         if kedit::writes(&a["ops"]) {
@@ -357,8 +385,19 @@ impl Agents {
             }
             // the new files stay (KiCad may have them open): the next call edits them, and must not ask for them again
             Err(e) if !created.is_empty() => { self.design_record_note(thread, "save", "").await;
-                (false, json!({"error": format!("{e} This call created {} ({} there now, with nothing the ops did not save): send the ops again without create.", names(&created).join(" and "), if created.len() == 1 { "it is" } else { "they are" }), "created": created, "served_by": served})) }
-            Err(e) => (false, json!({"error": e, "served_by": served})),
+                let suffix = if e.replay_unsafe || e.split.is_some() {
+                    "omit create on subsequent edits."
+                } else {
+                    "send the ops again without create."
+                };
+                let mut out = json!({"error": format!("{} This call created {} ({} there now, with nothing the ops did not save): {suffix}", e.message, names(&created).join(" and "), if created.len() == 1 { "it is" } else { "they are" }), "created": created, "served_by": served});
+                e.attach_to_json(&mut out);
+                (false, out) }
+            Err(e) => {
+                let mut out = json!({"error": e.message, "served_by": served});
+                e.attach_to_json(&mut out);
+                (false, out)
+            }
         }
     }
     /// What `kicad_edit`'s `create` would write for `path` (kicad/knew.rs): the new board or root schematic, and the project file when its
@@ -400,6 +439,19 @@ impl Agents {
         let shown = kc::route(path);
         let cwd = self.world().await.cwd(thread); let roots = [kc::design_root(&cwd), cwd];
         if let Some(why) = crate::present::viewer::show_refusal(kind, &shown, &roots) { return fail(&why) }
+        // If SolidCraft is already showing this exact CAD file and the file changed on disk,
+        // reload it before replying so `viewer_show` never leaves stale geometry in the live CAD pane.
+        let mut sc_reload_note: Option<String> = None;
+        if crate::solidcraft::is_cad(&shown) && !roots[0].is_empty() {
+            let abs = if crate::plat::fs::is_abs(&shown) {
+                shown.clone()
+            } else {
+                std::path::Path::new(&roots[0]).join(&shown).to_string_lossy().into_owned()
+            };
+            if let Err(why) = crate::solidcraft::embed::refresh_if_changed(&self.hub, &roots[0], &abs).await {
+                sc_reload_note = Some(why);
+            }
+        }
         // the window holding the project's embedded KiCad shows another frame (the person's strip tab): its pane is brought to this one,
         // unless KiCad is busy, which the answer says (issue 1355; a kicad_edit's own push never comes here while the page holds KiCad)
         let before = crate::files::kicad::watch::viewer_state(thread).0;
@@ -413,7 +465,12 @@ impl Agents {
         { let (hub, ann) = (self.hub.clone(), json!({"thread":thread,"path":shown.clone(),"kind":kind})); tokio::spawn(async move { hub.far_announce("viewer.show", &ann).await }); }
         // a CAD file: what it is (assembly, sub-assembly, part, export, build output, broken), from the project's catalog (solidcraft/catalog.rs)
         let about = |r: String, p: String| async move { if crate::solidcraft::is_cad(&p) { tokio::task::spawn_blocking(move || crate::solidcraft::catalog::describe(&r, &p)).await.ok().flatten() } else { None } };
-        let note = |mut v: Value, file: Option<Value>| { if !busy.is_empty() { v["kicad"] = json!(busy) } if let Some(f) = file { v["file"] = f } v };
+        let note = |mut v: Value, file: Option<Value>| {
+            if !busy.is_empty() { v["kicad"] = json!(busy) }
+            if let Some(ref why) = sc_reload_note { v["solidcraft_reload_skipped"] = json!(why) }
+            if let Some(f) = file { v["file"] = f }
+            v
+        };
         if !wait { let f = about(roots[0].clone(), shown.clone()).await; return (true, note(json!({"shown":shown}), f)) }
         // settled: the picture the client reports is, now or when it reports, exactly the page and source asked (already showing counts), in the frame
         // brought; a show the hub refused (a KiCad dialog is open) answers with its reason instead of waiting out the time
@@ -446,6 +503,34 @@ impl Agents {
         let f = about(roots[0].clone(), shown.clone()).await;
         (true, note(json!({"shown":shown,"viewer":now.2,"settled":ok}), f))
     }
+    /// Resolve a `viewer_render` / `viewer_show {render: true}` target, compiling tscircuit sources
+    /// to cached KiCad/GLB artifacts before passing them to `vrender`.
+    async fn resolve_render_target(self: &Arc<Self>, thread: &str, path: &str, a: &Value) -> Result<(String, Value), String> {
+        let mut args = a.clone();
+        if crate::files::kicad::tscircuit::is_source(path) {
+            let root = self.world().await.cwd(thread);
+            let raw_kind = a.get("kind").and_then(Value::as_str).unwrap_or("").trim();
+            let (kind, render_kind) = match raw_kind.to_ascii_lowercase().as_str() {
+                "" | "board" | "pcb" => (0, "pcb"),
+                "schematic" | "sch" => (1, "schematic"),
+                "3d" | "pcb3d" | "mech" => (2, "mech"),
+                _ => return Err("Choose board, schematic, or 3d for this circuit".into()),
+            };
+            let cli = crate::update::tsci::prepare(&self.hub, &root).await;
+            let rev = crate::files::kicad::tscircuit::project_revision(&root).await?;
+            let artifact = crate::files::kicad::tscircuit::artifact(&self.hub.cfg.home, &root, path, &rev, kind, &cli).await?;
+            if let Some(o) = args.as_object_mut() {
+                o.insert("kind".into(), json!(render_kind));
+            }
+            return Ok((artifact.to_string_lossy().into_owned(), args));
+        }
+        if let Some(o) = args.as_object_mut() {
+            if o.get("kind").and_then(Value::as_str).is_some_and(|k| k.eq_ignore_ascii_case("board")) {
+                o.insert("kind".into(), json!("pcb"));
+            }
+        }
+        Ok((path.to_string(), args))
+    }
     /// The MCP tool `viewer_render`: render `.kicad_sch`, `.kicad_pcb` (2D or 3D), or `.step`/`.stp`/`.glb`/`.stl` to cached PNGs for agent inspection.
     pub async fn viewer_render(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let raw = a.get("path").and_then(Value::as_str).unwrap_or("").trim();
@@ -459,22 +544,11 @@ impl Agents {
         };
         let routed = kc::route(&abs);
         let path = if std::path::Path::new(&routed).is_file() { routed } else { abs };
-        if crate::files::kicad::tscircuit::is_source(&path) {
-            let root = self.world().await.cwd(thread);
-            let kind = match a["kind"].as_str().unwrap_or("") {
-                "" | "board" | "pcb" => 0, "schematic" | "sch" => 1, "3d" | "pcb3d" | "mech" => 2,
-                _ => return fail("Choose board, schematic, or 3d for this circuit"),
-            };
-            let cli = self.hub.setting("tscircuit.path").await.unwrap_or_default();
-            let rev = match crate::files::kicad::tscircuit::project_revision(&root).await { Ok(rev) => rev, Err(error) => return fail(&error) };
-            let artifact = match crate::files::kicad::tscircuit::artifact(&self.hub.cfg.home, &root, &path, &rev, kind, &cli).await {
-                Ok(file) => file, Err(error) => return fail(&error),
-            };
-            let mut args = a.clone();
-            if kind == 2 { args["kind"] = json!("mech"); }
-            return crate::files::kicad::vrender::call(&self.hub, &artifact.to_string_lossy(), &args).await
-        }
-        crate::files::kicad::vrender::call(&self.hub, &path, a).await
+        let (target, args) = match self.resolve_render_target(thread, &path, a).await {
+            Ok(v) => v,
+            Err(error) => return fail(&error),
+        };
+        crate::files::kicad::vrender::call(&self.hub, &target, &args).await
     }
     /// Combined `viewer_show` + `viewer_render` when `viewer_show {render: true}` is called.
     pub async fn viewer_show_and_render(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
@@ -492,13 +566,11 @@ impl Agents {
         };
         let routed = kc::route(&abs);
         let resolved = if std::path::Path::new(&routed).is_file() { routed } else { abs };
-        let mut ra = a.clone();
-        if let Some(o) = ra.as_object_mut() {
-            if raw_kind.eq_ignore_ascii_case("board") {
-                o.insert("kind".into(), json!("pcb"));
-            }
-        }
-        match crate::files::kicad::vrender::render_inner(&self.hub, &resolved, &ra).await {
+        let render_res = match self.resolve_render_target(thread, &resolved, a).await {
+            Ok((target, ra)) => crate::files::kicad::vrender::render_inner(&self.hub, &target, &ra).await,
+            Err(e) => Err(e),
+        };
+        match render_res {
             Ok((mut meta, inline)) => {
                 if let (Some(mo), Some(so)) = (meta.as_object_mut(), show_val.as_object()) {
                     for (k, v) in so {
@@ -713,4 +785,153 @@ fn chrono_stamp() -> String {
 fn open_commits() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
     S.get_or_init(Default::default)
+}
+
+/// Pick the open document matching `path` from a `GetOpenDocuments` response (P3-2).
+///
+/// For PCB documents (`DOCTYPE_PCB` or `.kicad_pcb`), matches `board_filename` (and prefers
+/// matching `project.path` when present) so two `.kicad_pcb` files inside one `.kicad_pro`
+/// never silently target the wrong board. For schematics (`DOCTYPE_SCHEMATIC`), preserves
+/// hierarchical sheet selection by returning the open project schematic document.
+pub fn match_open_document(docs: &[Value], path: &str, kind: &str) -> Option<Value> {
+    if docs.is_empty() {
+        return None;
+    }
+    let is_pcb = kind == "DOCTYPE_PCB" || path.ends_with(".kicad_pcb");
+    if !is_pcb {
+        return docs.first().cloned();
+    }
+    fn base_of(p: &str) -> &str {
+        p.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+    }
+    fn dir_of(p: &str) -> &str {
+        let trimmed = p.trim_end_matches(['/', '\\']);
+        match trimmed.rfind(['/', '\\']) {
+            Some(0) => "/",
+            Some(i) => trimmed[..i].trim_end_matches(['/', '\\']),
+            None => "",
+        }
+    }
+    let want_file = base_of(path);
+    if want_file.is_empty() {
+        return (docs.len() == 1).then(|| docs[0].clone());
+    }
+    let any_named = docs
+        .iter()
+        .any(|d| d["board_filename"].as_str().is_some_and(|s| !s.is_empty()));
+    if !any_named {
+        return (docs.len() == 1).then(|| docs[0].clone());
+    }
+    let norm_dir = |p: &str| -> String {
+        p.replace('\\', "/").trim_end_matches('/').to_string()
+    };
+    let want_dir = norm_dir(dir_of(path));
+    let mut name_match: Option<&Value> = None;
+    for d in docs {
+        let Some(bf) = d["board_filename"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if base_of(bf) != want_file {
+            continue;
+        }
+        let proj_dir = norm_dir(d["project"]["path"].as_str().unwrap_or(""));
+        if !want_dir.is_empty() && !proj_dir.is_empty() {
+            if proj_dir == want_dir {
+                return Some(d.clone());
+            }
+            // Explicit directory conflict: never match a board from a different folder
+            continue;
+        }
+        if name_match.is_none() {
+            name_match = Some(d);
+        }
+    }
+    name_match.cloned()
+}
+
+#[cfg(test)]
+mod match_doc_tests {
+    use super::*;
+
+    #[test]
+    fn two_pcbs_in_one_project_match_by_exact_filename() {
+        let main_doc = json!({
+            "type": "DOCTYPE_PCB",
+            "board_filename": "main.kicad_pcb",
+            "project": {"name": "dual", "path": "/proj/dual"}
+        });
+        let aux_doc = json!({
+            "type": "DOCTYPE_PCB",
+            "board_filename": "aux.kicad_pcb",
+            "project": {"name": "dual", "path": "/proj/dual"}
+        });
+
+        // Only main.kicad_pcb is open; asking for aux.kicad_pcb must NOT return main.kicad_pcb
+        assert_eq!(
+            match_open_document(&[main_doc.clone()], "/proj/dual/aux.kicad_pcb", "DOCTYPE_PCB"),
+            None,
+            "must not silently target main.kicad_pcb when aux.kicad_pcb is requested"
+        );
+
+        // Both open: each path selects its exact board regardless of order
+        let both = vec![main_doc.clone(), aux_doc.clone()];
+        assert_eq!(
+            match_open_document(&both, "/proj/dual/aux.kicad_pcb", "DOCTYPE_PCB"),
+            Some(aux_doc.clone())
+        );
+        assert_eq!(
+            match_open_document(&both, "/proj/dual/main.kicad_pcb", "DOCTYPE_PCB"),
+            Some(main_doc.clone())
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_project_dir_and_ambiguous_unnamed_docs() {
+        let a = json!({
+            "type": "DOCTYPE_PCB",
+            "board_filename": "board.kicad_pcb",
+            "project": {"name": "a", "path": "/work/a"}
+        });
+        let b = json!({
+            "type": "DOCTYPE_PCB",
+            "board_filename": "board.kicad_pcb",
+            "project": {"name": "b", "path": "/work/b"}
+        });
+        assert_eq!(
+            match_open_document(&[a.clone(), b.clone()], "/work/b/board.kicad_pcb", "DOCTYPE_PCB"),
+            Some(b)
+        );
+        // Conflicting project.path must return None instead of falling back to same basename
+        assert_eq!(
+            match_open_document(&[a], "/work/c/board.kicad_pcb", "DOCTYPE_PCB"),
+            None
+        );
+        // Ambiguous unnamed docs must return None
+        let u1 = json!({"type": "DOCTYPE_PCB"});
+        let u2 = json!({"type": "DOCTYPE_PCB"});
+        assert_eq!(
+            match_open_document(&[u1.clone(), u2], "/work/a/board.kicad_pcb", "DOCTYPE_PCB"),
+            None
+        );
+        assert_eq!(
+            match_open_document(&[u1.clone()], "/work/a/board.kicad_pcb", "DOCTYPE_PCB"),
+            Some(u1)
+        );
+    }
+
+    #[test]
+    fn schematic_preserves_hierarchical_sheet_selection() {
+        let sch = json!({
+            "type": "DOCTYPE_SCHEMATIC",
+            "project": {"name": "dual", "path": "/proj/dual"}
+        });
+        // Sub-sheet path resolves to the open project schematic document
+        assert_eq!(
+            match_open_document(&[sch.clone()], "/proj/dual/power_supply.kicad_sch", "DOCTYPE_SCHEMATIC"),
+            Some(sch)
+        );
+    }
 }

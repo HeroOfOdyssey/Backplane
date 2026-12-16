@@ -10,9 +10,11 @@ import { renderMarkdown } from "../md";
 import type { PaneHandle } from "./panes";
 import type { CodeEditorHandle, CodeEditorOptions } from "./editor";
 import {
-  badgeOf, baseName, dragPayload, formatSize, fuzzyFilter, handoffOf, iconOf, joinPath, languageOf, menuFor, nameProblem, parentOf,
-  parseCsv, scopeLabel, sepOf, sortedOrder, viewerOf, type DiffMode, type MenuItem, type ViewerKind,
+  badgeOf, baseName, dragPayload, ext, formatSize, fuzzyFilter, handoffOf, iconOf, joinPath, languageOf, menuFor, nameProblem, parentOf,
+  isTextKind, parseCsv, scopeLabel, sepOf, sortedOrder, viewModes, viewerOf, type DiffMode, type MenuItem, type ViewerKind,
 } from "./files-model";
+import { mountMediaPlayer, type MediaPlayerHandle } from "./media-player";
+import { mountArchiveView, mountFontView, mountHexView, mountHtmlView, mountJsonView, rangeSource, type RichView } from "./rich-views";
 
 interface Entry { dir: boolean; size: number; name: string }
 interface Loaded { text: string; sha: string; size: number; binary: boolean; truncated: boolean }
@@ -33,6 +35,8 @@ interface Doc {
   loaded: boolean;
   conflict: string;
   line: number;
+  /** The bytes instead of the file's own viewer (the head's Hex switch). */
+  hex: boolean;
 }
 type EditorModule = { mountCodeEditor(host: HTMLElement, o: CodeEditorOptions): CodeEditorHandle };
 
@@ -48,6 +52,15 @@ function btn(cls: string, text: string, title?: string, onClick?: (e: MouseEvent
   if (title) { b.title = title; b.setAttribute("aria-label", title); }
   if (onClick) b.addEventListener("click", onClick);
   return b;
+}
+/** `a/b/../c` → `a/c`; a path that climbs out of the project gives "". */
+function normalizeRel(p: string): string {
+  const out: string[] = [];
+  for (const part of p.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (!out.length) return ""; out.pop(); } else out.push(part);
+  }
+  return out.join("/");
 }
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 const MOD = isMac ? "⌘" : "Ctrl+";
@@ -82,6 +95,8 @@ export function mountFilesExplorer(
   const docs: Doc[] = [];
   let active = -1;
   let editor: CodeEditorHandle | null = null;
+  /** The byte or media viewer on show (hex, archive, JSON tree, font, player): torn down before the next draw. */
+  let rich: RichView | MediaPlayerHandle | null = null;
   let editing: { kind: "rename" | "new-file" | "new-folder"; path: string; dir: string } | null = null;
   let flat: { path: string; dir: boolean; depth: number; size: number; hits?: number[] }[] = [];
   let sideW = Math.max(200, Math.min(520, Number(localStorage.getItem("bp.fx.side") || 270)));
@@ -512,7 +527,7 @@ export function mountFilesExplorer(
     let i = docs.findIndex((d) => d.path === path);
     if (i < 0) {
       const kind = viewerOf(path);
-      const doc: Doc = { path, kind, mode: asText || kind === "code" ? "edit" : "view", diff: "off", head: null, sha: "", saved: "", text: "", dirty: false, size: 0, binary: false, truncated: false, loaded: false, conflict: "", line };
+      const doc: Doc = { path, kind, mode: asText || kind === "code" ? "edit" : "view", diff: "off", head: null, sha: "", saved: "", text: "", dirty: false, size: 0, binary: false, truncated: false, loaded: false, conflict: "", line, hex: false };
       // one preview tab: an unedited one is replaced, as an editor's preview tab is
       const prev = docs.findIndex((d, k) => k === active && !d.dirty && d.mode === "view");
       if (prev >= 0 && docs.length >= 6) { docs.splice(prev, 1, doc); i = prev; } else { docs.push(doc); i = docs.length - 1; }
@@ -591,11 +606,18 @@ export function mountFilesExplorer(
     if (d.dirty) crumbs.append(el("span", "bp-fx-dirty", "Unsaved"));
     const acts = el("div", "bp-fx-acts");
     const textual = d.kind === "code" || d.mode === "edit";
-    if (d.kind === "markdown" || d.kind === "csv") {
+    const modes = viewModes(d.kind, d.path);
+    if (modes && !d.hex) {
       acts.append(seg([
-        { id: "view", label: d.kind === "markdown" ? "Preview" : "Table", title: d.kind === "markdown" ? "Rendered Markdown" : "Sortable table" },
+        { id: "view", label: modes.view, title: modes.viewTitle },
         { id: "edit", label: "Source", title: "Edit the text" },
       ], d.mode, (m) => { keepEditorText(); d.mode = m as Doc["mode"]; void drawDoc(); }));
+    }
+    if (!isTextKind(d.kind) && d.mode === "view") {
+      const hx = btn("bp-fx-ab" + (d.hex ? " is-on" : ""), "Hex", d.hex ? "Back to the viewer" : "The file's bytes, as hex and ASCII", () => { d.hex = !d.hex; void drawDoc(); });
+      hx.setAttribute("aria-pressed", String(d.hex));
+      hx.setAttribute("data-testid", "files-hex-toggle");
+      acts.append(hx);
     }
     if (textual && !d.binary) {
       acts.append(seg([
@@ -683,6 +705,7 @@ export function mountFilesExplorer(
   async function drawDoc(): Promise<void> {
     const gen = ++bodyGen;
     if (editor) { editor.destroy(); editor = null; }
+    if (rich) { rich.destroy(); rich = null; }
     body.replaceChildren();
     body.className = "bp-fx-body";
     const d = docs[active];
@@ -701,7 +724,14 @@ export function mountFilesExplorer(
     }
     api.onPageChange?.("files", baseName(d.path), baseName(d.path), d.path);
     const url = (inline: boolean) => `/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(d.path)}${inline ? "&inline=1" : ""}`;
-    const textual = d.kind === "code" || d.mode === "edit" || d.kind === "markdown" || d.kind === "csv";
+    const bytes = () => rangeSource(`/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(d.path)}&raw=1`, d.size);
+    const hooks = { status: (t: string) => { if (docs[active] === d && gen === bodyGen) drawStatus(d, t); }, note };
+    if (d.hex && d.mode === "view" && !isTextKind(d.kind)) {
+      drawStatus(d);
+      rich = mountHexView(body, bytes(), hooks);
+      return;
+    }
+    const textual = isTextKind(d.kind) || d.mode === "edit";
     if (textual && !d.loaded) {
       body.append(el("div", "bp-fx-empty", "Loading…"));
       try { await loadDoc(d); } catch (e) { if (gen === bodyGen) { body.replaceChildren(el("div", "bp-fx-empty is-bad", e instanceof Error ? e.message : String(e))); } return; }
@@ -710,8 +740,10 @@ export function mountFilesExplorer(
       drawHead(d);
     }
     if (textual && d.binary) {
-      body.append(card(d, "This file is binary", "It has no text to show or edit here.", url(false)));
-      drawStatus(d); return;
+      // no text to show or edit: its bytes, as any binary's
+      drawStatus(d);
+      rich = mountHexView(body, bytes(), hooks);
+      return;
     }
     if (d.mode === "edit" || d.kind === "code") {
       body.classList.add("is-editor");
@@ -750,7 +782,45 @@ export function mountFilesExplorer(
         return;
       }
       case "csv": return drawCsv(d);
-      case "image": return drawImage(d, url(true));
+      case "json": rich = mountJsonView(body, d.text, d.path, hooks); return;
+      case "html": {
+        // from its text, sanitised (rich-views.ts): the hub never serves a page as a page
+        if (!d.loaded) {
+          try { await loadDoc(d); } catch (e) { if (gen === bodyGen) body.replaceChildren(el("div", "bp-fx-empty is-bad", e instanceof Error ? e.message : String(e))); return; }
+          if (gen !== bodyGen) return;
+        }
+        rich = mountHtmlView(body, d.text, {
+          resolve: (src) => `/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(normalizeRel(joinPath(parentOf(d.path), src.split(/[?#]/)[0])))}&inline=1`,
+          openLink: api.openLink ? (href) => api.openLink?.(href) : undefined,
+        });
+        drawStatus(d, d.truncated ? "Showing the first part" : "");
+        return;
+      }
+      case "archive": rich = mountArchiveView(body, bytes(), d.path, hooks); return;
+      case "font": rich = mountFontView(body, bytes(), hooks); return;
+      case "binary": rich = mountHexView(body, bytes(), hooks); return;
+      case "audio": {
+        const w = el("div", "bp-fx-audio");
+        const p = mountMediaPlayer({
+          kind: "audio", src: url(true), title: baseName(d.path), downloadUrl: url(false),
+          onMeta: (m) => hooks.status(`${Math.floor(m.duration / 60)}:${String(Math.floor(m.duration % 60)).padStart(2, "0")}`),
+          onError: () => { if (gen === bodyGen) w.replaceChildren(card(d, "This sound does not play in the browser", "Download it, or open it with the default app.", url(false))); },
+        });
+        rich = p;
+        w.append(p.el);
+        body.append(w);
+        return;
+      }
+      case "image": {
+        if (ext(d.path) !== "svg") return drawImage(d, url(true));
+        // a drawing is shown from its text, as an inert picture (an <img> runs no script and fetches nothing): the hub never serves SVG as itself
+        if (!d.loaded) {
+          try { await loadDoc(d); } catch (e) { if (gen === bodyGen) body.replaceChildren(el("div", "bp-fx-empty is-bad", e instanceof Error ? e.message : String(e))); return; }
+          if (gen !== bodyGen) return;
+        }
+        if (d.truncated || d.binary) { body.append(card(d, "This drawing is too large to show here", "Download it, or open it with the default app.", url(false))); return; }
+        return drawImage(d, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(d.text)}`);
+      }
       case "pdf": {
         const f = el("iframe", "bp-fx-pdf");
         f.title = baseName(d.path);
@@ -760,11 +830,13 @@ export function mountFilesExplorer(
       }
       case "video": {
         const w = el("div", "bp-fx-video");
-        const v = el("video");
-        v.controls = true; v.preload = "metadata"; v.src = url(true);
-        v.addEventListener("loadedmetadata", () => drawStatus(d, `${v.videoWidth}×${v.videoHeight} · ${Math.floor(v.duration / 60)}:${String(Math.round(v.duration % 60)).padStart(2, "0")}`));
-        v.addEventListener("error", () => w.replaceChildren(card(d, "This video does not play in the browser", "Download it, or open it with the default app.", url(false))));
-        w.append(v);
+        const p = mountMediaPlayer({
+          kind: "video", src: url(true), title: baseName(d.path), downloadUrl: url(false),
+          onMeta: (m) => hooks.status(`${m.width}×${m.height} · ${Math.floor(m.duration / 60)}:${String(Math.floor(m.duration % 60)).padStart(2, "0")}`),
+          onError: () => { if (gen === bodyGen) w.replaceChildren(card(d, "This video does not play in the browser", "Download it, or open it with the default app.", url(false))); },
+        });
+        rich = p;
+        w.append(p.el);
         body.append(w);
         return;
       }
@@ -872,11 +944,14 @@ export function mountFilesExplorer(
     img.alt = baseName(d.path);
     img.draggable = false;
     let z = 1, x = 0, y = 0, fit = 1;
+    /** An SVG with a viewBox and no width or height: the browser gives it no natural size, so it gets a nominal one and scales freely. */
+    let sizeless = false;
     const zl = el("span", "bp-fx-zoom", "Fit");
     const applyT = () => { img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; zl.textContent = `${Math.round(z * 100)}%`; };
     const doFit = () => {
-      const w = img.naturalWidth || 1, h = img.naturalHeight || 1;
-      fit = Math.min((stageEl.clientWidth - 32) / w, (stageEl.clientHeight - 32) / h, 1);
+      const w = img.naturalWidth || img.offsetWidth || 1, h = img.naturalHeight || img.offsetHeight || 1;
+      // a drawing with no size of its own fills the pane; pixels never grow past 1:1 on their own
+      fit = Math.min((stageEl.clientWidth - 32) / w, (stageEl.clientHeight - 32) / h, sizeless ? Infinity : 1);
       z = fit; x = (stageEl.clientWidth - w * z) / 2; y = (stageEl.clientHeight - h * z) / 2; applyT();
     };
     const zoomAt = (f: number, cx: number, cy: number) => { const nz = Math.max(0.05, Math.min(32, z * f)); x = cx - (cx - x) * (nz / z); y = cy - (cy - y) * (nz / z); z = nz; applyT(); };
@@ -887,8 +962,37 @@ export function mountFilesExplorer(
       btn("bp-fx-ab", "1:1", "Actual pixels", () => { zoomAt(1 / z, stageEl.clientWidth / 2, stageEl.clientHeight / 2); }),
       btn("bp-fx-ab", "◐", "Checkerboard / plain background", () => stageEl.classList.toggle("is-plain")),
     );
-    img.addEventListener("load", () => { doFit(); drawStatus(d, `${img.naturalWidth} × ${img.naturalHeight} px`); });
-    img.addEventListener("error", () => stageEl.replaceChildren(el("div", "bp-fx-empty is-bad", "This picture could not be shown")));
+    const dims = el("span", "bp-fx-imgdims");
+    bar.append(dims);
+    const applyBase = applyT;
+    // past 3× the pixels are the point: no smoothing
+    const applyAll = () => { applyBase(); img.classList.toggle("is-pixel", z >= 3 && !sizeless); };
+    img.addEventListener("load", () => {
+      sizeless = !img.naturalWidth || !img.naturalHeight;
+      if (sizeless) img.style.width = "512px";
+      doFit(); applyAll();
+      const what = sizeless ? "Vector, no fixed size" : `${img.naturalWidth} × ${img.naturalHeight} px`;
+      dims.textContent = d.size ? `${what} · ${formatSize(d.size)}` : what;
+      drawStatus(d, what);
+    });
+    img.addEventListener("error", () => { body.replaceChildren(card(d, "This picture does not show in the browser", "Download it, open it with the default app, or see its bytes with Hex.", `/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(d.path)}`)); });
+    // the pane resized: a fitted picture stays fitted, a zoomed one stays where it is
+    const ro = new ResizeObserver(() => { if (img.complete && Math.abs(z - fit) < 0.001) doFit(); });
+    ro.observe(stageEl);
+    stageEl.tabIndex = 0;
+    stageEl.addEventListener("keydown", (e) => {
+      const cx = stageEl.clientWidth / 2, cy = stageEl.clientHeight / 2;
+      if (e.key === "+" || e.key === "=") zoomAt(1.25, cx, cy);
+      else if (e.key === "-" || e.key === "_") zoomAt(1 / 1.25, cx, cy);
+      else if (e.key === "0" || e.key === "f" || e.key === "F") doFit();
+      else if (e.key === "1") zoomAt(1 / z, cx, cy);
+      else if (e.key.startsWith("Arrow")) { const s = e.shiftKey ? 200 : 40; x += e.key === "ArrowLeft" ? s : e.key === "ArrowRight" ? -s : 0; y += e.key === "ArrowUp" ? s : e.key === "ArrowDown" ? -s : 0; applyT(); }
+      else return;
+      e.preventDefault();
+      img.classList.toggle("is-pixel", z >= 3 && !sizeless);
+    });
+    stageEl.addEventListener("wheel", () => img.classList.toggle("is-pixel", z >= 3 && !sizeless), { passive: true });
+    rich = { destroy: () => ro.disconnect() };
     stageEl.addEventListener("wheel", (e) => { e.preventDefault(); const r = stageEl.getBoundingClientRect(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
     let drag: { sx: number; sy: number; x: number; y: number } | null = null;
     stageEl.addEventListener("pointerdown", (e) => { drag = { sx: e.clientX, sy: e.clientY, x, y }; stageEl.setPointerCapture(e.pointerId); stageEl.classList.add("is-panning"); });
@@ -931,7 +1035,7 @@ export function mountFilesExplorer(
     if (!alive) return;
     if ((changed || gitChanged) && !editing && menu.hidden) { if (changed) allPaths = null; drawTree(); }
     const d = docs[active];
-    if (d && d.loaded && !d.conflict && (d.kind === "code" || d.mode === "edit" || d.kind === "markdown" || d.kind === "csv")) {
+    if (d && d.loaded && !d.conflict && (isTextKind(d.kind) || d.mode === "edit")) {
       try {
         const r = await rpc<Loaded>("files.load", { path: d.path });
         if (r.sha !== d.sha && docs[active] === d) {
@@ -955,6 +1059,7 @@ export function mountFilesExplorer(
       alive = false;
       clearInterval(live);
       if (editor) editor.destroy();
+      if (rich) { rich.destroy(); rich = null; }
       document.removeEventListener("mousedown", outside, true);
       document.removeEventListener("keydown", onKey);
       window.removeEventListener("beforeunload", beforeUnload);

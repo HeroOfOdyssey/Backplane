@@ -12,12 +12,30 @@ pub struct Plan { pub events: Vec<Value>, pub reply: Value, /// a running turn t
 /// One entry of a thread as the handoff text reads it: a message or an activity row.
 #[derive(Clone, Debug)]
 pub struct Line { pub id: String, pub msg: bool, pub role: String, pub kind: String, pub text: String }
+/// Pre-bounded tail metadata for `hand_text` when only the newest entries fitting `HAND_BUDGET`
+/// plus the earliest user message and omitted count were hydrated.
+#[derive(Clone, Debug, Default)]
+pub struct HandoffTail {
+    /// Additional entries older than `Ctx::entries` that were omitted without hydrating.
+    pub extra_omitted: usize,
+    /// Earliest `hand_line` of a user message across the omitted tail, if any.
+    pub first_user_line: Option<String>,
+}
 /// The entries of the thread a request names (`thread`), newest first, for the requests that hand its conversation over.
 #[derive(Default)]
-pub struct Ctx { pub entries: Vec<Line>, pub buy: Buy }
+pub struct Ctx { pub entries: Vec<Line>, pub handoff: Option<HandoffTail>, pub buy: Buy, pub cancel_buy: CancelBuy }
+impl Ctx {
+    /// Total entries represented by this context (`entries.len() + handoff.extra_omitted`).
+    pub fn total_entries(&self) -> usize {
+        self.entries.len() + self.handoff.as_ref().map_or(0, |h| h.extra_omitted)
+    }
+}
 /// What `order.buy` asks of the settings (read from the hub's model: the fold keeps only a few, and a saved fold would not know older ones).
 #[derive(Default)]
 pub struct Buy { pub on: bool, pub buying: bool, pub last: String }
+/// What `order.cancel` reads from settings so it can validate quote state and clear `buy.<thread>` / `buy.last.<src>`.
+#[derive(Default)]
+pub struct CancelBuy { pub src: String, pub last: String, pub quote: String }
 
 /// The requests that read the thread's whole conversation.
 pub fn needs_entries(m: &str) -> bool { matches!(m, "thread.fork" | "thread.back" | "thread.provider" | "thread.move_project" | "accounts.select" | "accounts.choose" | "fallback.switch") }
@@ -262,6 +280,7 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
         "thread.fork" => fork(f, at, id, &th, cx),
         "thread.back" => back(f, at, id, &th, cx),
         "order.buy" => buy(f, at, id, &th, &cx.buy),
+        "order.cancel" => cancel_buy(f, at, id, &th, p, &cx.cancel_buy),
         _ => None,
     }
 }
@@ -335,9 +354,9 @@ fn move_project(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx) -> Option<Pl
     for (m, _) in f.queue(&th) {
         if m.starts_with("handoff:move:") { ev.push(json!({"$":"QueueRemoved","thread":th,"msg":m,"at":at})); }
     }
-    if !cx.entries.is_empty() {
+    if cx.total_entries() > 0 {
         let why = format!("This chat was moved into the project \"{}\" ({}). Continue here in the project folder; the conversation so far, oldest first:", pr.title, pr.root);
-        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:move:{n}"),"text":hand_text(&why, &cx.entries, &th),"at":at}));
+        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:move:{n}"),"text":hand_text_with_tail(&why, &cx.entries, cx.handoff.as_ref(), &th),"at":at}));
     }
     ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("p", at, n),"tone":"info","kind":"project","summary":format!("Moved to {}", pr.title),"at":at}));
     let reply = json!({"t":"reply","id":id,"ok":true,"thread":th,"project":project});
@@ -381,8 +400,9 @@ fn modes(f: &Fold, at: u64, id: &Value, p: &Value) -> Option<Plan> {
 
 // ---- handing a conversation over --------------------------------------------------------------------
 
+pub(crate) const HAND_BUDGET: usize = 16000;
 fn cut(t: &str, n: usize) -> String { if t.chars().count() > n { format!("{} ...[{} more characters]", t.chars().take(n).collect::<String>(), t.chars().count() - n) } else { t.to_string() } }
-fn hand_line(l: &Line) -> String {
+pub(crate) fn hand_line(l: &Line) -> String {
     if l.msg { format!("{}: {}", match l.role.as_str() { "user" => "User", "assistant" => "Assistant", _ => "Note" }, cut(&l.text, 4000)) }
     else { format!("Tool {}{}: {}", l.kind, if l.role == "error" { " (failed)" } else { "" }, cut(&l.text, 300)) }
 }
@@ -391,12 +411,23 @@ fn switch_note(l: &Line) -> bool { !l.msg && matches!(l.kind.as_str(), "provider
 /// Hand.text: why it is here, the newest entries that fit the budget (oldest first), how many older ones were left out, and where it ends.
 /// `es` newest first.
 pub fn hand_text(why: &str, es: &[Line], th: &str) -> String {
-    let (mut left, mut lines, mut full, mut omitted) = (16000usize, Vec::<String>::new(), false, 0usize);
+    hand_text_with_tail(why, es, None, th)
+}
+/// `hand_text` with an optional pre-bounded `HandoffTail` representing older entries omitted without hydrating.
+pub fn hand_text_with_tail(why: &str, es: &[Line], tail: Option<&HandoffTail>, th: &str) -> String {
+    let (mut left, mut lines, mut full, mut omitted) = (HAND_BUDGET, Vec::<String>::new(), false, 0usize);
     for e in es {
         let l = hand_line(e); let n = 1 + l.chars().count();
         if !full && n <= left { left -= n; lines.insert(0, l) } else { full = true; omitted += 1 }
     }
-    let first = es.iter().rev().find(|e| e.msg && e.role == "user").map(hand_line).unwrap_or_default();
+    omitted += tail.map_or(0, |t| t.extra_omitted);
+    let first = if omitted > 0 {
+        tail.and_then(|t| t.first_user_line.clone())
+            .or_else(|| es.iter().rev().find(|e| e.msg && e.role == "user").map(hand_line))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut body: Vec<String> = vec![];
     if omitted > 0 { body.push(cut(&first, 2000)); body.push(format!("[{omitted} earlier items left out; thread_read with threadId {th} has them all]")) }
     body.extend(lines);
@@ -430,6 +461,52 @@ fn buy(f: &Fold, at: u64, id: &Value, src: &str, b: &Buy) -> Option<Plan> {
     Some(Plan { events: ev, reply: made(id, &th), stop: None, wt: None, scratch: None, chat: None, act: Some(("post", th, "Buy it".to_string())) })
 }
 
+/// Cancel an active unpaid order (or dismiss a terminal order card) on a buy thread, clearing `buy.<th_id>`, `buy.last.<src>`,
+/// `order.wait.<th_id>`, `order.quote.<th_id>`, closing any open order asks, and interrupting any running order-prep turn.
+fn cancel_buy(f: &Fold, at: u64, id: &Value, th: &str, p: &Value, cb: &CancelBuy) -> Option<Plan> {
+    let no = |m: &str| Some(Plan { events: vec![], reply: err(id, m), stop: None, wt: None, scratch: None, chat: None, act: None });
+    let Some(t) = f.threads.get(th).filter(|t| !t.deleted) else { return no("no such thread") };
+    if cb.src.is_empty() { return no("no active order on this thread") }
+    let q: Value = serde_json::from_str(&cb.quote).unwrap_or(Value::Null);
+    let qstate = q.get("state").and_then(Value::as_str).unwrap_or("");
+    let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if !crate::settings::order_view::can_cancel_state(qstate) && !force {
+        return no("Cannot cancel an order that has already been paid or placed");
+    }
+    let mut ev = vec![
+        json!({"$":"SettingSet","key":format!("buy.{th}"),"value":"","at":at}),
+        json!({"$":"SettingSet","key":format!("order.wait.{th}"),"value":"","at":at}),
+        json!({"$":"SettingSet","key":format!("order.quote.{th}"),"value":"","at":at}),
+    ];
+    if cb.last == th {
+        ev.push(json!({"$":"SettingSet","key":format!("buy.last.{}", cb.src),"value":"","at":at}));
+    }
+    let mut closed_asks = 0usize;
+    for (aid, ask) in &f.asks {
+        if ask.thread == th && (ask.tool.starts_with("order_ask") || ask.tool == "order_quote") {
+            ev.push(json!({"$":"AskClosed","id":aid,"answer":"cancelled","at":at}));
+            if ask.tool == crate::settings::order_view::PICK_TOOL {
+                ev.push(json!({"$":"SettingSet","key":crate::settings::order_view::pick_key(aid),"value":"","at":at}));
+            }
+            closed_asks += 1;
+        }
+    }
+    let reason = s(p, "reason", "");
+    let base = if crate::settings::order_view::is_terminal_state(qstate) { "Order dismissed" } else { "Order cancelled" };
+    let summary = if reason.trim().is_empty() { base.to_string() } else { format!("{base}: {}", reason.trim()) };
+    ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", at, f.n()),"tone":"info","kind":"order","summary":summary,"at":at}));
+    let stop = (t.turn == "running").then(|| th.to_string());
+    Some(Plan {
+        events: ev,
+        reply: json!({"t":"reply","id":id,"ok":true,"thread":th,"cancelled":true,"closed_asks":closed_asks}),
+        stop,
+        wt: None,
+        scratch: None,
+        chat: None,
+        act: None,
+    })
+}
+
 fn fork(f: &Fold, at: u64, id: &Value, src: &str, cx: &Ctx) -> Option<Plan> {
     let Some(t) = f.threads.get(src) else { return Some(Plan { events: vec![], reply: err(id, "no such thread"), stop: None, wt: None, scratch: None, chat: None, act: None }) };
     let n = f.n(); let th = hub_id("t", at, n);
@@ -448,7 +525,7 @@ fn fork(f: &Fold, at: u64, id: &Value, src: &str, cx: &Ctx) -> Option<Plan> {
         json!({"$":"ThreadForked","id":th,"source":src,"at":at})]);
     ev.extend(account_forked(f, &th, src, at));
     ev.extend([
-        json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:{src}"),"text":hand_text(&why, &cx.entries, src),"at":at}),
+        json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:{src}"),"text":hand_text_with_tail(&why, &cx.entries, cx.handoff.as_ref(), src),"at":at}),
         json!({"$":"ActivityLogged","thread":src,"act":hub_id("k", at, n),"tone":"info","kind":"fork","summary":format!("Forked into \"Fork: {}\"", t.title),"at":at})]);
     // a fork with no worktree of its own shares the source's folder: it says so
     if !scratch && !chat && t.worktree.is_empty() {
@@ -464,7 +541,7 @@ fn back(f: &Fold, at: u64, id: &Value, fork: &str, cx: &Ctx) -> Option<Plan> {
     let n = f.n(); let title = |x: &str| f.threads.get(x).map(|t| t.title.clone()).unwrap_or_default();
     let why = format!("Work done in a fork of this thread, \"{}\" ({fork}), brought back here. Its files stay on its own branch; what was said and done there, oldest first:", title(fork));
     done(vec![
-        json!({"$":"TurnQueued","thread":src,"msg":format!("handoff:back:{fork}:{n}"),"text":hand_text(&why, &cx.entries, fork),"at":at}),
+        json!({"$":"TurnQueued","thread":src,"msg":format!("handoff:back:{fork}:{n}"),"text":hand_text_with_tail(&why, &cx.entries, cx.handoff.as_ref(), fork),"at":at}),
         json!({"$":"ActivityLogged","thread":src,"act":hub_id("k", at, n),"tone":"info","kind":"fork","summary":format!("The work of \"{}\" goes with the next message", title(fork)),"at":at}),
         json!({"$":"ActivityLogged","thread":fork,"act":hub_id("k", at, n + 1),"tone":"info","kind":"fork","summary":format!("Brought back to \"{}\"", title(&src)),"at":at})], id)
 }
@@ -498,7 +575,11 @@ fn switch(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, auto: bool) -> Opt
     if let Some(e) = p.get("effort").and_then(Value::as_str) { ev.push(json!({"$":"SettingSet","key":format!("effort.{th}"),"value":effort_of(&to, e),"at":at})) }
     // what `to` has not seen, less Backplane's own switch notes ("Now on codex"): going back to the agent whose session the thread holds, with nothing
     // done meanwhile, resumes that session with no handoff
-    let missed_es: Vec<Line> = cx.entries[..missed.min(cx.entries.len())].iter().filter(|l| !switch_note(l)).cloned().collect();
+    let missed_es: Vec<Line> = if seen == 0 {
+        Vec::new()
+    } else {
+        cx.entries[..missed.min(cx.entries.len())].iter().filter(|l| !switch_note(l)).cloned().collect()
+    };
     let missed = if seen == 0 { missed } else { missed_es.len() };
     if missed != 0 {
         let why = if seen == 0 {
@@ -512,8 +593,21 @@ fn switch(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, auto: bool) -> Opt
         } else {
             format!("This thread went on with {from} since you ({to}) last took part. What happened meanwhile, oldest first:")
         };
-        let es = if seen == 0 { &cx.entries[..missed.min(cx.entries.len())] } else { &missed_es[..] };
-        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:{n}"),"text":hand_text(&why, es, &th),"at":at}))
+        let text = if seen == 0 {
+            let es = &cx.entries[..missed.min(cx.entries.len())];
+            let tail = cx.handoff.as_ref().and_then(|h| {
+                if missed > cx.entries.len() && h.extra_omitted > 0 {
+                    let cap = (missed - cx.entries.len()).min(h.extra_omitted);
+                    Some(HandoffTail { extra_omitted: cap, first_user_line: h.first_user_line.clone() })
+                } else {
+                    None
+                }
+            });
+            hand_text_with_tail(&why, es, tail.as_ref(), &th)
+        } else {
+            hand_text(&why, &missed_es, &th)
+        };
+        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:{n}"),"text":text,"at":at}))
     }
     let waiting = !auto && waits(f, &th); // Switch.go: AgentStop unless Config.waits, on the state before the hold
     if !auto { ev.extend(hold(f, &th, at)) }
@@ -695,6 +789,41 @@ fn start(f: &Fold, at: u64, id: &Value, p: &Value) -> Option<Plan> {
         let mut f = fold(); let off = go(&f, 100, &Buy::default()); assert!(off.events.is_empty()); assert_eq!(off.reply["error"], "Ordering is off: turn it on in Settings to buy");
         let again = go(&f, 100, &Buy { on: true, buying: true, ..Default::default() }); assert!(again.events.is_empty() && again.act.is_none()); assert_eq!(again.reply["thread"], "t1");
         f.threads.get_mut("t1").unwrap().deleted = true; assert_eq!(go(&f, 100, &on()).reply["error"], "no such thread");
+    }
+    #[test] fn order_cancel_clears_buy_state_closes_asks_and_stops_running_turn() {
+        let mut f = fold();
+        f.threads.insert("b1".into(), T { project: "p".into(), title: "Buy: Lamp".into(), turn: "running".into(), ..Default::default() });
+        f.asks.insert("q1".into(), super::super::fold::Ask { thread: "b1".into(), kind: "input".into(), tool: "order_ask.pick".into() });
+        f.asks.insert("q2".into(), super::super::fold::Ask { thread: "b1".into(), kind: "approval".into(), tool: "Bash".into() });
+        let cb = CancelBuy { src: "t1".into(), last: "b1".into(), quote: String::new() };
+        let pl = cancel_buy(&f, 200, &json!(1), "b1", &json!({"reason": "clicked by mistake"}), &cb).unwrap();
+        assert_eq!(pl.reply["ok"], true);
+        assert_eq!(pl.reply["cancelled"], true);
+        assert_eq!(pl.reply["closed_asks"], 1);
+        assert_eq!(pl.stop.as_deref(), Some("b1"));
+        assert!(pl.events.iter().any(|e| e["key"] == "buy.b1" && e["value"] == ""));
+        assert!(pl.events.iter().any(|e| e["key"] == "buy.last.t1" && e["value"] == ""));
+        assert!(pl.events.iter().any(|e| e["key"] == "order.wait.b1" && e["value"] == ""));
+        assert!(pl.events.iter().any(|e| e["key"] == "order.quote.b1" && e["value"] == ""));
+        assert!(pl.events.iter().any(|e| e["$"] == "AskClosed" && e["id"] == "q1"));
+        assert!(!pl.events.iter().any(|e| e["$"] == "AskClosed" && e["id"] == "q2"), "non-order asks stay untouched");
+        assert!(pl.events.iter().any(|e| e["$"] == "ActivityLogged" && e["summary"] == "Order cancelled: clicked by mistake"));
+    }
+    #[test] fn order_cancel_refuses_paid_order_unless_forced_and_allows_terminal_dismiss() {
+        let mut f = fold();
+        f.threads.insert("b1".into(), T { project: "p".into(), title: "Buy: Lamp".into(), ..Default::default() });
+        let paid = CancelBuy { src: "t1".into(), last: "b1".into(), quote: r#"{"id":"q1","state":"paid"}"#.into() };
+        let r = cancel_buy(&f, 200, &json!(1), "b1", &json!({}), &paid).unwrap();
+        assert_eq!(r.reply["ok"], false);
+        assert!(r.reply["error"].as_str().unwrap().contains("paid or placed"));
+        let forced = cancel_buy(&f, 200, &json!(1), "b1", &json!({"force": true}), &paid).unwrap();
+        assert_eq!(forced.reply["ok"], true);
+        let done_cb = CancelBuy { src: "t1".into(), last: "b1".into(), quote: r#"{"id":"q1","state":"delivered"}"#.into() };
+        let dismissed = cancel_buy(&f, 200, &json!(1), "b1", &json!({}), &done_cb).unwrap();
+        assert_eq!(dismissed.reply["ok"], true);
+        assert!(dismissed.events.iter().any(|e| e["$"] == "ActivityLogged" && e["summary"] == "Order dismissed"));
+        let no_order = cancel_buy(&f, 200, &json!(1), "b1", &json!({}), &CancelBuy::default()).unwrap();
+        assert_eq!(no_order.reply["error"], "no active order on this thread");
     }
 }
 

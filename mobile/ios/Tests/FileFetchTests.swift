@@ -65,5 +65,29 @@ check(FileFetch.step(code: 502, have: 0, contentRange: nil, contentLength: 0) ==
 check(FileFetch.complete(have: 100, total: 100) && !FileFetch.complete(have: 99, total: 100) && !FileFetch.complete(have: 100, total: -1), "complete")
 check(FileFetch.backoff(1) == 1 && FileFetch.backoff(2) == 2 && FileFetch.backoff(9) == 30, "backoff")
 
+// self-contained HTML report preview policy (#2433)
+check(DHTMLReportPreview.isHTMLPath("reports/board.html") && DHTMLReportPreview.isHTMLPath("VIEW.HTM") && !DHTMLReportPreview.isHTMLPath("readme.md"), "html ext check")
+let sampleHTML = Data("<!doctype html><html><HEAD><title>R</title></HEAD><body><script>1+1</script></body></html>".utf8)
+check(DHTMLReportPreview.isPreviewable(path: "report.html", data: sampleHTML), "previewable html")
+check(!DHTMLReportPreview.isPreviewable(path: "report.html", data: Data([0, 1, 2])), "reject NUL bytes")
+check(!DHTMLReportPreview.isPreviewable(path: "report.html", data: Data(repeating: 65, count: DHTMLReportPreview.maxBytes + 1)), "reject >8MB html")
+let isolated = DHTMLReportPreview.isolatedHTML(from: sampleHTML)
+check(isolated.hasPrefix("<!doctype html>\n\(DHTMLReportPreview.cspMeta)\n<html><HEAD>"), "CSP injected right after the doctype")
+let noHead = DHTMLReportPreview.isolatedHTML(from: Data("<div>hi</div>".utf8))
+check(noHead.hasPrefix(DHTMLReportPreview.cspMeta), "CSP prepended when no doctype")
+// the policy comes before any script the file holds, wherever the file puts its <head> (or a decoy one)
+func cspFirst(_ html: String) -> Bool {
+    let out = DHTMLReportPreview.isolatedHTML(from: Data(html.utf8))
+    guard let csp = out.range(of: DHTMLReportPreview.cspMeta) else { return false }
+    if let script = out.range(of: "<script", options: .caseInsensitive), script.lowerBound < csp.lowerBound { return false }
+    return out.components(separatedBy: DHTMLReportPreview.cspMeta).count == 2
+}
+check(cspFirst("<!DOCTYPE html><html><script>fetch('https://example.com')</script><head><title>R</title></head><body></body></html>"), "script before <head> is still after the CSP")
+check(cspFirst("<script>1</script><!doctype html><head></head>"), "script before a late doctype is still after the CSP")
+check(cspFirst("<!-- <head> --><script>1</script><html><head></head></html>"), "decoy <head> in a comment does not move the CSP")
+check(cspFirst("\u{FEFF}  <!doctype html>\n<html><body><script>1</script></body></html>"), "BOM and leading space before the doctype")
+check(DHTMLReportPreview.allowsNavigation(url: nil) && DHTMLReportPreview.allowsNavigation(url: URL(string: "about:blank")), "allow initial about:blank")
+check(!DHTMLReportPreview.allowsNavigation(url: URL(string: "https://example.com")) && !DHTMLReportPreview.allowsNavigation(url: URL(string: "file:///etc/passwd")), "block external and file navigations")
+
 if failed == 0 { print("file fetch: ok") }
 exit(failed == 0 ? 0 : 1)

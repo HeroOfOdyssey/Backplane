@@ -26,15 +26,31 @@ pub struct Made {
 pub fn read_board(bytes: &[u8], models: &Path) -> Result<Board, String> {
     if crate::files::altium::is_cfb(bytes) { crate::files::altium::board3d::board(bytes, models) } else { parse::board(bytes) }
 }
+/// Footprints-only fast path for cached 3D board opens and prewarm: skips tracks, vias, zones, pads, and silkscreen for `.kicad_pcb`.
+pub fn read_board_footprints(bytes: &[u8], models: &Path) -> Result<Board, String> {
+    if crate::files::altium::is_cfb(bytes) { crate::files::altium::board3d::board(bytes, models) } else { parse::board_footprints(bytes) }
+}
 /// Where the part models a board carries are written out (the models cache's `embedded`).
 fn models_dir() -> PathBuf { super::models::Cache::standard().embedded_dir() }
+
+/// Read the optional companion `<board>.kicad_pcb.backplane.json` carrying rigid-flex board structure.
+pub fn companion_bytes(board_path: &Path) -> Option<Vec<u8>> {
+    let mut os = board_path.as_os_str().to_os_string();
+    os.push(".backplane.json");
+    std::fs::read(PathBuf::from(os)).ok()
+}
 
 /// The bare board straight from its file: parsed, every layer meshed, as the `solid` the clients draw.
 pub fn board_model(bytes: &[u8]) -> Result<Made, String> { board_model_in(bytes, &models_dir()) }
 /// `board_model`, a board's own models written into `models`.
 pub fn board_model_in(bytes: &[u8], models: &Path) -> Result<Made, String> {
+    board_model_with_meta_in(bytes, None, models)
+}
+/// `board_model_in`, optionally applying companion `<board>.kicad_pcb.backplane.json` rigid-flex regions.
+pub fn board_model_with_meta_in(bytes: &[u8], meta: Option<&[u8]>, models: &Path) -> Result<Made, String> {
     let t = Instant::now();
-    let board = read_board(bytes, models)?;
+    let mut board = read_board(bytes, models)?;
+    if let Some(m) = meta { board.flex_regions = parse::parse_board_structure(m); }
     let parse_ms = t.elapsed().as_secs_f64() * 1000.0;
     let t = Instant::now();
     let layers = mesh::layers_within(&board, board_budget(&board));
@@ -51,22 +67,33 @@ pub fn board_budget(b: &Board) -> usize {
     if parts > 150 { mesh::MOST_TRIS_WITH_PARTS } else { mesh::MOST_TRIS }
 }
 /// `board_model`, kept by the file's content in `dir` across restarts, worktrees and saved versions: the solid and the seat are read back
-/// (Thunderscope: 1.7 s to mesh, a few ms to read 6 MB), the board parsed again (its parts are planned from it). A model read back has no
+/// (Thunderscope: 1.7 s to mesh, a few ms to read 6 MB), and only the board's footprints are parsed to plan its parts. A model read back has no
 /// `layers` (they make the board's own GLB, kept the first time: `want_layers` says one is needed and nothing is read back then).
-pub fn board_model_kept(bytes: &[u8], dir: &Path, want_layers: bool) -> Result<Made, String> { board_model_kept_in(bytes, dir, want_layers, &models_dir()) }
+pub fn board_model_kept(bytes: &[u8], dir: &Path, want_layers: bool) -> Result<Made, String> { board_model_kept_with_meta_in(bytes, None, dir, want_layers, &models_dir()) }
+/// `board_model_kept`, optionally applying companion `<board>.kicad_pcb.backplane.json` rigid-flex regions.
+pub fn board_model_kept_with_meta(bytes: &[u8], meta: Option<&[u8]>, dir: &Path, want_layers: bool) -> Result<Made, String> { board_model_kept_with_meta_in(bytes, meta, dir, want_layers, &models_dir()) }
 /// `board_model_kept`, a board's own models written into `models`.
 pub fn board_model_kept_in(bytes: &[u8], dir: &Path, want_layers: bool, models: &Path) -> Result<Made, String> {
+    board_model_kept_with_meta_in(bytes, None, dir, want_layers, models)
+}
+/// `board_model_kept_in`, with optional companion rigid-flex metadata included in the cache key.
+pub fn board_model_kept_with_meta_in(bytes: &[u8], meta: Option<&[u8]>, dir: &Path, want_layers: bool, models: &Path) -> Result<Made, String> {
     // an Altium board's model is the Altium reader's: its version is in the name, so a reader that draws more makes it again
     let reader = if crate::files::altium::is_cfb(bytes) { crate::files::altium::board3d::VERSION } else { "" };
-    let file = dir.join(format!("board-solid-v5-{reader}{}-{}-{:016x}-{}.bin", mesh::MOST_TRIS, mesh::MOST_TRIS_WITH_PARTS, super::super::plot::mesh_id(bytes), bytes.len()));
+    let meta_tag = match meta {
+        Some(m) if !m.is_empty() => format!("-m{:016x}-{}", super::super::plot::mesh_id(m), m.len()),
+        _ => String::new(),
+    };
+    let file = dir.join(format!("board-solid-v6-{reader}{}-{}-{:016x}-{}{meta_tag}.bin", mesh::MOST_TRIS, mesh::MOST_TRIS_WITH_PARTS, super::super::plot::mesh_id(bytes), bytes.len()));
     if !want_layers {
         if let Some((so, seat)) = std::fs::read(&file).ok().and_then(|b| read_kept(&b)) {
             let t = Instant::now();
-            let board = read_board(bytes, models)?;
+            let mut board = read_board_footprints(bytes, models)?;
+            if let Some(m) = meta { board.flex_regions = parse::parse_board_structure(m); }
             return Ok(Made { plot: solid::plot(Some(so)), board, seat, layers: vec![], ms: (t.elapsed().as_secs_f64() * 1000.0, 0.0) });
         }
     }
-    let made = board_model_in(bytes, models)?;
+    let made = board_model_with_meta_in(bytes, meta, models)?;
     if let Some(so) = &made.plot.solid {
         let _ = std::fs::create_dir_all(dir);
         let tmp = file.with_extension(format!("bin.{}.part", std::process::id()));
@@ -153,7 +180,8 @@ fn zig(d: u32) -> u32 { (d << 1) ^ 0u32.wrapping_sub(d >> 31) }
 fn num(o: &mut Vec<u8>, mut z: u32) { while z >= 128 { o.push((z & 127) as u8 | 128); z >>= 7 } o.push(z as u8) }
 /// Triangles of integers in the `mesh` format (solid.rs `of`): the colour XOR the one before, then each corner's deltas, zigzag varints.
 pub fn encode(ts: impl Iterator<Item = ([i32; 9], u32)>) -> (u32, Vec<u8>) {
-    let (mut d, mut n, mut c, mut p) = (Vec::new(), 0u32, 0u32, [0u32; 3]);
+    let cap = ts.size_hint().0.saturating_mul(14).min(64 << 20);
+    let (mut d, mut n, mut c, mut p) = (Vec::with_capacity(cap), 0u32, 0u32, [0u32; 3]);
     for (t, color) in ts {
         num(&mut d, color ^ c); c = color; n += 1;
         for k in 0..3 { for a in 0..3 { let v = t[3 * k + a] as u32; num(&mut d, zig(v.wrapping_sub(p[a]))); p[a] = v; } }
@@ -171,7 +199,7 @@ pub struct Use { pub path: PathBuf, pub refs: Vec<String>, pub at: Vec<[f32; 12]
 /// for that reason, not because its model failed to convert.
 pub struct Plan { pub uses: Vec<Use>, pub boxes: Vec<(String, [f32; 12])>, pub of: u32, pub unresolved: Vec<String> }
 
-/// The box a part with no model is drawn as: its courtyard's (else its fab outline's) extent on the board, this tall.
+/// The box a part with no model is drawn as: its physical fab outline's (else courtyard's) extent on the board, this tall.
 pub const BOX_HIGH: f64 = 1.0;
 fn extent(shapes: &[Shape]) -> Option<(P2, P2)> {
     let mut lo = P2::new(f64::MAX, f64::MAX); let mut hi = P2::new(f64::MIN, f64::MIN);
@@ -186,38 +214,75 @@ fn extent(shapes: &[Shape]) -> Option<(P2, P2)> {
     (hi.x > lo.x && hi.y > lo.y).then_some((lo, hi))
 }
 /// The unit box's instance for a footprint: the box model is the cube of 0..1000 integers, so its instance scales it to the extent.
+/// Prefers `fp.fab` (actual physical body outline) over `fp.courtyard` (keepout margin) so fallback packages sit cleanly on their pads,
+/// while clamping against `fp.courtyard` so stray/oversized fab strokes can never produce a giant block.
 fn box_at(fp: &Footprint, seat: (f64, f64)) -> Option<[f32; 12]> {
-    let (lo, hi) = extent(&fp.courtyard).or_else(|| extent(&fp.fab))?;
+    let fab = extent(&fp.fab);
+    let crt = extent(&fp.courtyard);
+    let (lo, hi) = match (fab, crt) {
+        (Some((fl, fh)), Some((cl, ch))) => {
+            let (fw, fhh) = (fh.x - fl.x, fh.y - fl.y);
+            let (cw, chh) = (ch.x - cl.x, ch.y - cl.y);
+            // Physical body outline must not significantly exceed the footprint courtyard.
+            if fw > cw * 1.15 || fhh > chh * 1.15 { (cl, ch) } else { (fl, fh) }
+        }
+        (Some(f), None) => f,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
     let h = BOX_HIGH.min((hi.x - lo.x).min(hi.y - lo.y).max(0.3));
     let (z0, dz) = if fp.side == Side::Bottom { (seat.1 - h, h) } else { (seat.0, h) };
     // integers 0..1000 to 10 um wire units: x' = lo.x*100 + x (hi-lo)*100/1000; the wire's y is the board's y
     let k = |a: f64| (a * 0.1) as f32;
     Some([k(hi.x - lo.x), 0.0, 0.0, (lo.x * 100.0) as f32, 0.0, k(hi.y - lo.y), 0.0, (lo.y * 100.0) as f32, 0.0, 0.0, k(dz), (z0 * 100.0) as f32])
 }
-/// The box model: a cube 0..1000 on each axis, grey.
+/// Whether a footprint with no `(model ...)` at all represents a real physical electronic component (IC, crystal, diode,
+/// transistor, passive) with an explicit `F.Fab`/`B.Fab` body outline — excluding test pads, fiducials, holes, copper features, and DNP.
+fn is_unmodeled_component(fp: &Footprint) -> bool {
+    if fp.dnp || fp.fab.is_empty() || fp.value.trim().is_empty() { return false }
+    let r = fp.reference.trim();
+    let alpha_len = r.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if alpha_len == 0 || alpha_len == r.len() { return false }
+    if !r[alpha_len..].bytes().next().is_some_and(|b| b.is_ascii_digit()) { return false }
+    let prefix = r[..alpha_len].to_ascii_uppercase();
+    matches!(prefix.as_str(), "U" | "IC" | "Y" | "X" | "XT" | "D" | "LED" | "Q" | "R" | "C" | "L" | "FB" | "F" | "SW" | "BT")
+}
+/// The box model: a cube 0..1000 on each axis, sleek two-tone dark matte IC epoxy so fallback bodies blend naturally on the PCB.
 pub fn box_model() -> (u32, Vec<u8>) {
     let (o, l) = (0, 1000);
     let v = |x: i32, y: i32, z: i32| [x * l + o, y * l + o, z * l + o];
-    let quad = |a: [i32; 3], b: [i32; 3], c: [i32; 3], d: [i32; 3]| [[a, b, c], [a, c, d]];
+    let quad = |a: [i32; 3], b: [i32; 3], c: [i32; 3], d: [i32; 3], col: u32| [([a, b, c], col), ([a, c, d], col)];
+    let (top_col, side_col) = (0x202328u32, 0x15171bu32);
     let faces = [
-        quad(v(0, 0, 0), v(0, 1, 0), v(1, 1, 0), v(1, 0, 0)), quad(v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1)),
-        quad(v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1)), quad(v(0, 1, 0), v(0, 1, 1), v(1, 1, 1), v(1, 1, 0)),
-        quad(v(0, 0, 0), v(0, 0, 1), v(0, 1, 1), v(0, 1, 0)), quad(v(1, 0, 0), v(1, 1, 0), v(1, 1, 1), v(1, 0, 1)),
+        quad(v(0, 0, 0), v(0, 1, 0), v(1, 1, 0), v(1, 0, 0), side_col),
+        quad(v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1), top_col),
+        quad(v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1), side_col),
+        quad(v(0, 1, 0), v(0, 1, 1), v(1, 1, 1), v(1, 1, 0), side_col),
+        quad(v(0, 0, 0), v(0, 0, 1), v(0, 1, 1), v(0, 1, 0), side_col),
+        quad(v(1, 0, 0), v(1, 1, 0), v(1, 1, 1), v(1, 0, 1), side_col),
     ];
-    encode(faces.iter().flatten().map(|t| ([t[0][0], t[0][1], t[0][2], t[1][0], t[1][1], t[1][2], t[2][0], t[2][1], t[2][2]], 0x2a2c30u32)))
+    encode(faces.iter().flatten().map(|(t, col)| ([t[0][0], t[0][1], t[0][2], t[1][0], t[1][1], t[1][2], t[2][0], t[2][1], t[2][2]], *col)))
 }
 /// The box model's id on the wire (a model's id starting `b` is a box).
 pub const BOX_ID: &str = "b000000000000001";
 
 /// Every footprint's models, grouped by the file they resolve to (`resolve`: a reference to a file, None when it is missing). A part
-/// whose every shown model is missing is a box; a part with no model at all is nothing.
+/// whose every shown model is missing is a box; a real physical component with no model entry at all and a fab outline also gets a
+/// compact fab-sized body so populated SMD pads are not left empty.
 pub fn plan(b: &Board, seat: (f64, f64), resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Plan {
     let mut p = Plan::default();
     let mut at: std::collections::HashMap<PathBuf, usize> = Default::default();
     let mut memo: std::collections::HashMap<String, Option<PathBuf>> = Default::default();
     for fp in &b.footprints {
         let shown: Vec<&super::ModelRef> = fp.models.iter().filter(|m| !m.hide && !m.path.trim().is_empty()).collect();
-        if shown.is_empty() { continue }
+        if shown.is_empty() {
+            if fp.models.is_empty() && is_unmodeled_component(fp) {
+                if let Some(a) = box_at(fp, seat) {
+                    p.boxes.push((fp.reference.clone(), a)); p.of += 1;
+                }
+            }
+            continue
+        }
         let mut any = false;
         for m in shown {
             let Some(path) = memo.entry(m.path.clone()).or_insert_with(|| { let r = resolve(&m.path); if r.is_none() { p.unresolved.push(m.path.trim().to_string()) } r }).clone() else { continue };
@@ -245,7 +310,7 @@ pub fn model_jobs(b: &Board, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<(
 /// opened and converts them itself, with every worker (the models not started yet are let go at once).
 pub fn prewarm(bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super::stepglb::Mesher], cache: &super::models::Cache, stop: &std::sync::atomic::AtomicBool) -> Result<(usize, usize, f64), String> {
     let t = Instant::now();
-    let b = read_board(bytes, &cache.embedded_dir())?;
+    let b = read_board_footprints(bytes, &cache.embedded_dir())?;
     let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
     let dir = board_dir(path);
     let emb = super::models::embedded(bytes, &cache.embedded_dir());
@@ -442,6 +507,53 @@ mod tests {
         assert!(near(corner(0.0, 0.0, 0.0), [2900.0, 950.0, -100.0]) && near(corner(1000.0, 1000.0, 1000.0), [3100.0, 1050.0, 0.0]), "{:?} {:?}", corner(0.0, 0.0, 0.0), corner(1000.0, 1000.0, 1000.0));
         let (n, d) = box_model(); assert_eq!(n, 12); assert!(d.len() >= 120);
     }
+    #[test] fn fallback_box_prefers_fab_outline_and_populates_unmodeled_real_components() {
+        let mut b = Board::default();
+        // U1 has a smaller physical fab outline (2x1 mm) inside a larger courtyard (4x3 mm) and NO model entry.
+        let mut u1 = fp(10.0, 10.0, 0.0, Side::Top);
+        u1.reference = "U1".into();
+        u1.value = "MCP73832".into();
+        u1.courtyard = vec![Shape::Rect { c: P2::new(10.0, 10.0), w: 4.0, h: 3.0, rot: 0.0, r: 0.0, chamfer: 0.0, chamfer_corners: 0 }];
+        u1.fab = vec![Shape::Rect { c: P2::new(10.0, 10.0), w: 2.0, h: 1.0, rot: 0.0, r: 0.0, chamfer: 0.0, chamfer_corners: 0 }];
+        // Y1 crystal with no model entry
+        let mut y1 = u1.clone(); y1.reference = "Y1".into(); y1.value = "12MHz".into();
+        // DNP component and test point / polygon must NOT be boxed
+        let mut dnp = u1.clone(); dnp.reference = "U2".into(); dnp.dnp = true;
+        let mut tp = u1.clone(); tp.reference = "TP1".into(); tp.value = "GND".into();
+        let mut poly = u1.clone(); poly.reference = "POLY".into(); poly.value = "POLY".into();
+        b.footprints = vec![u1, y1, dnp, tp, poly];
+        let p = plan(&b, (1.6, 0.0), &|_: &str| None);
+        let refs: Vec<&str> = p.boxes.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(refs, vec!["U1", "Y1"]);
+        // U1's box uses the 2x1 mm fab outline (9..11, 9.5..10.5), NOT the 4x3 mm courtyard
+        let a = p.boxes[0].1;
+        let corner = |x: f64, y: f64, z: f64| std::array::from_fn::<f64, 3, _>(|r| a[4 * r] as f64 * x + a[4 * r + 1] as f64 * y + a[4 * r + 2] as f64 * z + a[4 * r + 3] as f64);
+        assert!(near(corner(0.0, 0.0, 0.0), [900.0, 950.0, 160.0]) && near(corner(1000.0, 1000.0, 1000.0), [1100.0, 1050.0, 260.0]));
+
+        // Oversized fab shapes (e.g. stray graphics larger than courtyard) fall back to the courtyard
+        let mut u_big = fp(20.0, 20.0, 0.0, Side::Top);
+        u_big.reference = "U9".into(); u_big.value = "IC".into();
+        u_big.courtyard = vec![Shape::Rect { c: P2::new(20.0, 20.0), w: 4.0, h: 4.0, rot: 0.0, r: 0.0, chamfer: 0.0, chamfer_corners: 0 }];
+        u_big.fab = vec![Shape::Rect { c: P2::new(20.0, 20.0), w: 25.0, h: 2.0, rot: 0.0, r: 0.0, chamfer: 0.0, chamfer_corners: 0 }];
+        let p2 = plan(&Board { footprints: vec![u_big], ..Board::default() }, (1.6, 0.0), &|_: &str| None);
+        let a2 = p2.boxes[0].1;
+        let c2 = |x: f64, y: f64, z: f64| std::array::from_fn::<f64, 3, _>(|r| a2[4 * r] as f64 * x + a2[4 * r + 1] as f64 * y + a2[4 * r + 2] as f64 * z + a2[4 * r + 3] as f64);
+        assert!(near(c2(0.0, 0.0, 0.0), [1800.0, 1800.0, 160.0]) && near(c2(1000.0, 1000.0, 1000.0), [2200.0, 2200.0, 260.0]));
+
+        // Parsing a real KiCad footprint whose Value/Datasheet text sits on B.Fab must NOT inflate fp.fab
+        let pcb = r#"(kicad_pcb (version 20240108)
+            (footprint "lib:QFN40" (layer "B.Cu") (at 50 50)
+                (property "Reference" "U6" (at 0 -4 0) (layer "B.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "PN7150B0HN_SUPER_LONG_VALUE_STRING_25MM" (at 0 0 0) (layer "B.Fab") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Datasheet" "https://www.nxp.com/docs/en/data-sheet/PN7150.pdf" (at 0 0 0) (layer "B.Fab") (effects (font (size 1 1) (thickness 0.15))))
+                (fp_rect (start -3 -3) (end 3 3) (stroke (width 0.1)) (layer "B.Fab"))
+                (fp_rect (start -3.5 -3.5) (end 3.5 3.5) (stroke (width 0.05)) (layer "B.CrtYd"))
+            )
+        )"#;
+        let parsed = super::super::parse::board(pcb.as_bytes()).unwrap();
+        let (lo, hi) = extent(&parsed.footprints[0].fab).expect("geometric B.Fab rect kept");
+        assert!((hi.x - lo.x - 6.0).abs() < 0.05 && (hi.y - lo.y - 6.0).abs() < 0.05, "text must not inflate fab extent: {lo:?}..{hi:?}");
+    }
     #[test] fn the_parts_say_how_far_they_are() {
         let mut u1 = fp(30.0, 10.0, 0.0, Side::Top); u1.models = vec![mr("gone.step")];
         let b = Board { footprints: vec![u1], ..Board::default() };
@@ -475,6 +587,20 @@ mod tests {
         assert_eq!((a.plot.solid, a.seat), (b.plot.solid, b.seat));
         assert!(!board_model_kept(&bytes, &d, true).unwrap().layers.is_empty(), "made again when its layers are wanted");
         let mut other = bytes.clone(); other.extend(b" "); assert!(!board_model_kept(&other, &d, false).unwrap().layers.is_empty(), "another content is another model");
+    }
+    #[test] fn kept_board_cache_hit_plans_identical_parts() {
+        let d = crate::plat::tmp::uncreated("kept-plan");
+        let bytes = b"(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\") (width 0.1)) (segment (start 1 1) (end 5 5) (width 0.25) (layer \"F.Cu\")) (footprint \"R_0603\" (layer \"F.Cu\") (at 10 5 90) (property \"Reference\" \"R1\" (at 0 -1) (layer \"F.SilkS\") (effects (font (size 1 1)))) (fp_rect (start -1 -0.5) (end 1 0.5) (layer \"F.CrtYd\") (width 0.05)) (model \"R.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))) (footprint \"U_QFN\" (layer \"B.Cu\") (at 15 5 0) (property \"Reference\" \"U1\") (fp_rect (start -2 -2) (end 2 2) (layer \"B.Fab\") (width 0.1)) (model \"missing.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))".to_vec();
+        let cold = board_model_kept(&bytes, &d, false).unwrap(); assert!(!cold.layers.is_empty());
+        let warm = board_model_kept(&bytes, &d, false).unwrap(); assert!(warm.layers.is_empty());
+        let resolve = |s: &str| s.ends_with("R.step").then(|| PathBuf::from("/lib/R.step"));
+        let p_cold = plan(&cold.board, cold.seat, &resolve);
+        let p_warm = plan(&warm.board, warm.seat, &resolve);
+        assert_eq!(p_warm, p_cold);
+        assert_eq!(note(&warm.board, &p_warm), note(&cold.board, &p_cold));
+        assert_eq!(p_warm.uses.len(), 1);
+        assert_eq!(p_warm.boxes.len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test] fn a_model_encodes_as_the_boards_mesh_does() {
         let t = [Tri3 { a: [0.01, 0.02, 0.03], b: [1.0, 0.0, 0.0], c: [0.0, 1.0, 0.0], color: 0xff0000 }];

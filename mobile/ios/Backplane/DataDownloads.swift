@@ -46,7 +46,6 @@ final class DDownloads {
             guard let self, !Task.isCancelled else { return }
             self.tasks[key] = nil; self.put(out)
             if out.state == .done, let f = out.file { DDownloads.open(f) }
-            else if out.state == .fail { DataClient.shared.linkFailed(out.note, name: out.name) }
         }
     }
     @ObservationIgnored private var stopping: [String: Task<Void, Never>] = [:]
@@ -103,20 +102,6 @@ final class DDownloads {
     }
     /// Preview a finished download in QuickLook (PDFs, images, text, office files), falling back to the share sheet.
     static func open(_ f: URL) {
-        if ["html", "htm"].contains(f.pathExtension.lowercased()),
-           let size = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8_000_000,
-           let data = try? Data(contentsOf: f), let at = topVC() {
-            let sheet = UIHostingController(rootView: DOfflineExport(data: data))
-            sheet.title = f.lastPathComponent
-            sheet.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak sheet] _ in
-                sheet?.dismiss(animated: true)
-            })
-            sheet.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .action, primaryAction: UIAction { _ in
-                DDownloads.present(f)
-            })
-            at.present(UINavigationController(rootViewController: sheet), animated: true)
-            return
-        }
         guard QLPreviewController.canPreview(f as NSURL), let at = topVC() else { present(f); return }
         let hold = DQuickLook(f); ql = hold
         let vc = QLPreviewController(); vc.dataSource = hold; vc.delegate = hold

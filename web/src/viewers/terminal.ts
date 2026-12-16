@@ -4,14 +4,21 @@
 
 import { Terminal } from "../../vendor/xterm/xterm.js";
 import { FitAddon } from "../../vendor/xterm/addon-fit.js";
-import { TerminalSwitchState } from "./terminal-state";
+import {
+  TerminalSwitchState,
+  TERM_FOCUS_EVENT,
+  type PendingTermFocus,
+} from "./terminal-state";
 import type { ViewerHostApi } from "../app";
 import { prefillText } from "../copy-kind";
 
 /** Run in terminal (md.ts): what waits to be typed into the chat's shell, set on `window` by the app (this pane is its own chunk). */
 export const TERM_PREFILL_EVENT = "bp-term-prefill";
 interface PendingPrefill { cmd: string; at: number }
-type PrefillWindow = Window & { bpTermPrefill?: PendingPrefill | null };
+type PrefillWindow = Window & {
+  bpTermPrefill?: PendingPrefill | null;
+  bpTermFocusKey?: PendingTermFocus | null;
+};
 /** A shell is at its prompt when it turned on bracketed paste, or printed something and this long has gone by (term.rs PREFILL_WAIT). */
 const PREFILL_WAIT_MS = 900;
 
@@ -157,13 +164,14 @@ export function mountTerminalPane(
     cursorBlink: true,
     scrollback: 5000,
     fontSize: 12,
-    fontFamily: '"Noto Sans Mono CJK JP", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace',
+    fontFamily: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK JP", monospace',
     theme: xtermTheme(initialLight),
     convertEol: false,
   });
   const fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(host);
+  Object.assign(host, { bpWrappedRow: (row: number) => !!term.buffer.active.getLine(term.buffer.active.viewportY + row)?.isWrapped });
 
   function syncSessionSelect(): void {
     selectEl.hidden = sw.knownKeys.length <= 1;
@@ -171,7 +179,7 @@ export function mountTerminalPane(
     sw.knownKeys.forEach((k, idx) => {
       const opt = document.createElement("option");
       opt.value = k;
-      opt.textContent = k === threadId ? "Primary" : `Shell ${idx + 1}`;
+      opt.textContent = sw.labelFor(k, threadId, idx);
       opt.selected = k === sw.activeKey;
       selectEl.append(opt);
     });
@@ -385,7 +393,28 @@ export function mountTerminalPane(
   };
   window.addEventListener(TERM_PREFILL_EVENT, onPrefill);
 
-  void openPrimary().then(onPrefill);
+  const consumeFocusKey = (): boolean => {
+    const w = window as PrefillWindow;
+    const req = w.bpTermFocusKey;
+    if (!alive || !req || !req.key) return false;
+    w.bpTermFocusKey = null;
+    sw.rememberKey(req.key, req.title);
+    if (req.key === sw.activeKey && sw.inputReady) {
+      syncSessionSelect();
+      term.focus();
+      return true;
+    }
+    void watchKey(req.key);
+    return true;
+  };
+  const onFocusKey = (): void => {
+    consumeFocusKey();
+  };
+  window.addEventListener(TERM_FOCUS_EVENT, onFocusKey);
+
+  if (!consumeFocusKey()) {
+    void openPrimary().then(onPrefill);
+  }
 
   return {
     setTheme(light: boolean) {
@@ -394,6 +423,7 @@ export function mountTerminalPane(
     destroy() {
       alive = false;
       window.removeEventListener(TERM_PREFILL_EVENT, onPrefill);
+      window.removeEventListener(TERM_FOCUS_EVENT, onFocusKey);
       if (prefillTimer) window.clearTimeout(prefillTimer);
       if (fitRaf) cancelAnimationFrame(fitRaf);
       resizeObs.disconnect();
@@ -440,6 +470,7 @@ export function openMachineTerminal(hub: HubClient, link: string, name: string):
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
+  Object.assign(host, { bpWrappedRow: (row: number) => !!term.buffer.active.getLine(term.buffer.active.viewportY + row)?.isWrapped });
   let session = "", generation = 0, ready = false, ended = false;
   const fail = (message: unknown) => {
     ready = false;
@@ -543,3 +574,10 @@ export function openMachineTerminal(hub: HubClient, link: string, name: string):
   }, { once: true });
   void connect();
 }
+
+export {
+  mountInlineTerminalCard,
+  requestSideTerminalFocus,
+  type InlineTerminalHandle,
+  type InlineTerminalOptions,
+} from "./inline-terminal";

@@ -218,7 +218,11 @@ private fun AnnotatedString.Builder.inl(s: String, p: MdPalette, depth: Int, cx:
                 if (inLink) {
                     code()
                 } else {
-                    val codeTarget = fileUrlPath(inner)?.let { pathLink(it) } ?: if (isPathText(inner) && (allowRelativePaths || isAbsoluteOrSelfRootedPath(inner))) pathLink(inner) else null
+                    val codeTarget = webLink(inner, 0)?.takeIf {
+                        it.end == inner.length && it.url != "http://" && it.url != "https://" && !it.url.startsWith("http:///") && !it.url.startsWith("https:///")
+                    }?.url
+                        ?: fileUrlPath(inner)?.let { pathLink(it) }
+                        ?: if (isPathText(inner) && (allowRelativePaths || isAbsoluteOrSelfRootedPath(inner))) pathLink(inner) else null
                     if (codeTarget != null) {
                         link(codeTarget, p) { code() }
                         cx?.let {
@@ -292,7 +296,9 @@ private fun AnnotatedString.Builder.inl(s: String, p: MdPalette, depth: Int, cx:
 }
 
 private object MdPics {
-    val cache = LruCache<String, ImageBitmap>(24)
+    val cache = object : LruCache<String, ImageBitmap>(12 shl 20) {
+        override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+    }
     val http = okhttp3.OkHttpClient()
     suspend fun load(url: String, tid: String?): ImageBitmap? {
         cache.get(url)?.let { return it }
@@ -316,7 +322,7 @@ private object MdPics {
                 else -> null
             }
         } ?: return null
-        val bmp = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() } ?: return null
+        val bmp = PictureDecode.bitmap(bytes, PictureDecode.PREVIEW) ?: return null
         cache.put(url, bmp); return bmp
     }
 }

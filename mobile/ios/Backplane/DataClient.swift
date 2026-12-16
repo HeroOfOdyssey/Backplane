@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Network
 import zlib
 import CryptoKit
 import UIKit
@@ -70,7 +71,6 @@ final class DataClient {
     /// a tapped link the hub resolved (DataLinks.swift): the root screen opens it; a link that opens nothing leaves a short note
     var linkTarget: DLinkTarget?
     var linkNote = ""
-    var linkFailure: String?
     /// pictures another app handed over (Open in / Share, an image file): the open thread's composer takes them, else the next thread opened
     var incomingImages: [Data] = []
     var incomingFiles: [URL] = []
@@ -98,9 +98,6 @@ final class DataClient {
     private(set) var projects: [DProject] = []
     private(set) var threads: [DThread] = []
     private(set) var entries: [String: [DEntry]] = [:]
-    private var pageStarts: [String: [String: String]] = [:]
-    private(set) var loadingHistory: [String: UUID] = [:]
-    private(set) var historyFailed: Set<String> = []
     private(set) var older: [String: String] = [:]
     private(set) var loadedThreads: Set<String> = []
     private(set) var listsLoaded = false
@@ -175,7 +172,23 @@ final class DataClient {
     private(set) var secretAsks: [String: [SecretAsk]] = [:]
     var pairingError = "" { didSet { logPair("status", pairingError) } }
     var pairingBusy = false
-    private(set) var links: [String] = PairingStore.load()
+    private(set) var links: [String] = []
+    @ObservationIgnored private var pairingUnavailable = false
+    @ObservationIgnored private var explicitlyUnpaired = false
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathQueue = DispatchQueue(label: "dev.backplane.netpath", qos: .utility)
+    @ObservationIgnored private var lastPathSatisfied: Bool?
+    @ObservationIgnored private var lastPathInterfaceKey = ""
+    @ObservationIgnored private var connectStartedAt: Date?
+    @ObservationIgnored private var openingThread: (id: String, gen: Int)?
+    @ObservationIgnored private let wsSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
     var drafts: [String: String] = (UserDefaults.standard.dictionary(forKey: "data.drafts") as? [String: String]) ?? [:]
     // the strip over the composer (feature queue, docs/PHONE-DATA.md `thread.queue`): the hub's rows per thread, and this phone's own outbox (Outbox.swift):
     // what was written while the socket was down, kept on disk and sent in order with its clientId once connected
@@ -271,7 +284,7 @@ final class DataClient {
     @ObservationIgnored private var heard = Date()
     @ObservationIgnored private var listSub = 0
     @ObservationIgnored private var threadSub = 0
-    @ObservationIgnored private(set) var open: String?
+    @ObservationIgnored private var open: String?
     @ObservationIgnored private var openBot: DBot?   // the bot whose chat is open, as last listed (a home move follows it)
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var listNext: String?
@@ -283,8 +296,16 @@ final class DataClient {
     @ObservationIgnored private var offerBusy = false
 
     init() {
+        switch PairingStore.loadResult() {
+        case .loaded(let loaded):
+            links = loaded
+            pairingUnavailable = false
+        case .unavailable:
+            links = []
+            pairingUnavailable = true
+        }
         #if DEBUG || BP_MEASURE
-        if let l = ProcessInfo.processInfo.environment["BACKPLANE_LINK"] { links = l.split(separator: " ").map(String.init) }
+        if let l = ProcessInfo.processInfo.environment["BACKPLANE_LINK"] { links = l.split(separator: " ").map(String.init); pairingUnavailable = false }
         #endif
         loadCache()
         voice.client = self
@@ -295,6 +316,16 @@ final class DataClient {
         devices.client = self
         terms.client = self
         cats.client = self
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reloadPairingIfNeeded()
+            }
+        }
+        startNetworkMonitor()
         // Defer outbox disk read and WebSocket handshake by one runloop tick so frame-0 SwiftUI layout runs uncontended.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -306,6 +337,62 @@ final class DataClient {
         let env = ProcessInfo.processInfo.environment
         if let t = env["BACKPLANE_PAIR_TEXT"], !t.isEmpty { Task { @MainActor in try? await Task.sleep(for: .seconds(1)); self.pair(t) } }
         #endif
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            var tags: [String] = []
+            if path.usesInterfaceType(.wifi) { tags.append("wifi") }
+            if path.usesInterfaceType(.cellular) { tags.append("cell") }
+            if path.usesInterfaceType(.wiredEthernet) { tags.append("eth") }
+            if path.usesInterfaceType(.other) { tags.append("other") }
+            let key = tags.joined(separator: ",")
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPath(satisfied: satisfied, interfaceKey: key)
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    private func handleNetworkPath(satisfied: Bool, interfaceKey: String) {
+        let wasSatisfied = lastPathSatisfied
+        let changed = !lastPathInterfaceKey.isEmpty && lastPathInterfaceKey != interfaceKey
+        lastPathSatisfied = satisfied
+        lastPathInterfaceKey = interfaceKey
+        let action = ConnectLifecycle.networkChangeAction(
+            wasSatisfied: wasSatisfied,
+            nowSatisfied: satisfied,
+            interfaceKeyChanged: changed,
+            conn: conn.rawValue,
+            needsRepair: needsRepair,
+            hasLink: link != nil,
+            secondsSinceConnectStart: connectStartedAt.map { Date().timeIntervalSince($0) }
+        )
+        switch action {
+        case .none:
+            break
+        case .reconnect:
+            backoff = 0.25
+            connect()
+        case .verifyOnline:
+            verifyOnlineSocket()
+        }
+    }
+
+    func reloadPairingIfNeeded() {
+        guard links.isEmpty, !explicitlyUnpaired else { return }
+        switch PairingStore.loadResult() {
+        case .loaded(let found):
+            pairingUnavailable = false
+            guard !found.isEmpty else { return }
+            links = found
+            loadCache()
+            loadOutbox()
+            if conn == .offline { connect() }
+        case .unavailable:
+            pairingUnavailable = true
+        }
     }
 
     func markFirstPaint(_ screen: String) {
@@ -372,6 +459,8 @@ final class DataClient {
     }
     private func adopt(_ link: String) {
         guard Pairing.key(link) != nil else { pairingError = "Enter the hub's address or pairing link."; return }
+        explicitlyUnpaired = false
+        pairingUnavailable = false
         let changed = Pairing.key(links.first ?? "") != Pairing.key(link)
         links = HubList.adopt(links, link, key: Pairing.key)
         PairingStore.save(links)
@@ -439,6 +528,7 @@ final class DataClient {
             }
         }
         try? FileManager.default.removeItem(at: Self.legacyCacheURL)
+        explicitlyUnpaired = true
         links = []; adding = false; PairingStore.save(links); setHome(""); leaveHome(); reset(clearDisk: true); close(); conn = .offline; outbox = Outbox()
     }
     private func reset(clearDisk: Bool = false) {
@@ -450,7 +540,7 @@ final class DataClient {
         home = nil; secondPrompt = nil; memoryConflicts = nil
         notice = HubNotice(); star = nil; telemetryNotice = nil; noProvider = nil; migration = DMigration(); migrationOpen = false; migrationError = ""
         dueThreads = []; dueProjects = []
-        projects = []; threads = []; entries = [:]; older = [:]; pageStarts = [:]; loadingHistory = [:]; historyFailed = []; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
+        projects = []; threads = []; entries = [:]; older = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
         features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
         needsSoundTracker.reset()
         mgmt = [:]; mgmtDigest = ""; mgmtProject = ""; mgmtAsked = ""; mgmtRev += 1
@@ -483,17 +573,32 @@ final class DataClient {
         gen += 1
         let g = gen
         conn = .connecting
-        let t = URLSession.shared.webSocketTask(with: url)
+        let t = wsSession.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
         task = t
-        heard = Date()
+        let now = Date()
+        heard = now
+        connectStartedAt = now
         t.resume()
         receive(t, g)
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
                 guard let self, g == self.gen else { return }
-                if Date().timeIntervalSince(self.heard) > 40 { self.lost(g, "silent"); return }
+                let now = Date()
+                let act = ConnectLifecycle.watchdogAction(
+                    conn: self.conn.rawValue,
+                    secondsSinceConnectStart: self.connectStartedAt.map { now.timeIntervalSince($0) },
+                    secondsSinceHeard: now.timeIntervalSince(self.heard)
+                )
+                switch act {
+                case .stop:
+                    return
+                case .timeout(let reason):
+                    self.lost(g, reason)
+                    return
+                case .sleep(let seconds):
+                    try? await Task.sleep(for: .seconds(seconds))
+                }
             }
         }
     }
@@ -501,6 +606,8 @@ final class DataClient {
         gen += 1
         watchdog?.cancel(); reconnectTask?.cancel()
         task?.cancel(with: .goingAway, reason: nil); task = nil
+        connectStartedAt = nil
+        openingThread = nil
         inflater = nil
         for (_, k) in calls { k.resume(throwing: DError(code: "OFFLINE", message: "Offline")) }
         calls = [:]
@@ -546,12 +653,35 @@ final class DataClient {
         wakeStartNs = DispatchTime.now().uptimeNanoseconds
         firstActionLogged = false
         #endif
-        guard link != nil else { return }
-        if conn != .online || Date().timeIntervalSince(heard) > 20 {
-            connect()
+        let now = Date()
+        let action = ConnectLifecycle.foregroundAction(
+            hasLink: link != nil,
+            explicitlyUnpaired: explicitlyUnpaired,
+            conn: conn.rawValue,
+            needsRepair: needsRepair,
+            hasTask: task != nil,
+            hasSyncedLists: listSub != 0 && listsLoaded,
+            secondsSinceConnectStart: connectStartedAt.map { now.timeIntervalSince($0) },
+            secondsSinceHeard: now.timeIntervalSince(heard)
+        )
+        switch action {
+        case .reloadPairing:
+            reloadPairingIfNeeded()
+        case .none, .waitInFlight:
             return
+        case .reconnect:
+            backoff = 0.25
+            connect()
+        case .resync:
+            let g = gen
+            Task { await self.synchronise(g) }
+        case .ping:
+            verifyOnlineSocket()
         }
-        guard let t = task else { connect(); return }
+    }
+
+    private func verifyOnlineSocket() {
+        guard let t = task else { backoff = 0.25; connect(); return }
         let g = gen
         var settled = false
         t.sendPing { [weak self] err in
@@ -559,10 +689,16 @@ final class DataClient {
                 guard let self, !settled, g == self.gen else { return }
                 settled = true
                 if err != nil {
+                    self.backoff = 0.25
                     self.connect()
                 } else {
                     self.heard = Date()
                     self.sendDeskLook(force: false)
+                    if self.listSub == 0 || !self.listsLoaded {
+                        Task { await self.synchronise(g) }
+                    } else if let active = self.open, self.threadSub == 0 {
+                        self.openThread(active)
+                    }
                     Task { await self.syncPush() }
                 }
             }
@@ -571,6 +707,7 @@ final class DataClient {
             try? await Task.sleep(for: .milliseconds(1200))
             guard let self, !settled, g == self.gen else { return }
             settled = true
+            self.backoff = 0.25
             self.connect()
         }
     }
@@ -598,7 +735,7 @@ final class DataClient {
                         if PlotStore.isPlot(raw) { self.plots.receive(raw) } else { self.handle(raw, g) }
                     @unknown default: break
                     }
-                    self.receive(t, g)
+                    if g == self.gen { self.receive(t, g) }
                 case .failure(let e):
                     let status = (t.response as? HTTPURLResponse)?.statusCode ?? 0
                     if status == 401 || status == 403 { self.needsRepair = true }
@@ -748,7 +885,7 @@ final class DataClient {
             commands = ((o["commands"] as? [[String: Any]]) ?? []).map { Word(word: $0["word"] as? String ?? "", label: $0["label"] as? String ?? "", desc: $0["desc"] as? String ?? "") }
             restarting = nil
             if let b = HubRestart.back(o["hubBack"]), b.at != backShown { backShown = b.at; hubBack = HubRestart.Note(text: b.text, heard: Date()) } else { hubBack = nil }
-            conn = .online; failure = ""; backoff = 0.25; plots.reset(); voice.connected()
+            needsRepair = false; conn = .online; failure = ""; backoff = 0.25; plots.reset(); voice.connected()
             if !onHome { downSince = nil }
             Task { await self.synchronise(g) }
             heardOffer(o["hubOffer"] as? String ?? "")
@@ -927,7 +1064,10 @@ final class DataClient {
                 async let telTask: Void = self.loadTelemetryNotice()
                 _ = await (hist, botsTask, swarmsTask, voiceTask, pushTask, locksTask, starTask, telTask)
             }
-        } catch { if g == gen { failure = error.localizedDescription } }
+        } catch {
+            // Never leave conn == .online with listSub == 0 (strands the user on an empty/unsynced screen).
+            if g == gen { lost(g, error.localizedDescription) }
+        }
     }
 
     private func markThreadDeleted(_ id: String) {
@@ -935,7 +1075,6 @@ final class DataClient {
         threads.removeAll { $0.id == id }
         entries[id] = nil
         older[id] = nil
-        pageStarts[id] = nil; loadingHistory[id] = nil; historyFailed.remove(id)
         threadHashes[id] = nil
         threadIds[id] = nil
         threadSeqs[id] = nil
@@ -1154,6 +1293,11 @@ final class DataClient {
 
     // opening a thread: what the cache has shows now; the hub's newest page replaces it
     func openThread(_ id: String) {
+        let switched = open != nil && open != id
+        if switched {
+            let oldSub = threadSub; threadSub = 0
+            if oldSub != 0, conn == .online { Task { _ = try? await call("unsubscribe", ["sub": oldSub], as: DEmpty.self) } }
+        }
         open = id
         activeThreadId = id
         ensureThreadLoadedFromDisk(id)
@@ -1163,6 +1307,7 @@ final class DataClient {
         let g = gen
         if has("push") { Task { _ = try? await self.call("push.seen", ["thread": id], as: DEmpty.self); await self.syncPush() } }
         if has("open") {
+            if openingThread?.id == id && openingThread?.gen == g { return }
             Task { await self.openThreadBundled(id, g) }
         } else {
             // the subscribe and the newest page go out back to back on the one socket (it keeps their order): no round trip between them
@@ -1179,16 +1324,17 @@ final class DataClient {
               let snap = snapshotStore.loadThread(hubKey: hub, threadId: id) else { return }
         entries[id] = snap.entries
         older[id] = snap.older
-        pageStarts[id] = snap.pageStarts
         if !snap.hashes.isEmpty { threadHashes[id] = snap.hashes }
         if !snap.ids.isEmpty { threadIds[id] = snap.ids }
         if snap.epoch == hubEpoch, snap.seq > 0 { threadSeqs[id] = snap.seq }
         if !snap.entries.isEmpty { loadedThreads.insert(id) }
     }
-    private func openThreadBundled(_ id: String, _ g: Int) async {
+    private func openThreadBundled(_ id: String, _ g: Int, retried: Bool = false) async {
         #if DEBUG || BP_MEASURE
         let openStartNs = DispatchTime.now().uptimeNanoseconds
         #endif
+        openingThread = (id, g)
+        defer { if openingThread?.id == id && openingThread?.gen == g { openingThread = nil } }
         var have: [String: String] = threadHashes[id] ?? [:]
         for e in entries[id] ?? [] where !e.h.isEmpty { have[e.id] = e.h }
         var params: [String: Any] = ["thread": id, "limit": 40, "have": have]
@@ -1202,6 +1348,15 @@ final class DataClient {
         } catch {
             if g == gen, let de = error as? DError, de.message.lowercased().contains("unknown thread") {
                 markThreadDeleted(id)
+            } else if g == gen, open == id, conn == .online {
+                if !retried {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    if g == gen, open == id, conn == .online {
+                        await openThreadBundled(id, g, retried: true)
+                    }
+                } else if Self.socketGone(error) {
+                    lost(g, error.localizedDescription)
+                }
             }
             return
         }
@@ -1209,7 +1364,13 @@ final class DataClient {
             if r.sub != 0 { _ = try? await call("unsubscribe", ["sub": r.sub], as: DEmpty.self) }
             return
         }
-        if r.sub != 0 { threadSub = r.sub }
+        if r.sub != 0 {
+            let prev = threadSub
+            threadSub = r.sub
+            if prev != 0 && prev != r.sub {
+                Task { _ = try? await call("unsubscribe", ["sub": prev], as: DEmpty.self) }
+            }
+        }
         let prevSeq = threadSeqs[id] ?? 0
         let cur = SnapshotReconcile.advanceCursor(currentEpoch: hubEpoch, currentSeq: prevSeq, incomingEpoch: r.epoch, incomingSeq: r.seq)
         if cur.epochChanged { hubEpoch = cur.epoch; shellSeq = 0; threadSeqs = [:] }
@@ -1225,10 +1386,12 @@ final class DataClient {
                 replyNext: r.next,
                 unchanged: false
             )
-            if let first = merged.ids.first, let next = r.next { pageStarts[id, default: [:]][first] = next }
             threadIds[id] = merged.ids
             if entries[id] != merged.entries { entries[id] = merged.entries }
             older[id] = merged.older
+            if r.hasNext, let firstId = r.entries.first?.id {
+                recordPageBoundary(id, firstEntryId: firstId, cursorBefore: r.next)
+            }
             loadedThreads.insert(id)
             if let t = r.thread { upsert(t) }
             if let w = r.work { work[id] = w.subs }
@@ -1253,6 +1416,15 @@ final class DataClient {
     @ObservationIgnored private var prefetched: [String: Date] = [:]
     @ObservationIgnored private var prefetchBusy = 0
     @ObservationIgnored private var touched: [String: UInt64] = [:]
+    @ObservationIgnored private var pageBoundaries: [String: [SnapshotReconcile.PageBoundary]] = [:]
+    private func recordPageBoundary(_ tid: String, firstEntryId: String?, cursorBefore: String?) {
+        guard let firstId = firstEntryId, !firstId.isEmpty else { return }
+        var list = pageBoundaries[tid] ?? []
+        list.removeAll { $0.firstEntryId == firstId }
+        list.append(SnapshotReconcile.PageBoundary(firstEntryId: firstId, cursorBefore: cursorBefore))
+        if list.count > 16 { list = Array(list.suffix(16)) }
+        pageBoundaries[tid] = list
+    }
     // a finger went down on a thread: read it now (and remember when, for the open timing)
     func touch(_ id: String) {
         if touched[id].map({ DispatchTime.now().uptimeNanoseconds - $0 > 1_000_000_000 }) ?? true { touched[id] = DispatchTime.now().uptimeNanoseconds }
@@ -1266,8 +1438,12 @@ final class DataClient {
         Task {
             defer { prefetchBusy -= 1 }
             guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, id != open else { return }
-            ensureThreadLoadedFromDisk(id)
-            mergeLatest(id, r)
+            let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
+            entries[id] = r.entries + pending
+            older[id] = r.next
+            recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
+            loadedThreads.insert(id)
+            dirtyThreads.insert(id)
             scheduleSave()
         }
     }
@@ -1297,7 +1473,8 @@ final class DataClient {
         if s != 0, conn == .online { Task { _ = try? await call("unsubscribe", ["sub": s], as: DEmpty.self) } }
     }
     func closeThread(_ id: String) {
-        if open == id { open = nil }
+        guard ConnectLifecycle.shouldCloseActiveThread(closingId: id, currentOpenId: open) else { return }
+        open = nil
         if activeThreadId == id { activeThreadId = nil; scheduleSave() }
         sendDeskLook(force: false)
         let sub = threadSub; threadSub = 0
@@ -1305,49 +1482,39 @@ final class DataClient {
     }
     private func subscribeThread(_ id: String, _ g: Int) async throws {
         let s: DSubReply = try await call("subscribe", ["topic": "thread", "thread": id]); guard g == gen else { return }
+        let prev = threadSub
         threadSub = s.sub
+        if prev != 0 && prev != s.sub {
+            Task { _ = try? await call("unsubscribe", ["sub": prev], as: DEmpty.self) }
+        }
     }
     private func refreshThread(_ id: String) async {
         flushText()
         let g = gen
         guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen else { return }
-        mergeLatest(id, r)
+        // keep what is still being sent
+        let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
+        entries[id] = r.entries + pending.filter { p in !r.entries.contains { $0.clientId != nil && $0.clientId == p.clientId } }
+        older[id] = r.next
+        recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
+        loadedThreads.insert(id)
         if let t = r.thread { upsert(t) }
         scheduleSave()
         await loadQueue(id)
         await loadWork(id)
     }
-    private func mergeLatest(_ id: String, _ page: DEntriesPage) {
-        let ids = page.entries.map(\.id)
-        let merged = SnapshotReconcile.mergeThreadOpen(existing: entries[id] ?? [], existingOlder: older[id],
-            existingIds: nil, replyEntries: page.entries, replyIds: ids, hasNext: true,
-            replyNext: page.next, unchanged: false)
-        if let first = ids.first, let next = page.next { pageStarts[id, default: [:]][first] = next }
-        entries[id] = merged.entries
-        older[id] = merged.older
-        threadIds[id] = ids
-        threadHashes[id] = nil
-        loadedThreads.insert(id)
-        dirtyThreads.insert(id)
-    }
-
     func loadOlder(_ id: String) {
-        guard let cursor = older[id], conn == .online, loadingHistory[id] == nil else { return }
-        let token = UUID(), g = gen
-        loadingHistory[id] = token
-        historyFailed.remove(id)
+        guard let cursor = older[id], conn == .online else { return }
+        older[id] = nil // one page in flight
+        let g = gen
         Task {
-            let page: DEntriesPage? = try? await call("thread.entries", ["thread": id, "limit": 40, "before": cursor])
-            guard loadingHistory[id] == token else { return }
-            loadingHistory[id] = nil
-            guard g == gen, older[id] == cursor else { return }
-            guard let page, page.next != cursor else { historyFailed.insert(id); return }
+            guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40, "before": cursor]), g == gen else { older[id] = cursor; return }
             flushText()
-            var have = Set((entries[id] ?? []).map(\.id))
-            let added = page.entries.filter { have.insert($0.id).inserted }
-            if let first = page.entries.first, let next = page.next { pageStarts[id, default: [:]][first.id] = next }
-            if !added.isEmpty { entries[id] = added + (entries[id] ?? []) }
-            older[id] = page.next
+            let have = Set((entries[id] ?? []).map(\.id))
+            let fresh = r.entries.filter { !have.contains($0.id) }
+            entries[id] = fresh + (entries[id] ?? [])
+            older[id] = r.next
+            recordPageBoundary(id, firstEntryId: fresh.first?.id ?? r.entries.first?.id, cursorBefore: r.next)
             dirtyThreads.insert(id)
             scheduleSave()
         }
@@ -1469,7 +1636,7 @@ final class DataClient {
         dueText[tid, default: [:]][eid, default: ""] += add
         guard dueTextTask == nil else { return }
         dueTextTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(33))
+            try? await Task.sleep(for: .milliseconds(50))
             self?.flushText()
         }
     }
@@ -2304,25 +2471,32 @@ final class DataClient {
         for tid in toWriteIds {
             guard let list = entries[tid] else { continue }
             // Strip `live = false` on disk so offline cold launch after a mid-stream kill never paints a stuck streaming bubble.
-            let window = SnapshotReconcile.historyWindow(list, older: older[tid], starts: pageStarts[tid] ?? [:])
-            let committed = window.entries.map { entry in
+            // Keep up to 128 recently loaded entries per conversation window with an exact resume cursor (#2432).
+            let committedAll: [DEntry] = list.filter { !$0.sending && !$0.failed }.map { entry in
                 var copy = entry
                 if copy.live { copy.live = false }
                 return copy
             }
+            let trimmed = SnapshotReconcile.trimWindowForDisk(
+                entries: committedAll,
+                older: older[tid],
+                boundaries: pageBoundaries[tid] ?? [],
+                limit: SnapshotStore.maxSavedEntriesPerThread
+            )
+            let committed = trimmed.entries
             threadSnaps.append(ThreadSnapshot(
                 hub: hub,
                 threadId: tid,
                 epoch: hubEpoch,
                 seq: threadSeqs[tid] ?? 0,
                 entries: committed,
-                older: window.older,
+                older: trimmed.older,
                 hashes: threadHashes[tid] ?? [:],
-                ids: threadIds[tid] ?? committed.map(\.id),
-                pageStarts: window.starts
+                ids: threadIds[tid] ?? committed.map(\.id)
             ))
         }
         let snapsToWrite = threadSnaps
+        let pinnedIds: Set<String> = Set([activeThreadId].compactMap { $0 })
         var bgTaskId = UIBackgroundTaskIdentifier.invalid
         bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "BackplaneSnapshotSave") {
             if bgTaskId != .invalid {
@@ -2342,7 +2516,7 @@ final class DataClient {
             if snapsToWrite.isEmpty {
                 endBg()
             } else {
-                snapshotStore.saveThreadsAsync(hubKey: hub, snapshots: snapsToWrite, keepIds: keepIds, onComplete: endBg)
+                snapshotStore.saveThreadsAsync(hubKey: hub, snapshots: snapsToWrite, keepIds: keepIds, pinnedIds: pinnedIds, onComplete: endBg)
             }
         }
     }

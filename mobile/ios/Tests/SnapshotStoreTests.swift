@@ -15,14 +15,6 @@ func makeEntry(_ id: String, kind: String = "assistant", text: String = "hello",
     return e
 }
 
-let history = (0..<170).map { makeEntry("row\($0)") } + [makeEntry("pending", sending: true)]
-let starts = ["row0": "10", "row32": "72", "row64": "150", "row96": "290"]
-let window = SnapshotReconcile.historyWindow(history, older: "10", starts: starts)
-expect(window.entries.count == 128 && window.entries.first?.id == "row42" && window.entries.last?.id == "row169", "bounded committed history")
-expect(window.older == "150" && window.starts.count == 2, "resume inside retained history to avoid gaps")
-expect(SnapshotReconcile.historyWindow(window.entries, older: nil, starts: window.starts).older == nil, "complete history stays complete")
-expect(SnapshotReconcile.historyWindow(history, older: nil, starts: [:]).older == "0", "replay from newest when no ordinal survived")
-
 let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("bp-snapshot-tests-\(UUID().uuidString)", isDirectory: true)
 defer { try? FileManager.default.removeItem(at: tmpDir) }
 
@@ -201,5 +193,36 @@ let _ = store.loadShell(hubKey: hubA, as: ShellSnapshot<StubSection, StubGroup, 
 let _ = store.loadThread(hubKey: hubA, threadId: "t-active")
 let loadMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
 expect(loadMs < 50.0, "cold split snapshot load should be fast (<50ms), got \(loadMs)ms")
+
+// 10. Window persistence up to 128 entries + clean boundary trimming + total byte cap (#2432)
+let entries120 = (1...120).map { i in makeEntry("h-\(i)", text: "Loaded history \(i)", at: 2000 + i) }
+let kept120 = SnapshotReconcile.trimWindowForDisk(entries: entries120, older: "81", boundaries: [], limit: SnapshotStore.maxSavedEntriesPerThread)
+expect(kept120.entries.count == 120 && kept120.older == "81", "3 loaded pages (120 <= 128) persist verbatim with resume cursor")
+
+let entries160 = (1...160).map { i in makeEntry("h-\(i)", text: "Loaded history \(i)", at: 2000 + i) }
+let boundaries = [
+    SnapshotReconcile.PageBoundary(firstEntryId: "h-121", cursorBefore: "121"),
+    SnapshotReconcile.PageBoundary(firstEntryId: "h-81", cursorBefore: "81"),
+    SnapshotReconcile.PageBoundary(firstEntryId: "h-41", cursorBefore: "41"),
+    SnapshotReconcile.PageBoundary(firstEntryId: "h-1", cursorBefore: "1"),
+]
+let trimmed160 = SnapshotReconcile.trimWindowForDisk(entries: entries160, older: "1", boundaries: boundaries, limit: SnapshotStore.maxSavedEntriesPerThread)
+expect(trimmed160.entries.count == 120 && trimmed160.entries.first?.id == "h-41" && trimmed160.older == "41", "4 pages (160 > 128) snap cleanly to earliest boundary within 128 with exact cursor, got count=\(trimmed160.entries.count) first=\(trimmed160.entries.first?.id ?? "nil") older=\(trimmed160.older ?? "nil")")
+
+let capHub = "hub-cap.ts.net:3799"
+let bigText = String(repeating: "x", count: 4000)
+let sOld = ThreadSnapshot(hub: capHub, threadId: "t-old", epoch: "e1", seq: 1, entries: [makeEntry("a1", text: bigText)], older: nil, hashes: [:], ids: ["a1"])
+let sMid = ThreadSnapshot(hub: capHub, threadId: "t-mid", epoch: "e1", seq: 2, entries: [makeEntry("b1", text: bigText)], older: nil, hashes: [:], ids: ["b1"])
+let sPin = ThreadSnapshot(hub: capHub, threadId: "t-pin", epoch: "e1", seq: 3, entries: [makeEntry("c1", text: bigText)], older: nil, hashes: [:], ids: ["c1"])
+store.saveThreadsAsync(hubKey: capHub, snapshots: [sOld], keepIds: ["t-old", "t-mid", "t-pin"], pinnedIds: ["t-pin"], maxTotalBytes: 100_000)
+store.flushForTesting()
+Thread.sleep(forTimeInterval: 0.05)
+store.saveThreadsAsync(hubKey: capHub, snapshots: [sMid], keepIds: ["t-old", "t-mid", "t-pin"], pinnedIds: ["t-pin"], maxTotalBytes: 100_000)
+store.flushForTesting()
+Thread.sleep(forTimeInterval: 0.05)
+store.saveThreadsAsync(hubKey: capHub, snapshots: [sPin], keepIds: ["t-old", "t-mid", "t-pin"], pinnedIds: ["t-pin"], maxTotalBytes: 9_000)
+store.flushForTesting()
+expect(store.loadThread(hubKey: capHub, threadId: "t-pin") != nil, "pinned active thread survives total byte cap")
+expect(store.loadThread(hubKey: capHub, threadId: "t-old") == nil, "oldest non-pinned thread evicted when over total byte cap")
 
 print(String(format: "SnapshotStoreTests: PASS (cold split load=%.2f ms)", loadMs))

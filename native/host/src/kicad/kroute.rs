@@ -5,6 +5,8 @@
 //! Pure: KiCad's items in, tracks and vias (or a place) out, tested without a KiCad. What it routes is checked by KiCad's own DRC in
 //! the same call (kedit's `check`), so a rule this model does not know (a custom rule, a courtyard) is a finding in the answer, never
 //! a silent violation. Copper zones of other nets are not obstacles: they are refilled around what was routed.
+mod diagnostics;
+pub mod corridor;
 use super::kedit::mm;
 use serde_json::Value;
 use std::collections::{BinaryHeap, HashMap};
@@ -101,6 +103,8 @@ pub struct Item { pub shape: Shape, /** bit i: the board's i-th copper layer */ 
 pub struct Span { pub from: usize, pub to: usize, pub ty: String, pub size: f64, pub drill: f64, /** how many vias of this kind the board has (a kind the board hardly uses costs a route more) */ pub n: usize, /** one of the board's own vias of this kind (KiCad's item): a new one is made like it (filled, capped, tented as the board's are) */ pub like: Value }
 #[derive(Clone, Debug, Default)]
 pub struct Board {
+    /// KIIDs of the original items in order. New, uncommitted copper has no KIID.
+    pub ids: Vec<std::sync::Arc<str>>,
     /// copper layers, top to bottom, as KiCad shows them ("F.Cu")
     pub layers: Vec<String>, pub items: Vec<Item>,
     /// a net's zone outlines per layer (its pour connects what stands in it)
@@ -139,6 +143,23 @@ fn outline(shape: &Value) -> Vec<Vec<P>> {
 fn nodes(line: &Value) -> Vec<P> { line["nodes"].as_array().into_iter().flatten().filter(|n| n["point"].is_object()).map(|n| pt(&n["point"])).collect() }
 
 impl Board {
+    fn identify(&mut self, raw: &Value) {
+        if self.ids.len() < self.items.len() {
+            self.ids.resize(self.items.len(), raw["id"]["value"].as_str().unwrap_or("").into());
+        }
+    }
+
+    /// Drop only the items actually staged for deletion (never a graphic on the same net).
+    pub fn stage_ripup(&mut self, ids: &std::collections::HashSet<&str>) {
+        let mut i = 0;
+        self.items.retain(|_| {
+            let keep = self.ids.get(i).is_none_or(|id| !ids.contains(id.as_ref()));
+            i += 1;
+            keep
+        });
+        self.ids.retain(|id| !ids.contains(id.as_ref()));
+    }
+
     /// The board from KiCad's own items: enabled layers (BL_ names), footprints, tracks, arcs, vias, zones and board-level shapes;
     /// `rules` is GetBoardDesignRules' `constraints`, `classes` GetNetClassForNets' `classes`.
     pub fn from_raw(enabled: &[String], fps: &[Value], tracks: &[Value], arcs: &[Value], vias: &[Value], zones: &[Value], shapes: &[Value], rules: &Value, classes: &Value) -> Board {
@@ -163,7 +184,7 @@ impl Board {
                 if ty.ends_with(".Pad") {
                     let st = &it["pad_stack"]; let c = pt(&it["position"]); let cl = &st["copper_layers"][0]; let (sx, sy) = (mm(&cl["size"]["x_nm"]) / 2.0, mm(&cl["size"]["y_nm"]) / 2.0);
                     let deg = st["angle"]["value_degrees"].as_f64().unwrap_or(0.0); let pty = it["type"].as_str().unwrap_or(""); let hole = mm(&st["drill"]["diameter"]["x_nm"]) / 2.0;
-                    if pty == "PT_NPTH" { b.items.push(Item { shape: Shape::Circle(c, hole.max(sx.min(sy))), layers: all, net: String::new(), kind: Kind::Hole, of: Default::default(), smd: false }); continue }
+                    if pty == "PT_NPTH" { b.items.push(Item { shape: Shape::Circle(c, hole.max(sx.min(sy))), layers: all, net: String::new(), kind: Kind::Hole, of: Default::default(), smd: false }); b.identify(it); continue }
                     let shape = match cl["shape"].as_str().unwrap_or("") {
                         "PSS_CIRCLE" => Shape::Circle(c, sx),
                         "PSS_OVAL" => { let (s, co) = deg.to_radians().sin_cos(); let (l, r) = if sx >= sy { (sx - sy, sy) } else { (sy - sx, sx) }; let d = if sx >= sy { P(l * co, -l * s) } else { P(l * s, l * co) }; Shape::Capsule(P(c.0 - d.0, c.1 - d.1), P(c.0 + d.0, c.1 + d.1), r) }
@@ -180,17 +201,23 @@ impl Board {
                         _ => {}
                     }
                 }
+                b.identify(it);
             }
             for (side, pts) in yard { b.courtyards.push((r.clone(), side, hull(&pts))) }
         }
-        for t in tracks { if let Some(i) = idx(t["layer"].as_str().unwrap_or("")) { b.items.push(Item { shape: Shape::Capsule(pt(&t["start"]), pt(&t["end"]), mm(&t["width"]["value_nm"]) / 2.0), layers: 1 << i, net: net(t), kind: Kind::Track, of: Default::default(), smd: false }) } }
+        for t in tracks { if let Some(i) = idx(t["layer"].as_str().unwrap_or("")) { b.items.push(Item { shape: Shape::Capsule(pt(&t["start"]), pt(&t["end"]), mm(&t["width"]["value_nm"]) / 2.0), layers: 1 << i, net: net(t), kind: Kind::Track, of: Default::default(), smd: false }) } b.identify(t); }
         for t in arcs { if let Some(i) = idx(t["layer"].as_str().unwrap_or("")) { for w in arc_pts(pt(&t["start"]), pt(&t["mid"]), pt(&t["end"]), 8).windows(2) {
-            b.items.push(Item { shape: Shape::Capsule(w[0], w[1], mm(&t["width"]["value_nm"]) / 2.0), layers: 1 << i, net: net(t), kind: Kind::Track, of: Default::default(), smd: false }) } } }
+            b.items.push(Item { shape: Shape::Capsule(w[0], w[1], mm(&t["width"]["value_nm"]) / 2.0), layers: 1 << i, net: net(t), kind: Kind::Track, of: Default::default(), smd: false }) } } b.identify(t); }
         let mut seen: HashMap<(usize, usize, String, i64, i64), (usize, Value)> = HashMap::new();
         for v in vias {
             let st = &v["pad_stack"]; let (a, z) = (idx(st["drill"]["start_layer"].as_str().unwrap_or("")).unwrap_or(0), idx(st["drill"]["end_layer"].as_str().unwrap_or("")).unwrap_or(layers.len().max(1) - 1)); let (a, z) = (a.min(z), a.max(z));
-            let (size, drill) = (mm(&st["copper_layers"][0]["size"]["x_nm"]), mm(&st["drill"]["diameter"]["x_nm"]));
+            let drill = mm(&st["drill"]["diameter"]["x_nm"]);
+            let raw_size = st["copper_layers"].as_array().into_iter().flatten()
+                .map(|cl| mm(&cl["size"]["x_nm"]).max(mm(&cl["size"]["y_nm"])))
+                .fold(0.0_f64, f64::max);
+            let size = if raw_size > 0.0 { raw_size } else { (drill + 0.1).max(0.2) };
             b.items.push(Item { shape: Shape::Circle(pt(&v["position"]), size / 2.0), layers: (a..=z).fold(0, |m, i| m | 1 << i), net: net(v), kind: Kind::Via, of: Default::default(), smd: false });
+            b.identify(v);
             let e = seen.entry((a, z, v["type"].as_str().unwrap_or("VT_THROUGH").into(), (size * 1e6).round() as i64, (drill * 1e6).round() as i64)).or_insert((0, Value::Null)); e.0 += 1; if e.1.is_null() { e.1 = v.clone() }
         }
         // of each kind the size the board uses most; of sizes used alike often (within a quarter of the commonest) the larger, which every rule of the board allows
@@ -206,8 +233,9 @@ impl Board {
                 for i in 0..layers.len() { if ls & 1 << i != 0 { for p in z["outline"]["polygons"].as_array().into_iter().flatten() { b.fills.push((i, z["copper_settings"]["net"]["name"].as_str().unwrap_or("").into(), nodes(&p["outline"]))) } } }
             } else { let k = &z["rule_area_settings"];
                 for (flag, kind) in [("keepout_tracks", Kind::KeepTracks), ("keepout_vias", Kind::KeepVias)] { if k[flag].as_bool().unwrap_or(false) { for p in z["outline"]["polygons"].as_array().into_iter().flatten() { b.items.push(Item { shape: Shape::Poly(nodes(&p["outline"])), layers: ls, net: String::new(), kind, of: Default::default(), smd: false }) } } } }
+            b.identify(z);
         }
-        for s in shapes { if s["layer"] == "BL_Edge_Cuts" { edge(&s["shape"], &mut b.items) } else { copper(s, &mut b.items) } }
+        for s in shapes { if s["layer"] == "BL_Edge_Cuts" { edge(&s["shape"], &mut b.items) } else { copper(s, &mut b.items) } b.identify(s); }
         // a plane layer: an inner layer with a zone and under 2% of the board's tracks
         let total = b.items.iter().filter(|i| i.kind == Kind::Track).count().max(1);
         for i in 1..layers.len().saturating_sub(1) { if zoned & 1 << i != 0 && b.items.iter().filter(|x| x.kind == Kind::Track && x.layers == 1 << i).count() * 50 < total { b.planes |= 1 << i } }
@@ -249,6 +277,74 @@ pub fn push_out(a: &[P], b: &[P]) -> Option<P> {
     Some(P(ax.0 * depth * sign, ax.1 * depth * sign))
 }
 
+// ---- Check.kroute: a proposed copper item against the board (kicad_edit's `check` op) ---------------------
+
+/// One clearance violation: what it is against, the clearance the pair keeps, the distance found, where (mm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viol { pub against: String, pub need: f64, pub actual: f64, pub at: P }
+
+/// What an item of the board is called in a check's answer.
+fn describe(it: &Item) -> String {
+    match it.kind {
+        Kind::Pad if it.net.is_empty() => format!("pad {} of {}", it.of.1, it.of.0),
+        Kind::Pad => format!("pad {} [{}] of {}", it.of.1, it.net, it.of.0),
+        Kind::Track if it.net.is_empty() => "a copper shape".into(),
+        Kind::Track => format!("track [{}]", it.net),
+        Kind::Via => format!("via [{}]", it.net),
+        Kind::Hole => "a hole".into(),
+        Kind::Edge => "the board edge".into(),
+        Kind::KeepTracks => "a keep-out for tracks".into(),
+        Kind::KeepVias => "a keep-out for vias".into(),
+    }
+}
+
+/// Whether a proposed copper item (a track's capsule or a via's circle, `kicad_edit`'s `check` op)
+/// keeps the board's clearances: the violations, nearest first, 8 at most. Same-net copper is allowed
+/// (it connects); the edge and the holes keep the board's own numbers; a keep-out must not be
+/// overlapped at all; a via's drill keeps the hole clearance to the holes (KiCad's hole_to_hole; the
+/// model's pads carry no drill, so a pad's own hole is KiCad's DRC's to say, as every rule the model
+/// does not know — the check is the model's, the judge KiCad's).
+pub fn check_item(b: &Board, shape: &Shape, layers: u64, net: &str, kind: Kind, drill: f64) -> Vec<Viol> {
+    let own = b.net_clearance(net);
+    let pts = shape.samples(0.05);
+    let mut out: Vec<Viol> = vec![];
+    for o in &b.items {
+        if o.layers & layers == 0 { continue }
+        if !net.is_empty() && o.net == net && matches!(o.kind, Kind::Pad | Kind::Track | Kind::Via) && matches!(kind, Kind::Pad | Kind::Track | Kind::Via) { continue }
+        if matches!(o.kind, Kind::KeepTracks | Kind::KeepVias) {
+            if (o.kind == Kind::KeepVias) != (kind == Kind::Via) { continue }
+            // copper in the keep-out: a sample of the copper's surface inside or on it
+            if pts.iter().any(|q| o.shape.dist(*q) <= 1e-9) { out.push(Viol { against: describe(o), need: 0.0, actual: 0.0, at: pts[0] }) }
+            continue;
+        }
+        let need = b.clr(own, o);
+        // the shapes' boxes a clearance apart in x or y: nothing to measure
+        let (ax0, ay0, ax1, ay1) = shape.bbox(); let (bx0, by0, bx1, by1) = o.shape.bbox();
+        if ax0 - bx1 >= need || bx0 - ax1 >= need || ay0 - by1 >= need || by0 - ay1 >= need { continue }
+        let against = describe(o);
+        let mut worst: Option<Viol> = None;
+        let mut see = |d: f64, at: P| if d < need - 1e-9 && worst.as_ref().map_or(true, |w| d < w.actual) { worst = Some(Viol { against: against.clone(), need, actual: d, at }) };
+        for q in &pts { see(o.shape.dist(*q), *q) }
+        for q in o.shape.samples(0.05) { see(shape.dist(q), q) }
+        if let Some(v) = worst { out.push(v) }
+    }
+    if drill > 0.0 {
+        if let Shape::Circle(c, _) = shape {
+            let dsh = Shape::Circle(*c, drill / 2.0);
+            for o in b.items.iter().filter(|o| o.kind == Kind::Hole) {
+                let need = b.hole_clearance;
+                if need <= 0.0 { break }
+                let mut worst: Option<Viol> = None;
+                for q in dsh.samples(0.05) { let d = o.shape.dist(q); if d < need - 1e-9 && worst.as_ref().map_or(true, |w| d < w.actual) { worst = Some(Viol { against: describe(o), need, actual: d, at: q }) } }
+                if let Some(v) = worst { out.push(v) }
+            }
+        }
+    }
+    out.sort_by(|a, z| a.actual.partial_cmp(&z.actual).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(8);
+    out
+}
+
 // ---- the router ------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -257,7 +353,7 @@ pub struct Opts { pub width: f64, /** copper layers to route on (indices); empty
     /// copper inside the caller's tool limit instead of being killed whole). None: no budget.
     pub deadline: Option<std::time::Instant> }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Routed { pub tracks: Vec<(P, P, usize)>, pub vias: Vec<(P, Span)>, pub length: f64 }
+pub struct Routed { pub diagnostics: Value, pub tracks: Vec<(P, P, usize)>, pub vias: Vec<(P, Span)>, pub length: f64 }
 
 const TRACK: u8 = 1; const VIA: u8 = 2; const POUR: u8 = 4; const OWNPAD: u8 = 8; const UVIA: u8 = 16; const NEAR: u8 = 32; const COURT: u8 = 64;
 /// How much room a track is given over its clearance where there is room (a cell nearer than this to other copper costs more).
@@ -293,8 +389,8 @@ fn find(u: &mut Vec<usize>, mut i: usize) -> usize { while u[i] != i { u[i] = u[
 pub fn route_net(b: &mut Board, net: &str, o: &Opts) -> Result<Routed, (Routed, String)> {
     let mut out = Routed::default();
     for _ in 0..64 {
-        if o.deadline.map_or(false, |d| std::time::Instant::now() >= d) { return Err((out, "the time budget ran out (the copper routed is kept; ask again for the rest)".into())) }
-        match step(b, net, o) { Ok(None) => return Ok(out), Err(e) => return Err((out, e)),
+        if o.deadline.map_or(false, |d| std::time::Instant::now() >= d) { return Err((out, "the time budget ran out".into())) }
+        match step(b, net, o, &mut out.diagnostics) { Ok(None) => return Ok(out), Err(e) => return Err((out, e)),
             Ok(Some(r)) => { for (a, z, l) in &r.tracks { b.items.push(Item { shape: Shape::Capsule(*a, *z, o.width / 2.0), layers: 1 << l, net: net.into(), kind: Kind::Track, of: Default::default(), smd: false }) }
                 for (p, s) in &r.vias { b.items.push(Item { shape: Shape::Circle(*p, s.size / 2.0), layers: (s.from..=s.to).fold(0, |m, i| m | 1 << i), net: net.into(), kind: Kind::Via, of: Default::default(), smd: false }) }
                 out.length += r.length; out.tracks.extend(r.tracks); out.vias.extend(r.vias) } }
@@ -306,16 +402,19 @@ fn name(it: &Item, layers: &[String]) -> String {
     match it.kind { Kind::Pad => format!("{}.{}", it.of.0, it.of.1), Kind::Via => { let c = it.shape.anchor(P(0.0, 0.0)); format!("the via at {:.3},{:.3}", c.0, c.1) }, _ => { let c = it.shape.anchor(P(0.0, 0.0)); format!("the track near {:.3},{:.3} on {l}", c.0, c.1) } }
 }
 /// One connection: from the net's first group of joined copper to the nearest other group. None: the net is all one group.
-fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
+fn step(b: &Board, net: &str, o: &Opts, diagnostics: &mut Value) -> Result<Option<Routed>, String> {
     let own: Vec<usize> = (0..b.items.len()).filter(|i| b.items[*i].net == net && matches!(b.items[*i].kind, Kind::Pad | Kind::Track | Kind::Via)).collect();
     if own.len() < 2 { return if own.is_empty() { Err(format!("no pad, track or via is on net `{net}`")) } else { Ok(None) } }
     let clr = b.net_clearance(net); let nl = b.layers.len();
-    // the layers to route on: asked for, else every copper layer that is not a plane (the net's own layers always)
     let padl = own.iter().fold(0u64, |m, i| m | b.items[*i].layers);
-    let route: u64 = if o.layers.is_empty() { (1u64 << nl) - 1 } else { o.layers.iter().fold(0, |m, l| m | 1 << l) | padl };
     let spans: Vec<Span> = if !o.vias { vec![] } else { let mut s: Vec<Span> = b.spans.clone();
         if s.is_empty() && nl > 1 { s.push(Span { from: 0, to: nl - 1, ty: "VT_THROUGH".into(), size: 0.6, drill: 0.3, n: 0, like: Value::Null }) }
         if let Some((size, drill)) = o.via { for x in &mut s { x.size = size; x.drill = drill } } s };
+    let (all_vias, has_micro) = (spans.iter().map(|s| s.n).sum::<usize>(), spans.iter().any(|s| s.ty == "VT_MICRO"));
+    // A through pad or existing via belongs to every layer it spans. It must not
+    // implicitly enable plane tracks. Keep the layers available for stacked vias.
+    let route: u64 = if o.layers.is_empty() { (1u64 << nl) - 1 } else { o.layers.iter().fold(0, |m, l| m | 1 << l) | padl };
+    let track_blocked = if o.planes { 0 } else { o.layers.iter().fold(b.planes, |m, l| m & !(1u64 << l)) };
     // drilled vias keep the board's hole clearance too; a laser micro via its copper's clearance (a board that asks more of them says so in its own rules, and KiCad's check in the same call)
     let micro = |s: &&Span| s.ty == "VT_MICRO";
     let viar = spans.iter().filter(|s| !micro(s)).map(|s| s.size / 2.0).fold(0.0, f64::max); let drillr = spans.iter().filter(|s| !micro(s)).map(|s| s.drill / 2.0).fold(0.0, f64::max);
@@ -323,9 +422,8 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
     // the board's own conventions: a layer it hardly routes on costs a quarter more, a drilled via on a board of laser micro vias costs by how
     // rare its kind is there
     let per: Vec<usize> = (0..nl).map(|l| b.items.iter().filter(|i| i.kind == Kind::Track && i.layers == 1 << l).count()).collect(); let most = per.iter().copied().max().unwrap_or(0);
-    // (a plane layer is open to a stack of micro vias passing through and, at two and a half times the length, to a track with no other way)
-    let lm: Vec<f32> = (0..nl).map(|l| if !o.layers.is_empty() || padl & 1 << l != 0 { 1.0 } else if b.planes & 1 << l != 0 && !o.planes { 2.5 } else if per[l] * 10 >= most { 1.0 } else { 1.25 }).collect();
-    let (all_vias, has_micro) = (spans.iter().map(|s| s.n).sum::<usize>(), spans.iter().any(|s| s.ty == "VT_MICRO"));
+    // (when planes: true, a plane layer costs two and a half times the length so tracks still prefer signal layers)
+    let lm: Vec<f32> = (0..nl).map(|l| if !o.layers.is_empty() || padl & 1 << l != 0 { 1.0 } else if b.planes & 1 << l != 0 { 2.5 } else if per[l] * 10 >= most { 1.0 } else { 1.25 }).collect();
     let rare: Vec<f32> = spans.iter().map(|s| if has_micro && s.ty != "VT_MICRO" && all_vias > 0 { 6.0 * (1.0 - s.n as f32 / all_vias as f32) } else { 0.0 }).collect();
     let bb = own.iter().map(|i| b.items[*i].shape.bbox()).fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, x| (m.0.min(x.0), m.1.min(x.1), m.2.max(x.2), m.3.max(x.3)));
     let mut last = String::new();
@@ -340,8 +438,9 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         let n = gr.nx * gr.ny; gr.block = vec![0; n * nl]; gr.own = vec![0; n * nl];
         let eps = 0.75 * g; let mut uf: Vec<usize> = (0..own.len()).collect();
         let region = (gr.x0, gr.y0, gr.x0 + w, gr.y0 + h);
+        let cull = (o.width * 0.5 + clr + viar + 1.0).max(2.0);
         for (k, it) in b.items.iter().enumerate() {
-            let ib = it.shape.bbox(); if ib.2 < region.0 - 1.0 || ib.0 > region.2 + 1.0 || ib.3 < region.1 - 1.0 || ib.1 > region.3 + 1.0 { continue }
+            let ib = it.shape.bbox(); if ib.2 < region.0 - cull || ib.0 > region.2 + cull || ib.3 < region.1 - cull || ib.1 > region.3 + cull { continue }
             if it.net == net && matches!(it.kind, Kind::Pad | Kind::Track | Kind::Via) {
                 let me = own.iter().position(|x| *x == k).unwrap(); let (cx0, cy0, cx1, cy1) = gr.cells(ib, 0.0);
                 for l in 0..nl { if it.layers & 1 << l == 0 { continue }
@@ -381,7 +480,8 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         // start: every free cell of the source group, as a move in no direction yet (kept as all eight directions at once)
         for l in 0..nl { if route & 1 << l == 0 { continue } for c in 0..n { let id = gr.own[l * n + c]; if id != 0 && roots[id as usize - 1] == src && gr.block[l * n + c] & TRACK == 0 {
             for d in 0..8 { let s = (l * n + c) * 8 + d; cost[s] = 0.0; heap.push(Node(est(gr.at(c)), s as u32)) } } } }
-        if heap.is_empty() { last = format!("{what}: the net's copper there has no room for a {} mm track at {clr} mm clearance", o.width); continue }        let (mut goal, mut pops) = (None, 0usize);
+        let no_start = heap.is_empty();
+        let (mut goal, mut pops) = (None, 0usize);
         while let Some(Node(f, s)) = heap.pop() {
             let s = s as usize; let (lc, d) = (s / 8, s % 8); let (l, c) = (lc / n, lc % n); let gc = cost[s];
             if f > gc + est(gr.at(c)) + 1e-3 { continue }
@@ -389,14 +489,16 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
             pops += 1; if pops > 8_000_000 { break }
             if pops & 4095 == 0 && out_of(o.deadline) { timed_out = true; break }
             let (cx, cy) = ((c % gr.nx) as i32, (c / gr.nx) as i32);
-            for (nd, (dx, dy)) in DIRS.iter().enumerate() {
-                let turn = { let t = (nd as i32 - d as i32).rem_euclid(8); t.min(8 - t) };
-                if turn > 2 && gc > 0.0 { continue }
-                let (x, y) = (cx + dx, cy + dy); if x < 0 || y < 0 || x >= gr.nx as i32 || y >= gr.ny as i32 { continue }
-                let c2 = y as usize * gr.nx + x as usize; if gr.block[l * n + c2] & TRACK != 0 { continue }
-                let fl = gr.block[l * n + c2]; let stepc = if dx * dy != 0 { 1.4142 * g } else { g } as f32 * lm[l] * if fl & POUR != 0 { 3.0 } else { 1.0 } * if fl & NEAR != 0 { 1.08 } else { 1.0 };
-                let nc = gc + stepc + if gc > 0.0 { [0.0, 0.08, 0.35][turn as usize] } else { 0.0 }; let s2 = (l * n + c2) * 8 + nd;
-                if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = 0; heap.push(Node(nc + est(gr.at(c2)), s2 as u32)) }
+            if track_blocked & (1u64 << l) == 0 {
+                for (nd, (dx, dy)) in DIRS.iter().enumerate() {
+                    let turn = { let t = (nd as i32 - d as i32).rem_euclid(8); t.min(8 - t) };
+                    if turn > 2 && gc > 0.0 { continue }
+                    let (x, y) = (cx + dx, cy + dy); if x < 0 || y < 0 || x >= gr.nx as i32 || y >= gr.ny as i32 { continue }
+                    let c2 = y as usize * gr.nx + x as usize; if gr.block[l * n + c2] & TRACK != 0 { continue }
+                    let fl = gr.block[l * n + c2]; let stepc = if dx * dy != 0 { 1.4142 * g } else { g } as f32 * lm[l] * if fl & POUR != 0 { 3.0 } else { 1.0 } * if fl & NEAR != 0 { 1.08 } else { 1.0 };
+                    let nc = gc + stepc + if gc > 0.0 { [0.0, 0.08, 0.35][turn as usize] } else { 0.0 }; let s2 = (l * n + c2) * 8 + nd;
+                    if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = 0; heap.push(Node(nc + est(gr.at(c2)), s2 as u32)) }
+                }
             }
             for (si, sp) in spans.iter().enumerate().take(250) { if l < sp.from || l > sp.to { continue }
                 if (sp.from..=sp.to).any(|k| gr.block[k * n + c] & (if sp.ty == "VT_MICRO" { UVIA } else { VIA | OWNPAD }) != 0) { continue }
@@ -407,7 +509,12 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
                     // a via costs its detour's worth, more the more layers it drills through
                     let nc = gc + 1.0 + 0.4 * (sp.to - sp.from) as f32 + rare[si] + if sp.ty != "VT_MICRO" && gr.block[c] & COURT != 0 { 3.0 } else { 0.0 }; for nd in 0..8 { let s2 = (l2 * n + c) * 8 + nd; if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = si as u8 + 1; heap.push(Node(nc + est(gr.at(c)), s2 as u32)) } } } }
         }
-        let Some(goal) = goal else { last = if timed_out { format!("{what}: the time budget ran out before a way was found") }
+        let Some(goal) = goal else {
+            // Diagnose only a failed search. No obstacle maps or per-node logging in A*.
+            if timed_out || out_of(o.deadline) { timed_out = true; break }
+            *diagnostics = diagnostics::failure(b, net, o, &gr, &cost, &own, &roots, est,
+                route, no_start, pops <= 8_000_000);
+            last = if no_start { format!("{what}: the net's copper there has no room for a {} mm track at {clr} mm clearance", o.width) }
             else { format!("{what}: no way for a {} mm track at {clr} mm clearance{}", o.width, if spans.is_empty() { " without vias" } else { "" }) }; continue };
         // the way back, as (point, layer)
         let mut path: Vec<(P, usize)> = vec![]; let mut via_at: HashMap<usize, usize> = HashMap::new(); let mut s = goal;
@@ -430,7 +537,7 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         // pulled tight: the grid's small steps become one or two straight tracks (0, 45 or 90 degrees) wherever those keep the clearance
         // and a little over it, and no corner is made sharper than a right angle
         let pb = pts.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, (p, _)| (m.0.min(p.0), m.1.min(p.1), m.2.max(p.0), m.3.max(p.1)));
-        let by: Vec<&Item> = b.items.iter().filter(|it| it.net != net && it.kind != Kind::KeepVias && { let ib = it.shape.bbox(); ib.0 < pb.2 + 1.0 && ib.2 > pb.0 - 1.0 && ib.1 < pb.3 + 1.0 && ib.3 > pb.1 - 1.0 }).collect();
+        let by: Vec<&Item> = b.items.iter().filter(|it| it.net != net && it.kind != Kind::KeepVias && { let ib = it.shape.bbox(); ib.0 < pb.2 + cull && ib.2 > pb.0 - cull && ib.1 < pb.3 + cull && ib.3 > pb.1 - cull }).collect();
         let free = |a: P, z: P, l: usize, extra: f64| { let k = (a.dist(z) / (g / 2.0)).ceil().max(1.0) as usize;
             (0..=k).all(|i| { let p = P(a.0 + (z.0 - a.0) * i as f64 / k as f64, a.1 + (z.1 - a.1) * i as f64 / k as f64);
                 by.iter().all(|it| it.layers & 1 << l == 0 || it.shape.dist(p) >= o.width / 2.0 + if matches!(it.kind, Kind::KeepTracks) { 0.0 } else { b.clr(clr, it) + extra } - 1e-6) }) };
@@ -463,6 +570,8 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         }
         return Ok(Some(r));
     }
+    if timed_out || out_of(o.deadline) { *diagnostics = Value::Null; return Err("the time budget ran out before a way was found".into()) }
+    if diagnostics["pad_escape_impossible"] == true { last.push_str("; pad escape impossible on every allowed layer") }
     Err(last)
 }
 
@@ -543,6 +652,46 @@ mod tests {
         let sq = |x: f64| vec![P(x, 0.0), P(x + 1.0, 0.0), P(x + 1.0, 1.0), P(x, 1.0)];
         assert!(overlap(&sq(0.0), &sq(0.5)) && !overlap(&sq(0.0), &sq(1.2)));
     }
+    /// Check.kroute: a planned copper item against the board's own numbers.
+    #[test] fn a_check_says_what_a_planned_track_would_violate() {
+        let other = Item { shape: Shape::Capsule(P(0.0, 0.0), P(10.0, 0.0), 0.1), layers: 1, net: "A".into(), kind: Kind::Track, of: Default::default(), smd: false };
+        let b = board(vec![other]);
+        // 0.10 between the surfaces (centres 0.35 apart, radii 0.1 + 0.2): a violation naming the track, at the nearest point
+        let v = check_item(&b, &Shape::Capsule(P(0.0, 0.35), P(10.0, 0.35), 0.2), 1, "B", Kind::Track, 0.0);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].against, "track [A]"); assert!((v[0].need - 0.15).abs() < 1e-9);
+        assert!((v[0].actual - 0.05).abs() < 1e-6, "{}", v[0].actual); assert!((v[0].at.1 - 0.15).abs() < 1e-6);
+        // 0.35 between the surfaces: clean, and the clearance the pair keeps is the board's minimum
+        assert!(check_item(&b, &Shape::Capsule(P(0.0, 0.55), P(10.0, 0.55), 0.2), 1, "B", Kind::Track, 0.0).is_empty());
+        // its own net's copper is allowed: it connects
+        assert!(check_item(&b, &Shape::Capsule(P(0.0, 0.15), P(10.0, 0.15), 0.2), 1, "A", Kind::Track, 0.0).is_empty());
+        // another copper layer: nothing to measure
+        assert!(check_item(&b, &Shape::Capsule(P(0.0, 0.35), P(10.0, 0.35), 0.2), 2, "B", Kind::Track, 0.0).is_empty());
+    }
+    #[test] fn a_check_keeps_the_boards_own_numbers_for_the_edge_the_holes_and_the_keepouts() {
+        let edge = Item { shape: Shape::Capsule(P(-1.0, -5.0), P(-1.0, 5.0), 0.0), layers: 1, net: String::new(), kind: Kind::Edge, of: Default::default(), smd: false };
+        let hole = Item { shape: Shape::Circle(P(5.0, 0.0), 0.3), layers: 1, net: String::new(), kind: Kind::Hole, of: Default::default(), smd: false };
+        let keep = Item { shape: Shape::Poly(vec![P(8.0, -1.0), P(10.0, -1.0), P(10.0, 1.0), P(8.0, 1.0)]), layers: 1, net: String::new(), kind: Kind::KeepTracks, of: Default::default(), smd: false };
+        let b = Board { layers: vec!["F.Cu".into()], items: vec![edge, hole, keep], min_clearance: 0.15, edge_clearance: 0.3, hole_clearance: 0.3, ..Default::default() };
+        // 0.2 of copper surface to the edge's line (centre 0.3 from it, the track 0.2 wide = radius 0.1): the board's own 0.3 is what is kept, not the net's 0.15
+        let v = check_item(&b, &Shape::Capsule(P(-0.7, 0.0), P(4.0, 0.0), 0.1), 1, "A", Kind::Track, 0.0);
+        assert_eq!(v.len(), 1, "{v:?}"); assert_eq!(v[0].against, "the board edge"); assert!((v[0].need - 0.3).abs() < 1e-9);
+        assert!((v[0].actual - 0.2).abs() < 1e-6, "{}", v[0].actual);
+        // the same track clear of the edge, but over the hole: copper-to-hole at the hole clearance
+        let v = check_item(&b, &Shape::Capsule(P(0.0, 0.0), P(4.6, 0.0), 0.1), 1, "A", Kind::Track, 0.0);
+        assert!(v.iter().any(|x| x.against == "a hole" && (x.need - 0.3).abs() < 1e-9), "{v:?}");
+        // a keep-out for tracks: crossing it is a violation at 0, passing beside it is none, and a via does not care about this one
+        let across = check_item(&b, &Shape::Capsule(P(6.0, 0.0), P(9.0, 0.0), 0.1), 1, "A", Kind::Track, 0.0);
+        assert!(across.iter().any(|x| x.against == "a keep-out for tracks" && x.actual == 0.0), "{across:?}");
+        let beside = check_item(&b, &Shape::Capsule(P(0.0, 2.0), P(9.0, 2.0), 0.2), 1, "A", Kind::Track, 0.0);
+        assert!(!beside.iter().any(|x| x.against.contains("keep-out")), "{beside:?}");
+        let via = check_item(&b, &Shape::Circle(P(9.0, 3.0), 0.3), 1, "A", Kind::Via, 0.15);
+        assert!(!via.iter().any(|x| x.against.contains("keep-out")), "{via:?}");
+        // a via's drill keeps the hole clearance to the holes (hole to hole), its copper the copper's
+        let v = check_item(&b, &Shape::Circle(P(5.6, 0.0), 0.4), 1, "A", Kind::Via, 0.4);
+        assert!(v.iter().any(|x| x.against == "a hole" && x.actual < 0.3), "{v:?}");
+        assert!(check_item(&b, &Shape::Circle(P(7.0, 0.0), 0.4), 1, "A", Kind::Via, 0.4).iter().all(|x| x.against != "a hole"));
+    }
     #[test] fn routes_two_pads_around_a_third() {
         let mut b = board(vec![pad("R1", "1", "A", P(0.0, 0.0), 0.2, 0.2, 0.0), pad("R2", "1", "A", P(4.0, 0.0), 0.2, 0.2, 0.0), pad("X", "1", "B", P(2.0, 0.0), 0.3, 1.0, 0.0)]);
         let r = route_net(&mut b, "A", &Opts { vias: false, ..opts() }).unwrap();
@@ -560,8 +709,31 @@ mod tests {
         let mut b = board(items.clone());
         let r = route_net(&mut b, "A", &opts()).unwrap();
         assert_eq!(r.vias.len(), 2, "{r:?}"); assert!(r.tracks.iter().any(|t| t.2 == 1)); assert!(clean(&b, "A", &r, 0.2));
-        let e = route_net(&mut board(items), "A", &Opts { vias: false, ..opts() }).unwrap_err().1;
+        let mut blocked = board(items);
+        blocked.ids = vec!["a".into(), "b".into(), "wall".into()];
+        let (partial,e) = route_net(&mut blocked, "A", &Opts { vias: false, ..opts() }).unwrap_err();
+        let d = partial.diagnostics;
+        assert_eq!(d["blockers"][0]["id"], "wall", "{d}");
+        assert_eq!(d["blockers"][0]["layer"], "F.Cu");
+        assert_eq!(d["pad_escape_impossible"], false);
+        assert!(d["frontier"]["at"][0].as_f64().unwrap() < 2.);
         assert!(e.contains("R1.1 and R2.1") && e.contains("without vias"), "{e}");
+    }
+    #[test] fn blocked_source_reports_only_three_nearest_obstacles() {
+        let mut items = vec![pad("U1","1","A",P(0.,0.),0.1,0.1,0.),pad("U1","2","A",P(4.,0.),0.1,0.1,0.)];
+        for (x,y) in [(0.3,0.),(-0.3,0.),(0.,0.3),(0.,-0.3)] {
+            items.push(pad("U2","3","GND",P(x,y),0.1,0.1,0.));
+        }
+        let mut b=board(items);
+        b.ids=(0..6).map(|i|i.to_string().into()).collect();
+        let (partial,why)=route_net(&mut b,"A",&opts()).unwrap_err();
+        let d=partial.diagnostics;
+        assert!(why.contains("pad escape impossible"),"{why} {d}");
+        assert_eq!(d["pad_escape_impossible"],true);
+        assert_eq!(d["blockers"].as_array().unwrap().len(),3,"{d}");
+        assert_eq!(d["blockers"][0]["ref"],"U2");
+        assert_eq!(d["blockers"][0]["pad"],"3");
+        assert!(d["blockers"][0]["deficit_mm"].as_f64().unwrap()>0.);
     }
     /// Route.budget: a deadline in the past stops the router at once with its word, one far off changes nothing, and a budget cut
     /// mid-net keeps the copper the earlier connections routed (Err's first field, which kicad_edit commits).
@@ -627,5 +799,59 @@ mod tests {
         assert!(moved[0].anchor(P(0.0, 0.0)).dist(P(0.0, 0.0)) <= 2.0 + 1e-9);
         assert!(place(&b, "C1", "1", P(20.5, 20.0), P(0.0, 0.0), 0.3, &[0.0]).unwrap_err().contains("no place within 0.3"));
         assert!(place(&b, "C1", "9", P(20.5, 20.0), P(0.0, 0.0), 2.0, &[0.0]).is_err());
+    }
+    #[test] fn plane_layers_block_horizontal_tracks_when_planes_false_and_via_fallback_avoids_zero_radius() {
+        // 1. 4-layer board with In1.Cu (layer 1) as a solid plane and a blocking track on F.Cu:
+        //    with planes=false, routing must jump to In2.Cu or B.Cu and place 0 horizontal tracks on In1.Cu.
+        let wall = Item { shape: Shape::Capsule(P(3.0, -10.0), P(3.0, 10.0), 0.1), layers: 1, net: "B".into(), kind: Kind::Track, of: Default::default(), smd: false };
+        let mut b = Board {
+            layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].iter().map(|l| l.to_string()).collect(),
+            items: vec![
+                pad("R1", "1", "A", P(0.0, 0.0), 0.25, 0.25, 0.0),
+                pad("R2", "1", "A", P(6.0, 0.0), 0.25, 0.25, 0.0),
+                wall,
+            ],
+            min_clearance: 0.15,
+            planes: 1 << 1,
+            ..Default::default()
+        };
+        b.items[0].layers = 0b1111;
+        b.items[0].smd = false;
+        let r = route_net(&mut b, "A", &Opts { planes: false, ..opts() }).unwrap();
+        assert!(r.tracks.iter().any(|t| t.2 == 2 || t.2 == 3));
+        assert!(r.tracks.iter().all(|t| t.2 != 1), "must not place horizontal tracks on plane In1.Cu when planes=false: {r:?}");
+        assert!(clean(&b, "A", &r, 0.2), "route must clear all obstacles");
+
+        // 2. Board::from_raw: a via with 0-sized copper_layers[0] falls back to max across copper_layers or (drill + 0.1).max(0.2).
+        let raw_vias = vec![
+            serde_json::json!({
+                "type": "VT_THROUGH",
+                "position": {"x_nm": 1_000_000, "y_nm": 2_000_000},
+                "net": {"name": "GND"},
+                "pad_stack": {
+                    "drill": {"start_layer": "BL_F_Cu", "end_layer": "BL_B_Cu", "diameter": {"x_nm": 300_000}},
+                    "copper_layers": [{"size": {"x_nm": 0, "y_nm": 0}}, {"size": {"x_nm": 600_000, "y_nm": 600_000}}]
+                }
+            }),
+            serde_json::json!({
+                "type": "VT_THROUGH",
+                "position": {"x_nm": 5_000_000, "y_nm": 2_000_000},
+                "net": {"name": "GND"},
+                "pad_stack": {
+                    "drill": {"start_layer": "BL_F_Cu", "end_layer": "BL_B_Cu", "diameter": {"x_nm": 300_000}},
+                    "copper_layers": []
+                }
+            }),
+        ];
+        let parsed = Board::from_raw(&["BL_F_Cu".into(), "BL_B_Cu".into()], &[], &[], &[], &raw_vias, &[], &[], &serde_json::json!({}), &serde_json::json!({}));
+        assert_eq!(parsed.items.len(), 2);
+        match parsed.items[0].shape {
+            Shape::Circle(_, rad) => assert!((rad - 0.3).abs() < 1e-6, "expected max copper_layer radius 0.3, got {rad}"),
+            _ => panic!("expected Circle via"),
+        }
+        match parsed.items[1].shape {
+            Shape::Circle(_, rad) => assert!((rad - 0.2).abs() < 1e-6, "expected fallback (drill+0.1)/2 = 0.2, got {rad}"),
+            _ => panic!("expected Circle via"),
+        }
     }
 }

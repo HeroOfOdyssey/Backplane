@@ -1,8 +1,8 @@
 //! The phone data API (docs/PHONE-DATA.md, proto "data/1"): plain data over one WebSocket, no presenter and no view schema.
 //! `/ws?data=1[&enc=json]&token=…` (the same auth and pairing as every socket; `enc=json` is text frames, otherwise binary CBOR with plain string keys).
 //! Reads come from the model (`Model::page`, thread and project metadata) and the policy state; writes are the hub's own RPCs (`project.add`, `thread.create`,
-//! `turn.start`, `ask.answer`, `turn.interrupt`) run as this connection; subscriptions turn each new log line, and the streamed text of a running turn, into
-//! pushes (`thread`, `project`, `entry`, `text`, `turn`) for the lists and threads a connection asked for.
+//! `turn.start`, `ask.answer`, `turn.interrupt`) run as this connection; subscriptions turn committed log lines into
+//! pushes (`thread`, `project`, `entry`, `turn`) for the lists and threads a connection asked for.
 pub(crate) mod ext;
 pub(crate) mod link;
 mod open;
@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 pub const PROTO: &str = "data/1";
 /// What this hub does beyond the base of data/1; a hub from before an addition does not list it (the app can warn instead of sending what would be dropped).
-pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal"];
+pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal"];
 /// The second-machine prompt as a client draws it (the object the desktop view carries as `shown.secondMachinePrompt`), null when there is
 /// none: no bot, or no machine waiting for the person's yes or not-now.
 async fn second_machine_prompt(hub: &Arc<Hub>) -> Value {
@@ -147,7 +147,7 @@ fn open_ask_index(hub: &Hub) -> Vec<(String, String, usize)> {
 pub fn ask_thread(hub: &Hub, ask: &str) -> Option<String> { open_ask_index(hub).into_iter().find(|(a, ..)| a == ask).map(|(_, t, _)| t) }
 /// Whether `thread` currently has any open ask in the tail.
 pub fn thread_has_open_ask(hub: &Hub, thread: &str) -> bool { open_ask_index(hub).into_iter().any(|(_, t, _)| t == thread) }
-pub(super) fn open_ask_counts(hub: &Hub) -> HashMap<String, u64> {
+pub(crate) fn open_ask_counts(hub: &Hub) -> HashMap<String, u64> {
     let mut m = HashMap::new();
     for (_, th, _) in open_ask_index(hub) { *m.entry(th).or_insert(0) += 1 }
     m
@@ -183,7 +183,7 @@ impl ThreadSnap {
         let tip = m.tip(id);
         let key = (store_path.to_path_buf(), id.to_string());
         let preview = PREVIEWS.lock().unwrap().get(&key).filter(|(t0, _)| *t0 == tip).map(|(_, p)| p.clone());
-        let preview_snap = if preview.is_none() { Some(m.thread_ents_snap(id, 0)) } else { None };
+        let preview_snap = if preview.is_none() { Some(m.preview_snap(id)) } else { None };
         Some(Self { meta: t.clone(), tip, preview, preview_snap })
     }
     pub(super) fn capture_many<'a>(store_path: &std::path::Path, m: &crate::model::Model, ids: impl IntoIterator<Item = &'a str>) -> HashMap<String, Self> {
@@ -380,7 +380,7 @@ fn with_ctx(row: &mut Value, usage: &str) {
     let (used, window) = (n(0), n(1));
     if used > 0 && window > 0 { row["ctxPct"] = json!((used * 100 / window).min(100)) }
 }
-pub(super) fn run_hidden(thread: &str) -> bool {
+pub(crate) fn run_hidden(thread: &str) -> bool {
     crate::state::is_mail_run_id(thread)
         || crate::statehost::policies().and_then(|p| p.with_state(|st| st.run_hidden(thread))).unwrap_or(false)
 }
@@ -613,8 +613,11 @@ fn ask_opened(hub: &Hub, id: &str) -> Option<Value> {
 }
 fn far_entries(f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value, bot: bool) -> Result<Value, Value> {
     let before: u64 = s(p, "before").parse().unwrap_or(0);
-    let page = f.page(th, before, limit_of(p, 40, 32)).ok_or_else(|| err("unknown thread"))?;
-    let ids: HashSet<u64> = page.ids.iter().filter_map(|i| i.parse().ok()).collect();
+    // The mirror caches display pages for the desktop, which may include
+    // extra drawer children. The raw data/1 cursor still counts each entry.
+    let limit = limit_of(p, 32, 32);
+    let page = f.page(th, before, limit).ok_or_else(|| err("unknown thread"))?;
+    let ids: HashSet<u64> = page.ids.iter().take(limit).copied().collect();
     let mut rows: Vec<&crate::model::Row> = page.rows.iter().filter(|r| ids.contains(&r.ord) && r.thread == th).collect();
     rows.sort_by_key(|r| r.ord);
     let backend = if bot { let o = oldest_ord(&page.rows); backend_of(th, &page.rows, if o > 1 { f.page(th, o, 32).map(|p| p.rows).unwrap_or_default() } else { vec![] }) } else { HashSet::new() };
@@ -635,7 +638,7 @@ fn backend_of(thread: &str, rows: &[crate::model::Row], older: Vec<crate::model:
 }
 /// The backend replies on the newest page of a local thread (what its chat leaves out: `present::thread::backend_replies`)
 pub async fn backend_now(hub: &Hub, th: &str) -> HashSet<String> {
-    let ents_snap = { let m = hub.model().await; m.thread_ents_snap(th, 0) };
+    let ents_snap = { let m = hub.model().await; m.data_snap(th, 0) };
     let resolved = ents_snap.resolve();
     let picks = resolved.page_picks(0, 32);
     let older_picks = picks.picks.iter().min_by_key(|e| e.ord).copied().filter(|e| e.ord > 1).map(|oldest| resolved.page_picks_before_ent(oldest, 32));
@@ -827,7 +830,6 @@ pub(crate) fn reply_body(user: bool, text: &str) -> Option<&str> {
     if !user { return None }
     crate::bots::reply::parts(text).map(|(_, _, body)| body)
 }
-fn live_entry(thread: &str, text: &str) -> Value { json!({"id":format!("live:{thread}"),"kind":"assistant","text":text,"at":now_ms(),"live":true}) }
 
 async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let th = s(p, "thread");
@@ -841,18 +843,18 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let (snap, ents_snap) = {
         let m = hub.model().await;
         let snap = ThreadSnap::capture(hub.store.path(), &m, th).ok_or_else(|| err("unknown thread"))?;
-        let ents_snap = m.thread_ents_snap(th, before);
+        let ents_snap = m.data_snap(th, before);
         (snap, ents_snap)
     };
     let resolved = ents_snap.resolve();
-    let picks = resolved.page_picks(before, limit_of(p, 40, 32));
+    let picks = resolved.page_picks(before, limit_of(p, 32, 32));
     let older_picks = if bot {
         picks.picks.iter().min_by_key(|e| e.ord).copied().filter(|e| e.ord > 1).map(|oldest| resolved.page_picks_before_ent(oldest, 32))
     } else { None };
     let asks = open_ask_counts(hub);
     let thread = thread_json_from_snap(hub, th, &snap, &asks);
     let page = crate::model::Model::hydrate_page(&hub.store, picks).map_err(err)?;
-    let ids: HashSet<u64> = page.ids.iter().filter_map(|i| i.parse().ok()).collect();
+    let ids: HashSet<u64> = page.ids.iter().copied().collect();
     let mut rows: Vec<&crate::model::Row> = page.rows.iter().filter(|r| ids.contains(&r.ord) && r.thread == th).collect();
     rows.sort_by_key(|r| r.ord);
     let backend = if bot {
@@ -877,7 +879,6 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let next = if more { rows.first().map(|r| json!(r.ord.to_string())).unwrap_or(Value::Null) } else { Value::Null };
     if before == 0 {
         out.extend(open_asks_for(hub, th).await);
-        if let Some((_, text)) = hub.live_snapshot().into_iter().find(|(t, _)| t == th) { out.push(live_entry(th, &text)) }
     }
     let mut resp = json!({"thread":thread,"entries":out,"next":next});
     if before == 0 {
@@ -1318,27 +1319,34 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
 
 // ---- subscriptions ----
 #[derive(Clone, PartialEq)]
-enum Topic { Lists, Thread(String), Sub(String, String) }
+enum Topic { Lists, Thread(String), Browser(String), Sub(String, String) }
 #[derive(Default)]
-struct Subs { far_rows: HashMap<String, (HashSet<String>, String)>, far_seen: Option<HashMap<String, String>>, proj_seen: Option<HashMap<String, String>>, next: u64, subs: Vec<(u64, Topic)>, live: HashMap<String, Streams>, counts: HashMap<String, (u64, u64)>, terms: HashSet<String>,
+struct Subs { far_rows: HashMap<String, (HashSet<String>, String)>, far_seen: Option<HashMap<String, String>>, proj_seen: Option<HashMap<String, String>>, next: u64, subs: Vec<(u64, Topic)>, counts: HashMap<String, (u64, u64)>, terms: HashSet<String>,
     /// `parts:1` subagent subscriptions: the parts each one's client holds (data/open.rs `sub_parts`), so a push carries only what moved
     sub_held: HashMap<u64, HashMap<String, String>> }
-/// A thread's streamed replies on one connection. Frames (deltas, their end) and log lines (the reply's final message) reach the connection on two channels, so
-/// the final message of a reply a person's message cut can arrive after the next reply has begun streaming. Each stream has its own entry (`live:<thread>`, then
-/// `live:<thread>.<n>`), a stream ends at its `delta_end` frame (which comes in order with the deltas), and a final message replaces the oldest stream that ended
-/// without one; one that arrives before its stream's end replaces the open stream, and that end is then owed.
-#[derive(Default, Debug)]
-pub(crate) struct Streams { open: Option<u64>, ended: std::collections::VecDeque<u64>, owed: u32, next: u64 }
-impl Streams {
-    pub(crate) fn id(th: &str, n: u64) -> String { if n == 0 { format!("live:{th}") } else { format!("live:{th}.{n}") } }
-    /// A delta: the stream it belongs to, and whether it starts here.
-    pub(crate) fn delta(&mut self) -> (u64, bool) { match self.open { Some(n) => (n, false), None => { let n = self.next; self.next += 1; self.open = Some(n); (n, true) } } }
-    pub(crate) fn end(&mut self) { if let Some(n) = self.open.take() { if self.owed > 0 { self.owed -= 1 } else { self.ended.push_back(n) } } }
-    /// A reply's final message: the stream it replaces, if any.
-    pub(crate) fn finished(&mut self) -> Option<u64> { if let Some(n) = self.ended.pop_front() { return Some(n) } let n = self.open.take()?; self.owed += 1; Some(n) }
-}
 impl Subs {
-    fn threads(&self, th: &str) -> Vec<u64> { self.subs.iter().filter(|(_, t)| *t == Topic::Thread(th.into())).map(|(i, _)| *i).collect() }
+    /// Unlike the global phone feed, page addresses and handoff state belong
+    /// only to panes that asked to watch this particular browser.
+    fn browser_info(&self, info: &Value) -> Value {
+        let mut part = serde_json::Map::new();
+        for (_, topic) in &self.subs {
+            let Topic::Browser(thread) = topic else { continue };
+            for prefix in ["browser.tabs.", "drive."] {
+                let key = format!("{prefix}{thread}");
+                if let Some(value) = info.get(&key).filter(|v| v.is_string()) {
+                    part.insert(key, value.clone());
+                }
+            }
+        }
+        Value::Object(part)
+    }
+
+    fn watches(&self, th: &str) -> bool {
+        self.subs.iter().any(|(_, t)| matches!(t, Topic::Thread(id) if id == th))
+    }
+    fn threads(&self, th: &str) -> Vec<u64> {
+        self.subs.iter().filter_map(|(i, t)| matches!(t, Topic::Thread(id) if id == th).then_some(*i)).collect()
+    }
     /// the subscriptions to one subagent's view, `(sub, key)` for thread `th`; `key` None: every one of the thread's
     fn sub_views(&self, th: &str, key: Option<&str>) -> Vec<(u64, String)> { self.subs.iter().filter_map(|(i, t)| match t { Topic::Sub(x, k) if x == th && key.map_or(true, |w| w == k) => Some((*i, k.clone())), _ => None }).collect() }
     fn lists(&self) -> Vec<u64> { self.subs.iter().filter(|(_, t)| *t == Topic::Lists).map(|(i, _)| *i).collect() }
@@ -1361,13 +1369,29 @@ async fn post_before(hub: &Hub, th: &str, id: &str, start: usize) -> Option<Valu
     row_entry(r, bot_chat(th))
 }
 
+/// A bot reply belongs to the turn at the subscriber's cursor. Later entries
+/// can fill the entire tail while this socket is catching up.
+async fn bot_turn_before(hub: &Hub, th: &str, start: usize) -> crate::present::thread::Turnk {
+    let snap = {
+        let model = hub.model().await;
+        let ahead = (model.lines as usize).saturating_sub(start);
+        model.tail_ents_snap(th, ahead.saturating_add(48))
+    };
+    let ents = snap.resolve(); // newest first, one-based seq
+    let first = ents.partition_point(|e| e.seq as usize > start);
+    let before = &ents[first..];
+    let rows = crate::model::Model::hydrate_tail(&hub.store, &before[..before.len().min(48)]);
+    crate::present::thread::turn_of(&rows)
+}
+
 /// The pushes for new log lines, for the lists and threads this connection subscribed to.
 async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> Vec<Value> {
     if subs.subs.is_empty() { return vec![] }
+    let lists = subs.lists();
     let mut out = vec![]; let (mut upsert, mut gone, mut projects): (Vec<String>, Vec<String>, Vec<(String, bool)>) = (vec![], vec![], vec![]);
     let (mut worked, mut locks_moved, mut bots_moved): (Vec<String>, bool, bool) = (vec![], false, false); let mut swarms: Vec<String> = vec![];
     // Bot.backend: per bot conversation, whether the turn now being written is the person's (the lines before this batch come from the model)
-    let base = hub.store.len().saturating_sub(lines.len()) as u64; let mut last_in: HashMap<String, crate::present::thread::Turnk> = HashMap::new();
+    let mut last_in: HashMap<String, crate::present::thread::Turnk> = HashMap::new();
     let mut viewed: Vec<(u64, String, String)> = vec![];
     for l in lines {
         let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
@@ -1394,11 +1418,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             }
             "SettingSet" if s(&e, "key") == crate::settings::models::FAVORITES_KEY => {
                 let favs = crate::settings::models::parse_favorite_keys(s(&e, "value"));
-                for sub in subs.lists() { out.push(d(sub, "favorites", json!({"favorites": favs}))); }
+                for &sub in &lists { out.push(d(sub, "favorites", json!({"favorites": favs}))); }
             }
             "ProjectCreated" | "ProjectRenamed" => projects.push((s(&e, "id").to_string(), true)),
             "ProjectRemoved" => projects.push((s(&e, "id").to_string(), false)),
-            "MessagePosted" => {
+            // Assistant blocks enter the timeline only when posted, including blocks before a tool.
+            "MessagePosted" if subs.watches(&th) => {
                 let (id, role) = (s(&e, "msg"), s(&e, "role"));
                 // as a page has it: a quote's Buy now link ready to open, and the hub's note to the agent marked so no phone shows it
                 let (said, voice) = crate::voice::mark::split(s(&e, "text"));
@@ -1413,8 +1438,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 if kind == "user" { with_attached(&mut en, &said) }
                 let bot = bot_chat(&th);
                 let backend = bot && {
-                    if !last_in.contains_key(&th) { let rows: Vec<crate::model::Row> = hub.tail(&th, 48).await.into_iter().filter(|r| r.seq <= base).collect(); last_in.insert(th.clone(), crate::present::thread::turn_of(&rows)); }
-                    let t = last_in.get_mut(&th).unwrap(); t.step(id, role, s(&e, "text")) && role == "assistant" && !crate::present::thread::told_row(id)
+                    use std::collections::hash_map::Entry;
+                    let t = match last_in.entry(th.clone()) {
+                        Entry::Occupied(t) => t.into_mut(),
+                        Entry::Vacant(t) => t.insert(bot_turn_before(hub, &th, start).await),
+                    };
+                    t.step(id, role, s(&e, "text")) && role == "assistant" && !crate::present::thread::told_row(id)
                 };
                 if crate::present::thread::hidden(bot, id, role, s(&e, "text")) || backend { en["agentOnly"] = json!(true) }
                 if let Some(a) = e.get("attachments") { en["attachments"] = a.clone() }
@@ -1424,11 +1453,9 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                     if let Some(p) = crate::present::mailpush::card(id, &push_raw, s(&e, "text"), e["at"].as_u64().unwrap_or(0)) { en["push"] = p }
                 }
                 if kind == "user" { with_refs(&mut en); with_skill_refs(&mut en, &th); if let Some(x) = recalled(hub, &th, id) { if let Some(c) = x.get("clientId") { en["clientId"] = c.clone() } } }
-                let replaced = if kind == "assistant" { subs.live.get_mut(&th).and_then(|l| l.finished()) } else { None };
-                if let Some(n) = replaced { en["replaces"] = json!(Streams::id(&th, n)) }
-                if replaced.is_some() || kind != "assistant" || !s(&e, "text").trim().is_empty() { entry = Some(en) }
+                if kind != "assistant" || !s(&e, "text").trim().is_empty() { entry = Some(en) }
             }
-            "MessageAttached" if !subs.threads(&th).is_empty() => {
+            "MessageAttached" if subs.watches(&th) => {
                 // This replaces the whole bubble. The post normally travels in this batch, even
                 // for a subscriber that sees it before the send result is cached.
                 let id = s(&e, "msg"); let at = ms(e["at"].as_u64().unwrap_or(0));
@@ -1438,18 +1465,18 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 // Without a whole entry, an image-only replacement would erase the caption.
                 if let Some(en) = &mut entry { en["at"] = json!(at); en["attachments"] = e["attachments"].clone() }
             }
-            "ActivityLogged" => entry = {
+            "ActivityLogged" if subs.watches(&th) => entry = {
                 let (tone, kind, sum) = (s(&e, "tone"), s(&e, "kind"), s(&e, "summary"));
                 if crate::present::thread::snap_line(sum).is_some() { restore_push(hub, &th, s(&e, "act")).await } // the turn's snapshot: no row; its message gains Restore to before this
                 else if tone == "warn" && !noise_shows(hub, &th, s(&e, "act")).await { None } // the same warning again
                 else { act_entry(&th, s(&e, "act"), tone, kind, sum, ms(e["at"].as_u64().unwrap_or(0))) }
             },
-            "AskOpened" => entry = Some(ask_entry_for(hub, &e, None).await),
+            "AskOpened" if subs.watches(&th) => entry = Some(ask_entry_for(hub, &e, None).await),
             // the only alert a phone hears on its socket: what the uberbot's gate let through (push), and its clear
-            "PushSent" => { for sub in subs.lists() { out.push(d(sub, "notify", ext::notify_of(&e))) } }
-            "PushCleared" => { for sub in subs.lists() { out.push(d(sub, "clear", json!({"keys":e["keys"],"badge":e["badge"]}))) } }
+            "PushSent" => { for &sub in &lists { out.push(d(sub, "notify", ext::notify_of(&e))) } }
+            "PushCleared" => { for &sub in &lists { out.push(d(sub, "clear", json!({"keys":e["keys"],"badge":e["badge"]}))) } }
             // the whole ask again, answered (an AskClosed names only the ask: its thread and question come from its AskOpened)
-            "AskClosed" => { let id = s(&e, "id"); entry = Some(match &opened { Some(o) => ask_entry(o, Some(s(&e, "answer"))), None => json!({"id":format!("ask:{id}"),"kind":"ask","text":"","at":ms(e["at"].as_u64().unwrap_or(0)),"ask":{"id":id,"state":"answered","question":"","options":[],"answered":s(&e,"answer")}}) }); }
+            "AskClosed" if subs.watches(&th) => { let id = s(&e, "id"); entry = Some(match &opened { Some(o) => ask_entry(o, Some(s(&e, "answer"))), None => json!({"id":format!("ask:{id}"),"kind":"ask","text":"","at":ms(e["at"].as_u64().unwrap_or(0)),"ask":{"id":id,"state":"answered","question":"","options":[],"answered":s(&e,"answer")}}) }); }
             // an agent asked for a secret, or the ask ended: the phone reads the list again (`secret.asks`). Only a name and a thread: no value ever passes here
             "SettingSet" if s(&e, "key").starts_with("secret.ask.") => {
                 let t: Value = serde_json::from_str(s(&e, "value")).unwrap_or(Value::Null); let at = s(&t, "thread").to_string();
@@ -1458,7 +1485,7 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             }
             // a message or a room's post was deleted (session/msgdel.rs): an open thread drops the entry; every list hears of the room's (a room has no subscription of its own)
             "MessageDeleted" => { for sub in subs.threads(&th) { out.push(d(sub, "entry.removed", json!({"thread":th,"id":s(&e, "msg")}))) } }
-            "RoomPostDeleted" => { for sub in subs.lists() { out.push(d(sub, "room.post.removed", json!({"room":s(&e, "room"),"id":s(&e, "id")}))) } }
+            "RoomPostDeleted" => { for &sub in &lists { out.push(d(sub, "room.post.removed", json!({"room":s(&e, "room"),"id":s(&e, "id")}))) } }
             "TurnChanged" => { for sub in subs.threads(&th) { out.push(d(sub, "turn", json!({"thread":th,"state":turn_word(s(&e, "state"))}))) }
                 if let Some(r) = swarm_of(&th) { if !swarms.contains(&r) { swarms.push(r) } } },
             // a swarm's board or members moved (docs/SWARM.md): the phone reads `swarm.get {since}` again
@@ -1473,19 +1500,33 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
     for (sub, th, k) in &viewed { let v = hub.sub_view_for(th, k).await;
         match subs.sub_held.get_mut(sub) { Some(held) => { let body = open::sub_parts(th, k, &v, held); if !is_empty_parts(&body) { out.push(d(*sub, "sub.d", body)) } }
             None => out.push(d(*sub, "sub", json!({"thread":th,"key":k,"view":v}))) } }
-    for th in &worked { let subs_now = ext::work_now(hub, th).await; for sub in subs.threads(th) { out.push(d(sub, "work", json!({"thread":th,"subs":subs_now}))) } }
-    if bots_moved { for sub in subs.lists() { out.push(d(sub, "bots", json!({}))) } }
-    if locks_moved { let l = ext::locks_now(hub).await; for sub in subs.lists() { out.push(d(sub, "locks", json!({"locks":l}))) } }
-    for r in &swarms { for sub in subs.lists() { out.push(d(sub, "swarm", json!({"room":r}))) } }
+    for th in &worked {
+        let targets = subs.threads(th);
+        if targets.is_empty() { continue }
+        let subs_now = ext::work_now(hub, th).await;
+        for sub in targets { out.push(d(sub, "work", json!({"thread":th,"subs":subs_now}))) }
+    }
+    if bots_moved { for &sub in &lists { out.push(d(sub, "bots", json!({}))) } }
+    if locks_moved && !lists.is_empty() { let l = ext::locks_now(hub).await; for &sub in &lists { out.push(d(sub, "locks", json!({"locks":l}))) } }
+    for r in &swarms { for &sub in &lists { out.push(d(sub, "swarm", json!({"room":r}))) } }
+    // Only list subscriptions consume project counts. A thread-only connection
+    // can skip the full project snapshot, and unrelated changes need no model read.
+    if lists.is_empty() {
+        upsert.retain(|th| subs.watches(th));
+        gone.retain(|th| subs.watches(th));
+        projects.clear();
+    }
     if upsert.is_empty() && gone.is_empty() && projects.is_empty() { return out }
     let (snaps, moved, projs) = {
         let g = hub.model().await;
         let snaps = ThreadSnap::capture_many(hub.store.path(), &g, upsert.iter().map(String::as_str));
         let mut moved: Vec<String> = vec![];
-        for th in upsert.iter() {
-            if let Some(t) = g.threads.get(th) {
-                if !projects.iter().any(|(i, _)| *i == t.project) && !moved.contains(&t.project) {
-                    moved.push(t.project.clone());
+        if !lists.is_empty() {
+            for th in &upsert {
+                if let Some(t) = g.threads.get(th) {
+                    if !projects.iter().any(|(i, _)| *i == t.project) && !moved.contains(&t.project) {
+                        moved.push(t.project.clone());
+                    }
                 }
             }
         }
@@ -1500,14 +1541,14 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
     let asks = open_ask_counts(hub);
     for th in &upsert { if let Some(s) = snaps.get(th) {
         let t = thread_json_from_snap(hub, th, s, &asks);
-        let targets: Vec<u64> = if run_hidden(th) { subs.threads(th) } else { subs.lists().into_iter().chain(subs.threads(th)).collect() };
+        let targets: Vec<u64> = if run_hidden(th) { subs.threads(th) } else { lists.iter().copied().chain(subs.threads(th)).collect() };
         for sub in targets { out.push(d(sub, "thread", json!({"thread":t}))) }
     } }
     // pushed only when a count moved (a message in a thread leaves them as they were)
     for pid in &moved { if let Some(pj) = merged_row(hub, &projs, &asks, pid) { let key = (pj["threadCount"].as_u64().unwrap_or(0), pj["settledCount"].as_u64().unwrap_or(0));
-        if subs.counts.insert(pid.clone(), key) != Some(key) { for sub in subs.lists() { out.push(d(sub, "project", json!({"project":pj}))) } } } }
-    for th in &gone { for sub in subs.lists().into_iter().chain(subs.threads(th)) { out.push(d(sub, "thread.removed", json!({"id":th}))) } }
-    for (id, alive) in &projects { for sub in subs.lists() { match alive.then(|| merged_row(hub, &projs, &asks, id)).flatten() { Some(p) => out.push(d(sub, "project", json!({"project":p}))), None => out.push(d(sub, "project.removed", json!({"id":id}))) } } }
+        if subs.counts.insert(pid.clone(), key) != Some(key) { for &sub in &lists { out.push(d(sub, "project", json!({"project":pj}))) } } } }
+    for th in &gone { for sub in lists.iter().copied().chain(subs.threads(th)) { out.push(d(sub, "thread.removed", json!({"id":th}))) } }
+    for (id, alive) in &projects { for &sub in &lists { match alive.then(|| merged_row(hub, &projs, &asks, id)).flatten() { Some(p) => out.push(d(sub, "project", json!({"project":p}))), None => out.push(d(sub, "project.removed", json!({"id":id}))) } } }
     out
 }
 /// The pushes for the linked machines' threads, which no log line of this hub announces: their mirrors are read again every few seconds, and what moved is pushed
@@ -1569,18 +1610,12 @@ async fn memory_pushes(hub: &Hub, th: &str, subs: &Subs) -> Vec<Value> {
     let t = thread_json_from_snap(hub, th, &snap, &asks);
     targets.into_iter().map(|sub| d(sub, "thread", json!({"thread":t}))).collect()
 }
-/// Streamed text of a running turn.
-fn live_pushes(f: &Value, subs: &mut Subs) -> Vec<Value> {
-    let th = s(f, "thread").to_string(); let mut out = vec![];
+/// Out-of-band UI updates. Raw agent deltas belong to the log protocol only.
+fn live_pushes(f: &Value, subs: &Subs) -> Vec<Value> {
+    let th = s(f, "thread"); let mut out = vec![];
     match s(f, "t") {
-        "delta" => { let (n, first) = subs.live.entry(th.clone()).or_default().delta(); let text = s(f, "text"); let id = Streams::id(&th, n);
-            for sub in subs.threads(&th) {
-                if first { let mut e = live_entry(&th, ""); e["id"] = json!(id); out.push(d(sub, "entry", json!({"thread":th,"entry":e}))) }
-                out.push(d(sub, "text", json!({"thread":th,"entry":id,"append":text,"at":now_ms()})));
-            } }
-        "delta_end" => { if let Some(l) = subs.live.get_mut(&th) { l.end() } }
         // what a thread's queue strip shows changed with no line in the log (a message on its way to another machine: net/farsend.rs): ask thread.queue again
-        "queue" => for sub in subs.threads(&th) { out.push(d(sub, "queue", json!({"thread":th}))) },
+        "queue" => for sub in subs.threads(th) { out.push(d(sub, "queue", json!({"thread":th}))) },
         // a clone's progress (commands/clone): every app, each client follows the jobs it started; the repository list or GitHub's sign-in moved
         "clone" => out.push(json!({"t":"d","k":"clone","clone":f["job"]})),
         "clone.repos" => out.push(json!({"t":"d","k":"clone.repos"})),
@@ -1615,14 +1650,22 @@ async fn handle_for(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, v: &Value, is
         "subscribe" => match (s(&p, "topic"), s(&p, "thread")) {
             ("lists", _) => { subs.next += 1; subs.subs.push((subs.next, Topic::Lists)); Ok(json!({"sub":subs.next})) }
             ("thread", th) if hub.model().await.threads.get(th).map_or(false, |t| !t.deleted) || hub.far().map_or(false, |f| f.has(th)) => { subs.next += 1; subs.subs.push((subs.next, Topic::Thread(th.into()))); far_seed(hub, subs, th); Ok(json!({"sub":subs.next})) }
-            ("thread", _) => Err(err("unknown thread")),
+            ("browser", th) if ext::known_any(hub, &*hub.model().await, th) => {
+                subs.next += 1;
+                subs.subs.push((subs.next, Topic::Browser(th.into())));
+                let info = hub.info_arc();
+                Ok(json!({"sub":subs.next,
+                    "tabs":s(&info, &format!("browser.tabs.{th}")),
+                    "drive":s(&info, &format!("drive.{th}"))}))
+            }
+            ("browser" | "thread", _) => Err(err("unknown thread")),
             // feature "subview": one subagent's view, pushed whole (`k:"sub"` {thread, key, view}) when its log, its row or its turn moves
             ("sub", th) if !s(&p, "key").is_empty() && hub.model().await.threads.get(th).map_or(false, |t| !t.deleted) => { subs.next += 1; subs.subs.push((subs.next, Topic::Sub(th.into(), s(&p, "key").into())));
                 // `parts:1`: pushes `k:"sub.d"` with what moved (the first one everything), not the whole view each step
                 if p["parts"] == json!(1) { subs.sub_held.insert(subs.next, HashMap::new()); }
                 Ok(json!({"sub":subs.next})) }
             ("sub", _) => Err(err("unknown thread or key")),
-            _ => Err(err("topic: lists, thread or sub")),
+            _ => Err(err("topic: lists, thread, browser or sub")),
         },
         "unsubscribe" => { let n = p["sub"].as_u64().unwrap_or(0); subs.subs.retain(|(i, _)| *i != n); subs.sub_held.remove(&n); Ok(json!({})) }
         // feature "open": the thread's page and panels in one reply, by hashed parts (data/open.rs)
@@ -1740,6 +1783,7 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // Subscribe before taking the hello snapshot so live notice/log changes during setup are never missed.
     let (mut changes, mut frames) = (hub.changed.subscribe(), hub.frames.subscribe());
     let mut seen = hub.store.len();
+    let mut catching_up = false;
     let (hub_offer, notice, migrating) = if browser.is_some() {
         (String::new(), Value::Null, Value::Null)
     } else {
@@ -1854,12 +1898,15 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&r, json_mode)).await? { return Ok(()) }
                 }
             }
-            n = changes.recv() => {
+            // A backlog belongs to this socket. Re-enter select between pages so
+            // inbound requests and heartbeats can run without waking every client.
+            n = async { if catching_up { Ok(0) } else { changes.recv().await } } => {
                 if let Err(tokio::sync::broadcast::error::RecvError::Closed) = n { return Ok(()) }
                 let len = hub.store.len();
                 let mut sent = false;
                 if len > seen {
-                    let lines = hub.store.range(seen, len.min(seen + 2000)).unwrap_or_default();
+                    let lines = hub.store.range(seen, len.min(seen + 2000))?;
+                    anyhow::ensure!(!lines.is_empty(), "data log made no progress at {seen} of {len}");
                     let pushes = deltas(&hub, seen, &lines, &mut subs).await;
                     seen += lines.len();
                     let inv_changed = lines.iter().any(|l| l.contains("\"accounts.inventory\""));
@@ -1895,7 +1942,7 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         if !browser_alive(&hub, reg, device_id, conn.client, false).await { let _ = tx.send(Message::Close(None)).await; return Ok(()) }
                     }
                 }
-                if len > seen { let _ = hub.changed.send(len as u64); } // (more than one pass: wake again)
+                catching_up = len > seen;
             }
             f = frames.recv() => {
                 if let Ok(f) = f {
@@ -1903,7 +1950,7 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     if f["t"] == "memory" { for p in memory_pushes(&hub, s(&f, "thread"), &subs).await {
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&p, json_mode)).await? { return Ok(()) }
                     } }
-                    for p in live_pushes(&f, &mut subs) {
+                    for p in live_pushes(&f, &subs) {
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&p, json_mode)).await? { return Ok(()) }
                     }
                 }
@@ -1929,6 +1976,11 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                                     if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&d(sub, "home", json!({"home": h})), json_mode)).await? { return Ok(()) }
                                 }
                             }
+                        }
+                        let pane = subs.browser_info(&v["info"]);
+                        if pane.as_object().is_some_and(|m| !m.is_empty()) {
+                            let frame = json!({"t":"info","info":pane});
+                            if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&frame, json_mode)).await? { return Ok(()) }
                         }
                         if let Some(f) = phone_info_frame(&v) {
                             if let Some(raw) = f["info"].get(crate::settings::provider_notice::INFO_KEY) {

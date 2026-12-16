@@ -426,9 +426,22 @@ impl Render for BrowserPage {
             }
         };
         let light = self.light;
+        let opening = size.is_none() && matches!(status.as_str(), "Opening the browser…" | "Waiting for the first frame") && open_message(&self.open_error, self.opening_since.elapsed()).is_none(); // i18n-ok: state comparison only, rendered via trs above
         let bar = self.bar.render(self.header_owner.as_ref(), light, size, content, window, cx);
-        let banner = (!self.banner.is_empty()).then(|| div().px_3().py_1().text_size(crate::scale::tpx(12.)).bg(c("panel")).border_b_1().border_color(c("line")).text_color(c("warn")).child(trs(&self.banner)));
-        page_nav(div().id("browser-page").size_full(), cx).flex().flex_col().children(banner).child(div().flex_1().min_h_0().child(bar)).into_any_element()
+        let banner = (!self.banner.is_empty()).then(|| {
+            let text = trs(&self.banner);
+            div().id("browser-notice").absolute().left_2().right_2().bottom_2().occlude()
+                .flex().items_center().px_2().gap_2().bg(c("panel")).border_1().border_color(c("line"))
+                .text_size(crate::scale::tpx(12.)).text_color(c("warn")).tooltip(crate::keys::tip_raw(&text, "", light))
+                .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(text))
+                .child(div().id("browser-dismiss").size(px(24.)).flex().items_center().justify_center()
+                    .cursor_pointer().hover(|s| s.bg(c("raise"))).tooltip(crate::keys::tip(&trs("Dismiss"), "", light))
+                    .child(crate::art::icon("x", 13., c("text")))
+                    .on_click(cx.listener(|this, _, _, cx| { this.banner.clear(); cx.notify(); })))
+        });
+        page_nav(div().id("browser-page").relative().size_full(), cx).child(bar).children(banner)
+            .when(opening, |d| d.child(div().absolute().top(crate::scale::tpx(30.)).left_0().w_full().h(px(2.)).bg(c("accent"))))
+            .into_any_element()
     }
 }
 
@@ -488,6 +501,7 @@ impl Bar {
             NewTab => { self.toolbar("tabs", serde_json::json!({"new": true})); self.text.clear(); self.edit = true; self.fresh = false; window.focus(&self.bar_focus); }
             Select(id) => self.toolbar("tabs", serde_json::json!({"selectId": id})), Close(id) => self.toolbar("tabs", serde_json::json!({"closeId": id})),
             FocusBar => { window.focus(&self.bar_focus); self.text = self.url.clone(); self.edit = true; self.fresh = true; }
+            TakeOver => { self.taken = true; self.rpc(serde_json::json!({"bot": self.owner, "op": "takeover"})); }
             HandBack => { self.taken = false; self.rpc(serde_json::json!({"bot": self.owner, "op": "handback"})); }
         }
     }
@@ -553,8 +567,13 @@ impl Bar {
         let focused = self.bar_focus.is_focused(window); let bounds = self.bounds.clone();
         let tabs: Vec<chrome::TabView> = self.tabs.iter().map(|(id, title, url, on)| chrome::TabView { id: id.clone(), title: title.clone(), url: url.clone(), active: *on }).collect();
         let value = if focused && self.edit { self.text.clone() } else { self.url.clone() };
-        let (strip, chrome) = chrome::render(owner, &tabs, chrome::NavIn { light, value, focused, taken: self.taken && !self.offline, have: !self.tabs.is_empty(), loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus }, cx,
+        let (header, strip) = chrome::render(owner, &tabs, chrome::NavIn { light, value, focused, taken: self.taken && !self.offline, have: !self.tabs.is_empty() && !self.offline, loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus }, window, cx,
             |this: &mut BrowserPage, a, w, cx| { this.bar.act(a, w); cx.notify(); }, |this, e, w, cx| { this.bar.key(e, w, cx); cx.notify(); });
+        if crate::streamer::is_on() {
+            return div().size_full().flex().flex_col().bg(c("bg")).child(header).child(strip)
+                .child(div().flex_1().flex().items_center().justify_center().text_color(c("dim"))
+                    .child(crate::i18n::t("gpui.streamer.cover"))).into_any_element();
+        }
         let view = div().id("browser-frame").flex_1().relative().overflow_hidden().track_focus(&self.focus).key_context("BrowserView")
             .child(canvas(move |b, _, _| { *bounds.lock().unwrap() = Some(b); b }, |_, _, _, _| {}).absolute().size_full())
             .child(content)
@@ -597,7 +616,7 @@ impl Bar {
             }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| { let dy = match e.delta { ScrollDelta::Pixels(p) => -f32::from(p.y), ScrollDelta::Lines(l) => -l.y * 40.0 }; let dx = match e.delta { ScrollDelta::Pixels(p) => -f32::from(p.x), ScrollDelta::Lines(l) => -l.x * 40.0 }; this.bar.input(serde_json::json!({"op": "scroll", "dx": dx, "dy": dy})); }))
             .key_context("Viewer").on_key_down(cx.listener(|this, e, w, cx| this.bar.key(e, w, cx)));
-        div().size_full().flex().flex_col().bg(c("bg")).child(strip).child(chrome).child(crate::screens::viewer::main_body(view)).into_any_element()
+        div().size_full().flex().flex_col().bg(c("bg")).child(header).child(strip).child(crate::screens::viewer::main_body(view)).into_any_element()
     }
 }
 

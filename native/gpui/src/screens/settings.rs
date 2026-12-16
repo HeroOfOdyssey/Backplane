@@ -143,10 +143,12 @@ pub fn settings_snapshot(settings: &Value) -> String {
 
 /// Whether `settings` currently contains a button matching `(action, value)`.
 pub fn has_button(settings: &Value, action: &str, value: &str) -> bool {
-    let rows = parse(settings);
-    rows.iter().any(|r| {
-        r.buttons.iter().any(|b| b.action == action && b.value == value)
-            || r.raw["readiness"]["checks"].as_array().into_iter().flatten().any(|c| {
+    // read where it lies (a button with no `action` or `value` has "", as `parse` gives it): building every `Row`, each with a copy of its
+    // JSON, to compare two strings was a whole parse for every action in flight at every update from the hub
+    let is = |b: &Value| b["action"].as_str().unwrap_or("") == action && b["value"].as_str().unwrap_or("") == value;
+    settings["rows"].as_array().into_iter().flatten().any(|r| {
+        r["buttons"].as_array().into_iter().flatten().any(is)
+            || r["readiness"]["checks"].as_array().into_iter().flatten().any(|c| {
                 c["buttons"].as_array().into_iter().flatten().any(|b| {
                     b["action"].as_str() == Some(action) && b["value"].as_str() == Some(value)
                 })
@@ -171,10 +173,13 @@ pub struct ActionPending {
 }
 
 impl ActionPending {
+    // (asked for every button drawn, every frame: with nothing in flight, the usual case, no key is built)
     pub fn label_for(&self, action: &str, value: &str) -> Option<&'static str> {
+        if self.entries.is_empty() { return None; }
         self.entries.get(&(action.to_string(), value.to_string())).map(|e| e.label)
     }
     pub fn is_pending(&self, action: &str, value: &str) -> bool {
+        if self.entries.is_empty() { return false; }
         self.entries.contains_key(&(action.to_string(), value.to_string()))
     }
     /// Marks `(action, value)` as in flight. Returns `Some(epoch)` if newly started, or `None` if already pending (double-submit guard).
@@ -1176,6 +1181,9 @@ fn row_el_styled(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
     if r.raw["in"] == true { let mut inner = r.clone(); inner.raw["in"] = Value::Bool(false); let e = row_el_styled(cx, light, fields, select_ui, in_flight, term, &inner, i, avail - 26., false, false); return super::cards::inside(light, e, r.kind == "actions") }
     if !r.kind.is_empty() { if let Some(e) = super::cards::el(cx, light, fields, in_flight, r, i, avail) { return e } }
     let mut display = std::borrow::Cow::Borrowed(r);
+    if crate::streamer::is_on() && r.label == "Code for this computer" {
+        display.to_mut().note = crate::i18n::t("gpui.streamer.qr");
+    }
     if let Some(code) = r.raw["deviceCode"].as_str().filter(|s| !s.is_empty()) {
         display.to_mut().buttons.retain(|b| !(b.action == "copy" && b.value == code));
     }
@@ -1243,7 +1251,7 @@ fn row_el_styled(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
             None => label,
         };
         // changed from what a fresh install has: a mark after the label on its line, and Reset when the row says what puts it back (the label stays where it is)
-        left = if r.raw["changed"] != true { left.child(label) } else {
+        left = if r.raw["changed"] != true || r.buttons.iter().any(|b| b.action == "local:streamer") { left.child(label) } else {
             let mut line = div().flex().items_center().gap_2().text_size(crate::scale::tpx(13.)).child(label.min_w_0()).child(div().flex_none().size(px(6.)).bg(c("accent")));
             if let Some(rs) = r.raw["reset"].as_object() {
                 /* i18n-ok: drawn through trs below */ let b = Btn { label: "Reset".into(), action: rs.get("action").and_then(Value::as_str).unwrap_or("").into(), value: rs.get("value").and_then(Value::as_str).unwrap_or("").into(), on: false };
@@ -1262,7 +1270,7 @@ fn row_el_styled(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
         let id = SharedString::from(format!("device-code-{i}"));
         let copy = super::copyable::chip(div().id(id.clone()).px_2().py_1().cursor_pointer(), light, trs("Copy"), id, code.to_owned(), cx);
         left = left.child(div().flex().items_center().gap_2().child(div().flex_none().whitespace_nowrap().px_2().py_1()
-            .border_1().border_color(c("line")).bg(c("bg")).font(crate::art::mono_font()).text_size(crate::scale::tpx(20.)).child(code.to_owned())).child(copy));
+            .border_1().border_color(c("line")).bg(c("bg")).font(crate::art::mono_font()).text_size(crate::scale::tpx(20.)).child(if crate::streamer::is_on() { crate::streamer::HIDDEN.to_owned() } else { code.to_owned() })).child(copy));
     }
     let readiness = &r.raw["readiness"];
     for (n,check) in readiness["checks"].as_array().into_iter().flatten().enumerate() {
@@ -1587,7 +1595,7 @@ pub fn page_rows(settings: &Value, ui: &SettingsUi, local: &crate::local::Local,
     /* i18n-ok: drawn through trs by row_el, nav_title or the title */ if heads { list.push(Row { label: "This device".into(), local: true, ..Default::default() }); }
     list.extend(dev);
     /* i18n-ok: drawn through trs by row_el, nav_title or the title */ if heads && on_page && rows.len() > 1 && !is_heading(&rows[1]) { list.push(Row { label: "Every device".into(), ..Default::default() }); }
-    if on_page { list.extend(rows.iter().skip(1).take(MAX_ROWS).cloned()); }
+    if on_page { list.extend(rows.into_iter().skip(1).take(MAX_ROWS)); } // moved, not copied: each row carries its JSON
     PageRows { page, on_page, title_now, list, more }
 }
 
@@ -1676,7 +1684,7 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
     let on_keys = ui.keys && !on_acct && !on_hubs && !on_perms;
     let c = |n: &str| theme::color(light, n);
     let mut dev_rows = device_rows(local);
-    mark_device(&mut dev_rows, &device_rows(&crate::local::Local::default()));
+    mark_device(&mut dev_rows, &fresh_device_rows());
     show_recording(&mut dev_rows, ui.rec.as_deref(), ui.rec_note.as_ref());
     let PageRows { page, on_page, title_now, list, more } = page_rows(settings, ui, local, &dev_rows);
     // the row a result led to, lit for a moment (2px accent rail + raise bg), with stable `set-row-<slug>` element ids
@@ -1900,9 +1908,18 @@ pub(super) fn fold_el(cx: &mut Context<Backplane>, light: bool, page: &str, labe
     d.on_click(cx.listener(move |this, _, _, cx| toggle_adv(this, &to, cx))).into_any_element()
 }
 
+thread_local! { static FRESH: std::cell::RefCell<Option<(crate::i18n::Lang, std::rc::Rc<Vec<Row>>)>> = const { std::cell::RefCell::new(None) }; }
+/// A fresh install's `device_rows` (what `mark_device` compares with), built once for the language on show: they were built again at every
+/// frame the dialog drew. Their words follow the language alone (the labels, the keys' names), so a change of it builds them anew.
+pub fn fresh_device_rows() -> std::rc::Rc<Vec<Row>> {
+    let lang = crate::i18n::active_lang();
+    FRESH.with(|f| {
+        let mut f = f.borrow_mut();
+        match &*f { Some((l, rows)) if *l == lang => rows.clone(), _ => { let rows = std::rc::Rc::new(device_rows(&crate::local::Local::default())); *f = Some((lang, rows.clone())); rows } }
+    })
+}
 /// This device's rows, under the headings `device_section` sorts them by onto the pages of their topic: what only this computer decides.
 /// Every button is `local:<name>` with a value; none reaches the hub.
-
 pub fn device_rows(l: &crate::local::Local) -> Vec<Row> {
     use crate::local as lo;
     let b = |label: &str, name: &str, value: &str, on: bool| Btn { label: label.into(), action: format!("local:{name}"), value: value.into(), on };
@@ -1927,7 +1944,10 @@ pub fn device_rows(l: &crate::local::Local) -> Vec<Row> {
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Notifications", "", vec![]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Desktop notifications", "Show desktop alerts on this device when work needs you or finishes.", vec![b("On", "notifications", "on", l.notifications), b("Off", "notifications", "off", !l.notifications)]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Streaming", "", vec![]),
-        /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Streamer mode", "Mask emails, paths, and machine names while screen sharing.", vec![b("On", "streamer", "on", l.streamer), b("Off", "streamer", "off", !l.streamer)]),
+        /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Streamer mode", &format!("{} · {}\n{}{}", trs("Mask accounts, projects, paths, addresses and keys in drafts, messages and terminals. Hardware drawings stay visible."), crate::keys::hint(l, "streamer"), crate::streamer::shown("Preview · sam@example.org · /home/sam/board"), crate::streamer::active().map(|m| {
+            let (p, a, g) = m.counts;
+            /* i18n-ok: translated label and three numeric counts */ format!("\n{} · {p} / {a} / {g}", trs("Projects / accounts / groups"))
+        /* i18n-ok: switch labels translated in row_el */ }).unwrap_or_default()), vec![b("On", "streamer", "on", l.streamer), b("Off", "streamer", "off", !l.streamer)]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Turn on while the screen is shared", crate::streamer::detect::what_auto_sees(), vec![b("On", "streamer-share", "on", l.streamer_share), b("Off", "streamer-share", "off", !l.streamer_share)]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Turn on while a recording app runs", "Auto-enable when screen capture apps (OBS, Loom, etc.) are detected.", vec![b("On", "streamer-apps", "on", l.streamer_apps), b("Off", "streamer-apps", "off", !l.streamer_apps)]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Keyboard shortcuts", "", vec![]),
@@ -2559,5 +2579,49 @@ mod tests {
         assert!(p.start("secret-save", "@signin\u{1f}p1\u{1f}claude", String::new(), Some("signin")).is_some());
         p.finish_rpc("signin");
         assert!(!p.is_pending("secret-save", "@signin\u{1f}p1\u{1f}claude"));
+    }
+
+    /// `has_button` reads the hub's JSON where it lies: it must say what the parsed rows say, for a button with no `value` or no `action`
+    /// (read as ""), a row that is no object, and a readiness check's buttons.
+    #[test] fn has_button_agrees_with_the_parsed_rows() {
+        let s = serde_json::json!({"rows":[
+            "not a row", 7, null,
+            {"label":"a","buttons":[{"label":"Go","action":"go"}, {"label":"V","value":"only"}, "x", {"action":"n","value":3}]},
+            {"label":"b","readiness":{"checks":[{"buttons":[{"action":"fix","value":"m1"}, {"action":"bare"}]}]}},
+            {"label":"c","buttons":"none"}
+        ]});
+        let parsed = |a: &str, v: &str| parse(&s).iter().any(|r| r.buttons.iter().any(|b| b.action == a && b.value == v)
+            || r.raw["readiness"]["checks"].as_array().into_iter().flatten().any(|c| c["buttons"].as_array().into_iter().flatten().any(|b| b["action"].as_str() == Some(a) && b["value"].as_str() == Some(v))));
+        for (a, v) in [("go", ""), ("", "only"), ("", ""), ("n", ""), ("n", "3"), ("fix", "m1"), ("bare", ""), ("fix", ""), ("go", "x"), ("nope", "")] {
+            assert_eq!(has_button(&s, a, v), parsed(a, v), "{a:?} {v:?}");
+        }
+        assert!(has_button(&s, "go", "") && has_button(&s, "fix", "m1") && !has_button(&s, "bare", "") && !has_button(&s, "nope", ""));
+        for odd in [Value::Null, serde_json::json!([]), serde_json::json!({"rows": 3}), serde_json::json!("rows")] { assert!(!has_button(&odd, "go", "")); }
+    }
+    /// The fresh install's rows kept between frames are the ones built anew, in each language (their words are the only thing that changes).
+    #[test] fn the_kept_fresh_device_rows_are_the_built_ones_in_each_language() {
+        for lang in ["en", "ja", "es", "en"] {
+            crate::i18n::with_lang(lang, || {
+                let built = device_rows(&crate::local::Local::default());
+                let (kept, again) = (fresh_device_rows(), fresh_device_rows());
+                assert!(std::rc::Rc::ptr_eq(&kept, &again), "{lang}: built once");
+                assert_eq!(kept.len(), built.len(), "{lang}");
+                for (k, b) in kept.iter().zip(&built) { assert_eq!((&k.label, &k.note, &k.buttons, &k.raw), (&b.label, &b.note, &b.buttons, &b.raw), "{lang}"); }
+            });
+        }
+        // nothing in flight: no button is pending, whatever it is
+        let p = ActionPending::default();
+        assert!(!p.is_pending("alwayson-move", "p1") && p.label_for("alwayson-move", "p1").is_none());
+    }
+    /// A page's rows are the hub's after its way back, in order, at most `MAX_ROWS` (moved out of the parsed list, not copied).
+    #[test] fn a_page_keeps_the_hubs_rows_in_order_up_to_the_cap() {
+        let mut rows = vec![serde_json::json!({"label":"Zed page","buttons":[{"label":"Back","action":"settings-page","value":""}]})];
+        for k in 0..MAX_ROWS + 5 { rows.push(serde_json::json!({"label": format!("row {k}"), "kind": "card", "note": "n", "buttons": [{"label":"On","action":"setting","value": format!("k{k}=on"),"on":true}]})); }
+        let s = serde_json::json!({"rows": rows});
+        let pr = page_rows(&s, &SettingsUi::default(), &crate::local::Local::default(), &[]);
+        assert!(pr.on_page && pr.title_now == "Zed page" && pr.more == 5, "{} {} {}", pr.on_page, pr.title_now, pr.more);
+        let parsed = parse(&s);
+        assert_eq!(pr.list.len(), MAX_ROWS);
+        for (k, r) in pr.list.iter().enumerate() { assert_eq!((&r.label, &r.buttons, &r.raw), (&parsed[k + 1].label, &parsed[k + 1].buttons, &parsed[k + 1].raw)); }
     }
 }

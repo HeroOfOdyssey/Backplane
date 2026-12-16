@@ -147,8 +147,15 @@ fn norm_deg(a: f64) -> f64 { a - 360.0 * ((a + 179.999) / 360.0).floor() }
 /// Text as strokes (the 2D reader's rules: hide flags, the keep-upright turn of footprint text, justification, mirror).
 fn draw(acc: &mut Acc, s: &str, p: P2, a: f64, x: &Sx, up: bool) {
     let layer = x.get("layer");
-    if s.is_empty() || flag(x, "hide") || flag(x.get("effects"), "hide") || !Acc::wants(layer.arg(0)) || layer.args().iter().any(|c| c.text() == "knockout") { return }
-    let (fx, ly) = (x.get("effects"), layer.arg(0));
+    let ly = layer.arg(0);
+    // Footprint text (Reference, Value, Datasheet URLs, Descriptions) on Fab/CrtYd is NOT physical body geometry
+    // and must never inflate `fp.fab` or `fp.courtyard` bounding boxes into oversized fallback bricks.
+    if s.is_empty() || flag(x, "hide") || flag(x.get("effects"), "hide")
+        || !Acc::wants(ly)
+        || matches!(ly, "F.Fab" | "B.Fab" | "F.CrtYd" | "B.CrtYd")
+        || layer.args().iter().any(|c| c.text() == "knockout")
+    { return }
+    let fx = x.get("effects");
     let (font, j) = (fx.get("font"), fx.get("justify"));
     let (h, w, th) = (nf(font.get("size"), 0), nf(font.get("size"), 1), nf(font.get("thickness"), 0));
     let pen = if th > 0.0 { th } else { h / 8.0 };
@@ -334,7 +341,7 @@ fn zone(p: &mut Part, x: &Sx, tf: &Tf) {
         if r.len() >= 3 { p.zones.push((side, r)) }
     }
 }
-fn footprint(p: &mut Part, x: &Sx) {
+fn footprint(p: &mut Part, x: &Sx, parts_only: bool) {
     let (tf, at_, rot) = fp_place(x);
     let side = if x.attr("layer") == "B.Cu" { Side::Bottom } else { Side::Top };
     let fp_text = |kind: &str| x.args().iter().find(|c| c.name() == "fp_text" && c.arg(0) == kind).map(|c| c.arg(1)).unwrap_or("");
@@ -346,6 +353,7 @@ fn footprint(p: &mut Part, x: &Sx) {
     let mut models = vec![];
     for c in x.args() {
         let n = c.name();
+        if parts_only && n != "model" && !(is_gfx(n) && is_box_layer(c.attr("layer"))) { continue }
         if n == "pad" { pads(&mut p.pads, c, &tf, margin, r) }
         else if is_gfx(n) { let mut v = vec![]; gfx(c, &tf, &mut v); let l = c.attr("layer"); for s in v { acc.put(l, s) } }
         else {
@@ -354,9 +362,7 @@ fn footprint(p: &mut Part, x: &Sx) {
                 "zone" => zone(p, c, &tf),
                 "property" | "fp_text" => {
                     let a = c.get("at");
-                    let s = if n == "property" { c.arg(1) } else { c.arg(2) };
-                    let s = if n == "fp_text" && matches!(c.arg(0), "reference" | "value") && false { s } else { s };
-                    draw(&mut acc, &expand(s, r, v), tf.at(pt(a)), nf(a, 2), c, true);
+                    draw(&mut acc, &expand(c.arg(1), r, v), tf.at(pt(a)), nf(a, 2), c, true);
                 }
                 "fp_text_box" => text_box(&mut acc, c, &tf, true),
                 _ => {}
@@ -445,7 +451,7 @@ fn form(p: &mut Part, bytes: &[u8]) {
     let x = sexpr::parse(bytes);
     let n = x.name();
     match n {
-        "footprint" | "module" => footprint(p, &x),
+        "footprint" | "module" => footprint(p, &x, false),
         "via" => via(p, &x),
         "zone" => zone(p, &x, &HOME),
         "general" => { let t = nf(x.get("thickness"), 0); if t > 0.0 { p.general = Some(t) } }
@@ -455,6 +461,30 @@ fn form(p: &mut Part, bytes: &[u8]) {
         _ if is_gfx(n) => { let l = x.attr("layer"); if Acc::wants(l) { let mut v = vec![]; gfx(&x, &HOME, &mut v); for s in v { p.acc.put(l, s) } } }
         _ => {}
     }
+}
+
+fn is_box_layer(layer: &str) -> bool { matches!(layer, "F.CrtYd" | "B.CrtYd" | "F.Fab" | "B.Fab") }
+
+fn is_form(f: &[u8], tag: &[u8]) -> bool {
+    let rest = f.strip_prefix(b"(").unwrap_or(b"");
+    let rest = match rest.iter().position(|b| *b > 32) { Some(i) => &rest[i..], None => return false };
+    let Some(after) = rest.strip_prefix(tag) else { return false };
+    after.first().map_or(true, |b| *b <= 32 || matches!(*b, b'(' | b')' | b'"'))
+}
+
+/// Only the board's footprints (placements, 3D model refs, courtyard/fab extents) without parsing tracks, vias, zones, pads, or silkscreen.
+/// Used when the bare-board solid is already cached on disk or when prewarming 3D part models.
+pub fn board_footprints(bytes: &[u8]) -> Result<Board, String> {
+    let head = bytes.iter().position(|c| *c > 32).map(|i| &bytes[i..]).unwrap_or(&[]);
+    if !head.starts_with(b"(kicad_pcb") { return Err("not a kicad_pcb file".into()) }
+    let forms = sexpr::forms(bytes).ok_or_else(|| "the board file is not finished (unbalanced)".to_string())?;
+    let fp_forms: Vec<&[u8]> = forms.into_iter().filter(|f| is_form(f, b"footprint") || is_form(f, b"module")).collect();
+    let footprints: Vec<Footprint> = fp_forms.par_chunks(64).flat_map_iter(|ch| {
+        let mut p = Part::default();
+        for f in ch { footprint(&mut p, &sexpr::parse(f), true); }
+        p.fps
+    }).collect();
+    Ok(Board { footprints, ..Board::default() })
 }
 
 /// The board a file holds; Err for a file that is not a whole board (unbalanced, still being written, not a kicad_pcb).
@@ -486,7 +516,104 @@ pub fn board(bytes: &[u8]) -> Result<Board, String> {
             pads.push(Pad { shapes: vec![Shape::Circle { c: v.c, r: v.d / 2.0, w: 0.0, fill: true }], layers: l, drill: None, mask_margin: stack.mask_margin, reference: String::new() });
         }
     }
-    Ok(Board { outline: all.acc.outline, stack, copper: all.acc.copper, zones: all.zones, pads, vias, holes: vec![], silk: all.acc.silk, mask: all.acc.mask, footprints: all.fps })
+    Ok(Board { outline: all.acc.outline, stack, copper: all.acc.copper, zones: all.zones, pads, vias, holes: vec![], silk: all.acc.silk, mask: all.acc.mask, footprints: all.fps, flex_regions: vec![] })
+}
+
+/// Extract rigid-flex `FlexRegion` polygons and thicknesses from a companion `<board>.kicad_pcb.backplane.json`
+/// (`extensions.root.board_structure`). Returns an empty vec when the JSON has no flex stacks/regions.
+pub fn parse_board_structure(bytes: &[u8]) -> Vec<super::FlexRegion> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return vec![] };
+    let bs = &v["extensions"]["root"]["board_structure"];
+    if !bs.is_object() { return vec![] }
+    let nm_to_mm = |n: f64| n / 1_000_000.0;
+    let pts_of = |arr: Option<&Vec<serde_json::Value>>| -> Vec<P2> {
+        arr.map(|a| {
+            a.iter().filter_map(|p| {
+                let pa = p.as_array()?;
+                if pa.len() >= 2 { Some(P2::new(nm_to_mm(pa[0].as_f64()?), nm_to_mm(pa[1].as_f64()?))) } else { None }
+            }).collect()
+        }).unwrap_or_default()
+    };
+
+    // Map flex stack_id -> (thickness_mm, continuity_id)
+    let mut flex_stacks: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    if let Some(stacks) = bs["stacks"].as_array() {
+        for st in stacks {
+            let kind = st["kind"].as_str().unwrap_or("");
+            if !kind.eq_ignore_ascii_case("flex") { continue }
+            let Some(id) = st["id"].as_str() else { continue };
+            let mut mat_th: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+            if let Some(mats) = st["materials"].as_array() {
+                for m in mats {
+                    if let (Some(mid), Some(th)) = (m["id"].as_str(), m["thickness_nm"].as_f64()) {
+                        mat_th.insert(mid, th);
+                    }
+                }
+            }
+            let mut max_z_nm = 0.0_f64;
+            let mut sum_nm = 0.0_f64;
+            if let Some(layers) = st["layers"].as_array() {
+                for l in layers {
+                    let z = l["z_offset_nm"].as_f64().unwrap_or(0.0);
+                    let th = l["material_id"].as_str().and_then(|mid| mat_th.get(mid).copied()).unwrap_or(0.0);
+                    max_z_nm = max_z_nm.max(z + th);
+                    sum_nm += th;
+                }
+            }
+            let th_mm = nm_to_mm(max_z_nm.max(sum_nm));
+            flex_stacks.insert(id.to_string(), if th_mm > 0.01 { th_mm } else { 0.15 });
+        }
+    }
+    if flex_stacks.is_empty() { return vec![] }
+
+    // Accumulate coverlay thickness per region_id
+    let mut coverlay_th_mm: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut coverlay_polys: std::collections::HashMap<String, Vec<(Vec<P2>, Vec<Vec<P2>>)>> = std::collections::HashMap::new();
+    if let Some(covs) = bs["coverlays"].as_array() {
+        for c in covs {
+            let rid = c["region_id"].as_str().unwrap_or("").to_string();
+            let th = nm_to_mm(c["thickness_nm"].as_f64().unwrap_or(0.0) + c["adhesive_thickness_nm"].as_f64().unwrap_or(0.0));
+            *coverlay_th_mm.entry(rid.clone()).or_insert(0.0) += th;
+            let outline = pts_of(c["coverage"]["outline"].as_array());
+            if outline.len() >= 3 {
+                let holes = c["coverage"]["holes"].as_array().map(|hs| {
+                    hs.iter().map(|h| pts_of(h.as_array())).filter(|r| r.len() >= 3).collect()
+                }).unwrap_or_default();
+                coverlay_polys.entry(rid).or_default().push((outline, holes));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut flex_region_ids: Vec<(String, f64)> = Vec::new();
+    if let Some(regions) = bs["regions"].as_array() {
+        for r in regions {
+            let Some(sid) = r["stack_id"].as_str() else { continue };
+            let Some(&base_th) = flex_stacks.get(sid) else { continue };
+            let rid = r["id"].as_str().unwrap_or("").to_string();
+            let extra = coverlay_th_mm.get(&rid).copied().unwrap_or(0.0);
+            let total_th = (base_th + extra).clamp(0.05, 1.0);
+            flex_region_ids.push((rid.clone(), total_th));
+            let outline = pts_of(r["shape"]["outline"].as_array());
+            if outline.len() >= 3 {
+                let holes = r["shape"]["holes"].as_array().map(|hs| {
+                    hs.iter().map(|h| pts_of(h.as_array())).filter(|h| h.len() >= 3).collect()
+                }).unwrap_or_default();
+                out.push(super::FlexRegion { outline, holes, thickness: total_th, z_center: None });
+            }
+        }
+    }
+    // Fallback: if regions had no computed `shape.outline` yet, use coverlay coverage polygons for flex regions
+    if out.is_empty() {
+        for (rid, total_th) in flex_region_ids {
+            if let Some(polys) = coverlay_polys.remove(&rid) {
+                if let Some((outline, holes)) = polys.into_iter().next() {
+                    out.push(super::FlexRegion { outline, holes, thickness: total_th, z_center: None });
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -604,6 +731,36 @@ mod tests {
         let b = pcb("(gr_text \"AB\" (at 5 5) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))"); assert_eq!(b.silk.len(), n);
         let b = pcb("(footprint \"F\" (at 0 0) (property \"Reference\" \"R9\" (at 0 -1 0) (layer \"F.SilkS\") (effects (font (size 1 1)))) (property \"Value\" \"v\" (at 0 1 0) (layer \"F.Fab\") (hide yes) (effects (font (size 1 1)))) (fp_text user \"${REFERENCE}\" (at 0 3 0) (layer \"F.SilkS\") (effects (font (size 1 1)))))");
         assert!(b.silk.len() > 2);
+    }
+    #[test] fn fp_text_renders_reference_value_and_user_silk() {
+        let top_only = pcb("(footprint \"F\" (at 0 0) (fp_text reference \"R7\" (at 0 -2 0) (layer \"F.SilkS\") (effects (font (size 1 1)))))");
+        assert!(!top_only.silk.is_empty(), "legacy fp_text reference must render silkscreen strokes");
+        let b = pcb("(footprint \"F\" (at 0 0) (fp_text reference \"R7\" (at 0 -2 0) (layer \"F.SilkS\") (effects (font (size 1 1)))) (fp_text value \"10k\" (at 0 2 0) (layer \"B.SilkS\") (effects (font (size 1 1)))) (fp_text user \"${REFERENCE}\" (at 0 4 0) (layer \"F.SilkS\") (effects (font (size 1 1)))))");
+        assert_eq!((b.footprints[0].reference.as_str(), b.footprints[0].value.as_str()), ("R7", "10k"));
+        let top_count = b.silk.iter().filter(|(s, _)| *s == Side::Top).count();
+        let bot_count = b.silk.iter().filter(|(s, _)| *s == Side::Bottom).count();
+        assert_eq!(top_count, top_only.silk.len() * 2, "fp_text user ${{REFERENCE}} must expand to R7 and render matching stroke count");
+        assert!(bot_count > 0, "fp_text value on B.SilkS must render bottom silkscreen strokes");
+    }
+    #[test] fn board_footprints_matches_full_board_and_legacy_modules() {
+        assert!(board_footprints(b"(kicad_pcb (version 1)").is_err());
+        assert!(board_footprints(b"(kicad_sch (version 1))").is_err());
+        let modern = b"(kicad_pcb (version 20240108) (segment (start 0 0) (end 1 1) (width 0.2) (layer \"F.Cu\")) (via (at 2 2) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\")) (footprint \"R_0603\" (layer \"F.Cu\") (at 10 20 90) (property \"Reference\" \"R1\" (at 0 -1) (layer \"F.SilkS\") (effects (font (size 1 1)))) (property \"Value\" \"10k\" (at 0 1) (layer \"F.Fab\") (effects (font (size 1 1)))) (fp_rect (start -1 -0.5) (end 1 0.5) (layer \"F.CrtYd\") (width 0.05)) (pad \"1\" smd rect (at -0.5 0 90) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\")) (model \"${KICAD10_3DMODEL_DIR}/R.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))";
+        let full = board(modern).unwrap();
+        let fast = board_footprints(modern).unwrap();
+        assert_eq!(fast.footprints, full.footprints);
+        assert!(fast.outline.is_empty() && fast.copper.is_empty() && fast.zones.is_empty() && fast.pads.is_empty() && fast.vias.is_empty() && fast.silk.is_empty() && fast.mask.is_empty());
+        let legacy = b"(kicad_pcb (version 20200101) (segment (start 0 0) (end 1 1) (width 0.2) (layer \"F.Cu\")) (module \"R_0603\" (layer \"B.Cu\") (at 5 6 90) (fp_text reference \"R1\" (at 0 0) (layer \"B.SilkS\") (effects (font (size 1 1)))) (fp_text value \"1k\" (at 0 1) (layer \"B.Fab\") (effects (font (size 1 1)))) (fp_rect (start -1 -1) (end 1 1) (layer \"B.CrtYd\") (width 0.05)) (model \"R.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))";
+        assert_eq!(board_footprints(legacy).unwrap().footprints, board(legacy).unwrap().footprints);
+    }
+    #[test] fn fixture_board_footprints_matches_full_board() {
+        for name in ["ecc83-pp.kicad_pcb", "microwave.kicad_pcb"] {
+            let bytes = std::fs::read(format!("{}/../../test/files/fixtures/plot/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let full = board(&bytes).unwrap();
+            let fast = board_footprints(&bytes).unwrap();
+            assert_eq!(fast.footprints, full.footprints, "{name}: footprints must match full parse");
+            assert!(fast.outline.is_empty() && fast.copper.is_empty() && fast.zones.is_empty() && fast.pads.is_empty() && fast.vias.is_empty() && fast.silk.is_empty() && fast.mask.is_empty());
+        }
     }
     #[test] fn graphics_by_layer() {
         let b = pcb("(gr_line (start 0 0) (end 10 0) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\")) (gr_arc (start 10 0) (mid 11 1) (end 10 2) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\")) (gr_circle (center 5 5) (end 6 5) (stroke (width 0.1) (type solid)) (fill none) (layer \"Edge.Cuts\")) (gr_rect (start 0 0) (end 2 3) (stroke (width 0.1) (type solid)) (fill yes) (layer \"F.Mask\")) (gr_poly (pts (xy 0 0) (xy 1 0) (arc (start 1 0) (mid 1.5 0.5) (end 1 1)) (xy 0 1)) (width 0.2) (fill yes) (layer \"F.SilkS\")) (gr_curve (pts (xy 0 0) (xy 1 2) (xy 2 2) (xy 3 0)) (stroke (width 0.1) (type solid)) (layer \"F.Cu\")) (segment (start 0 0) (end 1 1) (width 0.25) (layer \"B.Cu\") (net 1)) (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.25) (layer \"F.Cu\")) (gr_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"Dwgs.User\"))");

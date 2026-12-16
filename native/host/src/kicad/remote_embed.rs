@@ -15,10 +15,76 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{watch, Notify};
+
+const POLL_FAST: Duration = Duration::from_millis(200);
+const POLL_MAX: Duration = Duration::from_millis(1500);
+const LOCK_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+const STARTUP_GRACE: Duration = Duration::from_secs(60);
+const EXIT_IDLE_GRACE: Duration = Duration::from_millis(800);
+
+/// Adaptive poll interval for local mirror change detection: stays fast (`POLL_FAST`)
+/// while files are changing/settling or tearing down, and backs off up to `POLL_MAX`
+/// while idle to avoid continuous directory-walk storms.
+#[derive(Clone, Debug)]
+struct PollPace {
+    cur: Duration,
+}
+
+impl Default for PollPace {
+    fn default() -> Self {
+        Self { cur: POLL_FAST }
+    }
+}
+
+impl PollPace {
+    fn current(&self) -> Duration {
+        self.cur
+    }
+    fn reset(&mut self) {
+        self.cur = POLL_FAST;
+    }
+    fn on_quiet(&mut self) -> Duration {
+        let next_ms = ((self.cur.as_millis() as u64) * 3 / 2).min(POLL_MAX.as_millis() as u64);
+        self.cur = Duration::from_millis(next_ms.max(POLL_FAST.as_millis() as u64));
+        self.cur
+    }
+}
+
+/// Bounded exponential backoff for transient remote pull/watch/push errors.
+#[derive(Clone, Debug)]
+struct ErrorBackoff {
+    base_ms: u64,
+    max_ms: u64,
+    failures: u32,
+}
+
+impl ErrorBackoff {
+    fn new(base_ms: u64, max_ms: u64) -> Self {
+        Self { base_ms: base_ms.max(1), max_ms: max_ms.max(base_ms.max(1)), failures: 0 }
+    }
+    fn next_delay(&mut self) -> Duration {
+        let shift = self.failures.min(10);
+        let ms = self.base_ms.saturating_mul(1u64 << shift).min(self.max_ms);
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_millis(ms)
+    }
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_gen() -> u64 {
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTarget {
@@ -218,7 +284,15 @@ fn load_sync_meta(dir: &Path) -> Option<remote::SyncMeta> {
         .and_then(|t| serde_json::from_str(&t).ok())
 }
 
+async fn load_sync_conflicts_async(dir: PathBuf) -> Vec<remote::ConflictEntry> {
+    tokio::task::spawn_blocking(move || load_sync_meta(&dir).map(|m| m.conflicts).unwrap_or_default())
+        .await
+        .unwrap_or_default()
+}
+
 struct ActiveMirror {
+    loop_gen: u64,
+    reattach_seq: u64,
     link: String,
     project_id: String,
     pro: String,
@@ -229,6 +303,7 @@ struct ActiveMirror {
     last_sync_at: u64,
     last_reload_at: u64,
     stop: Arc<Notify>,
+    stop_flag: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -236,11 +311,41 @@ struct ActiveMirror {
 struct State {
     active: HashMap<String, ActiveMirror>,
     statuses: HashMap<String, RemoteStatus>,
+    /// In-flight remote lock releases keyed by normalized `.kicad_pro`, so a fast
+    /// stop→reattach waits for the old holder's unlock RPC before acquiring a new lock.
+    releasing: HashMap<String, watch::Receiver<bool>>,
+}
+
+struct ReleaseGuard {
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        state_lock().releasing.remove(&self.key);
+        let _ = self.tx.send(true);
+    }
+}
+
+async fn wait_release_if_inflight(key: &str) {
+    loop {
+        let rx = state_lock().releasing.get(key).cloned();
+        let Some(mut rx) = rx else { break };
+        if *rx.borrow() {
+            break;
+        }
+        let _ = rx.changed().await;
+    }
 }
 
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(Default::default)
+}
+
+fn state_lock() -> MutexGuard<'static, State> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -290,9 +395,7 @@ pub fn start(hub: &Arc<Hub>) {
 
 /// Latest `RemoteStatus` JSON for `pro`, or `Value::Null` when `pro` is not an active remote mirror.
 pub fn status_for(pro: &str) -> Value {
-    state()
-        .lock()
-        .unwrap()
+    state_lock()
         .statuses
         .get(&norm_key(pro))
         .map(RemoteStatus::to_json)
@@ -301,7 +404,7 @@ pub fn status_for(pro: &str) -> Value {
 
 async fn publish_status(hub: &Arc<Hub>, status: &RemoteStatus) {
     {
-        let mut st = state().lock().unwrap();
+        let mut st = state_lock();
         let key = norm_key(&status.pro);
         if let Some(a) = st.active.get_mut(&key) {
             a.locked = status.locked;
@@ -321,7 +424,7 @@ async fn publish_status(hub: &Arc<Hub>, status: &RemoteStatus) {
 }
 
 fn make_holder(project_id: &str) -> String {
-    format!("{project_id}-{}", std::process::id())
+    format!("{project_id}-{}-{}", std::process::id(), next_gen())
 }
 
 /// Acquire (or renew) the remote project's `canonical::doc_lock` locks on `link`.
@@ -392,15 +495,16 @@ pub async fn prepare_attach(
 ) -> Result<(String, Value), String> {
     let dir = remote::cache_dir(&hub.cfg.home, &target.link, &target.project_id);
     let cached_pro = resolve_mirror_pro(&dir, &target.rel).ok();
+    if let Some(ref p) = cached_pro {
+        wait_release_if_inflight(&norm_key(p)).await;
+    }
     let unsaved = cached_pro
         .as_deref()
         .map(super::embed::unsaved_docs_for)
         .unwrap_or_default();
     let pre_holder = make_holder(&target.project_id);
     let already_locked = cached_pro.as_deref().is_some_and(|p| {
-        state()
-            .lock()
-            .unwrap()
+        state_lock()
             .active
             .get(&norm_key(p))
             .is_some_and(|a| a.locked && !a.holder.is_empty())
@@ -477,42 +581,96 @@ async fn activate_with_lock(
     pre_lock: Option<(String, (bool, String))>,
 ) -> RemoteStatus {
     let key = norm_key(pro);
+    wait_release_if_inflight(&key).await;
     let existing = {
-        let st = state().lock().unwrap();
+        let st = state_lock();
         st.active
             .get(&key)
             .map(|a| (a.locked, a.holder.clone(), a.lock_holder.clone(), a.last_reload_at))
     };
-    let (locked, holder, lock_holder, last_reload_at, already_running) = match existing {
+    let (locked, holder, lock_holder, last_reload_at) = match existing {
         Some((true, h, lh, lr)) if !h.is_empty() => {
             if let Some((ph, (true, _))) = pre_lock {
                 if ph != h {
                     release_remote_lock(hub, link, project_id, &ph).await;
                 }
             }
-            (true, h, lh, lr, true)
+            (true, h, lh, lr)
         }
         Some((_, h, _, lr)) => {
             if let Some((ph, (held, owner))) = pre_lock {
-                (held, ph, owner, lr, true)
+                (held, ph, owner, lr)
             } else {
                 let holder = if h.is_empty() { make_holder(project_id) } else { h };
                 let (held, owner) = acquire_remote_lock(hub, link, project_id, &holder).await;
-                (held, holder, owner, lr, true)
+                (held, holder, owner, lr)
             }
         }
         None => {
             if let Some((ph, (held, owner))) = pre_lock {
-                (held, ph, owner, 0, false)
+                (held, ph, owner, 0)
             } else {
                 let holder = make_holder(project_id);
                 let (held, owner) = acquire_remote_lock(hub, link, project_id, &holder).await;
-                (held, holder, owner, 0, false)
+                (held, holder, owner, 0)
             }
         }
     };
 
     let conflicts = load_sync_meta(dir).map(|m| m.conflicts).unwrap_or_default();
+    let mut locked = locked;
+    let mut lock_holder = lock_holder;
+    let stop = Arc::new(Notify::new());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut spawn_gen = 0u64;
+    let mut extra_lock_to_release: Option<String> = None;
+    let now = now_s();
+    let should_spawn = {
+        let mut st = state_lock();
+        if let Some(a) = st.active.get_mut(&key) {
+            a.reattach_seq = a.reattach_seq.wrapping_add(1);
+            a.stop_flag.store(false, Ordering::Release);
+            a.stop.notify_one();
+            if a.locked && !a.holder.is_empty() {
+                if locked && holder != a.holder {
+                    extra_lock_to_release = Some(holder.clone());
+                }
+                locked = true;
+                lock_holder = a.lock_holder.clone();
+            } else {
+                a.locked = locked;
+                a.holder = holder.clone();
+                a.lock_holder = lock_holder.clone();
+            }
+            false
+        } else {
+            spawn_gen = next_gen();
+            st.active.insert(
+                key.clone(),
+                ActiveMirror {
+                    loop_gen: spawn_gen,
+                    reattach_seq: 0,
+                    link: link.to_string(),
+                    project_id: project_id.to_string(),
+                    pro: pro.to_string(),
+                    dir: dir.to_path_buf(),
+                    holder: holder.clone(),
+                    locked,
+                    lock_holder: lock_holder.clone(),
+                    last_sync_at: now,
+                    last_reload_at,
+                    stop: stop.clone(),
+                    stop_flag: stop_flag.clone(),
+                    shutdown: shutdown_tx,
+                },
+            );
+            true
+        }
+    };
+    if let Some(extra) = extra_lock_to_release {
+        release_remote_lock(hub, link, project_id, &extra).await;
+    }
     let sync_state = if !conflicts.is_empty() {
         "conflict"
     } else if !locked && !lock_holder.is_empty() {
@@ -527,46 +685,16 @@ async fn activate_with_lock(
         dir: dir.to_string_lossy().into_owned(),
         state: sync_state.into(),
         locked,
-        lock_holder: lock_holder.clone(),
+        lock_holder,
         conflicts,
-        last_sync_at: now_s(),
+        last_sync_at: now,
         last_reload_at,
         last_error: String::new(),
-    };
-
-    let stop = Arc::new(Notify::new());
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let should_spawn = {
-        let mut st = state().lock().unwrap();
-        if let Some(a) = st.active.get_mut(&key) {
-            a.locked = locked;
-            a.holder = holder.clone();
-            a.lock_holder = lock_holder.clone();
-            !already_running
-        } else {
-            st.active.insert(
-                key.clone(),
-                ActiveMirror {
-                    link: link.to_string(),
-                    project_id: project_id.to_string(),
-                    pro: pro.to_string(),
-                    dir: dir.to_path_buf(),
-                    holder: holder.clone(),
-                    locked,
-                    lock_holder: lock_holder.clone(),
-                    last_sync_at: status.last_sync_at,
-                    last_reload_at,
-                    stop: stop.clone(),
-                    shutdown: shutdown_tx,
-                },
-            );
-            true
-        }
     };
     publish_status(hub, &status).await;
 
     if should_spawn {
-        spawn_sync_loop(hub.clone(), key, stop, shutdown_rx);
+        spawn_sync_loop(hub.clone(), key, spawn_gen, stop, stop_flag, shutdown_rx);
     }
     status
 }
@@ -574,9 +702,13 @@ async fn activate_with_lock(
 /// Called by `embed.rs` when an embedded KiCad session exits/stops so the sync loop flushes and releases the lock.
 pub fn on_session_stopped(pro: &str) {
     let key = norm_key(pro);
-    let stop = state().lock().unwrap().active.get(&key).map(|a| a.stop.clone());
-    if let Some(n) = stop {
-        n.notify_waiters();
+    let pair = state_lock()
+        .active
+        .get(&key)
+        .map(|a| (a.stop.clone(), a.stop_flag.clone()));
+    if let Some((n, flag)) = pair {
+        flag.store(true, Ordering::Release);
+        n.notify_one();
     }
 }
 
@@ -610,7 +742,9 @@ async fn pull_for_watch(
 fn spawn_sync_loop(
     hub: Arc<Hub>,
     key: String,
+    loop_gen: u64,
     stop: Arc<Notify>,
+    stop_flag: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     // Task A: Remote -> local live pull & reload via farwatch::changed (zero frame streaming).
@@ -618,14 +752,17 @@ fn spawn_sync_loop(
     tokio::spawn(async move {
         let mut have_sig = String::new();
         let mut had_error = false;
+        let mut last_pull_err = String::new();
+        let mut backoff = ErrorBackoff::new(250, 15_000);
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             let snap = {
-                let st = state().lock().unwrap();
+                let st = state_lock();
                 st.active
                     .get(&key_pull)
+                    .filter(|a| a.loop_gen == loop_gen)
                     .map(|a| (a.link.clone(), a.project_id.clone(), a.pro.clone(), a.dir.clone(), a.locked, a.lock_holder.clone(), a.last_sync_at, a.last_reload_at))
             };
             let Some((link, project_id, pro, dir, locked, lock_holder, last_sync_at, last_reload_at)) = snap else {
@@ -641,6 +778,8 @@ fn spawn_sync_loop(
                     match pull_for_watch(&hub_pull, &link, &project_id, &unsaved).await {
                         Ok(v) => {
                             have_sig = new_sig;
+                            backoff.reset();
+                            last_pull_err.clear();
                             let pulled = v["pulled"].as_u64().unwrap_or(0);
                             let removed = v["removed"].as_u64().unwrap_or(0);
                             let conflicts: Vec<remote::ConflictEntry> =
@@ -675,31 +814,37 @@ fn spawn_sync_loop(
                         }
                         Err(e) => {
                             had_error = true;
-                            let status = RemoteStatus {
-                                link: link.clone(),
-                                project: project_id.clone(),
-                                pro: pro.clone(),
-                                dir: dir.to_string_lossy().into_owned(),
-                                state: "error".into(),
-                                locked,
-                                lock_holder,
-                                conflicts: load_sync_meta(&dir).map(|m| m.conflicts).unwrap_or_default(),
-                                last_sync_at,
-                                last_reload_at,
-                                last_error: e,
-                            };
-                            publish_status(&hub_pull, &status).await;
+                            if last_pull_err != e {
+                                last_pull_err = e.clone();
+                                let conflicts = load_sync_conflicts_async(dir.clone()).await;
+                                let status = RemoteStatus {
+                                    link: link.clone(),
+                                    project: project_id.clone(),
+                                    pro: pro.clone(),
+                                    dir: dir.to_string_lossy().into_owned(),
+                                    state: "error".into(),
+                                    locked,
+                                    lock_holder,
+                                    conflicts,
+                                    last_sync_at,
+                                    last_reload_at,
+                                    last_error: e,
+                                };
+                                publish_status(&hub_pull, &status).await;
+                            }
+                            let delay = backoff.next_delay();
                             tokio::select! {
                                 _ = shutdown_rx.changed() => break,
-                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = tokio::time::sleep(delay) => {}
                             }
                         }
                     }
                 }
                 Err(_) => {
+                    let delay = backoff.next_delay();
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }
@@ -708,57 +853,83 @@ fn spawn_sync_loop(
 
     // Task B: Local -> remote debounced save-back (`syncsafe::Settle`) + lock renewal + exit cleanup.
     tokio::spawn(async move {
-        let mut idle_ticks = 0u32;
-        let mut renew_ticks = 0u32;
-        let mut startup_ticks = 0u32;
+        let mut last_renew = Instant::now();
+        let mut startup_since = Instant::now();
+        let mut exit_since: Option<Instant> = None;
         let mut seen_alive = false;
+        let mut seen_reattach_seq = 0u64;
         let mut settle = syncsafe::Settle::default();
+        let mut pace = PollPace::default();
+        let mut push_backoff = ErrorBackoff::new(400, 30_000);
+        let mut next_push_retry: Option<Instant> = None;
+        let mut last_sig: Option<u64> = None;
+        let mut last_push_err = String::new();
         let mut told_locked = false;
         let mut stop_requested = false;
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                _ = stop.notified() => { stop_requested = true; }
+            let sleep_dur = pace.current();
+            if stop_flag.load(Ordering::Acquire) {
+                stop_requested = true;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = stop.notified() => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            stop_requested = true;
+                        }
+                    }
+                }
             }
 
             let snap = {
-                let st = state().lock().unwrap();
-                st.active.get(&key).map(|a| {
-                    (
-                        a.link.clone(),
-                        a.project_id.clone(),
-                        a.pro.clone(),
-                        a.dir.clone(),
-                        a.holder.clone(),
-                        a.locked,
-                        a.lock_holder.clone(),
-                        a.last_sync_at,
-                        a.last_reload_at,
-                    )
-                })
+                let st = state_lock();
+                st.active
+                    .get(&key)
+                    .filter(|a| a.loop_gen == loop_gen)
+                    .map(|a| {
+                        (
+                            a.reattach_seq,
+                            a.link.clone(),
+                            a.project_id.clone(),
+                            a.pro.clone(),
+                            a.dir.clone(),
+                            a.holder.clone(),
+                            a.locked,
+                            a.lock_holder.clone(),
+                            a.last_sync_at,
+                            a.last_reload_at,
+                        )
+                    })
             };
-            let Some((link, project_id, pro, dir, holder, mut locked, mut lock_holder, last_sync_at, last_reload_at)) = snap else {
+            let Some((reattach_seq, link, project_id, pro, dir, holder, mut locked, mut lock_holder, last_sync_at, last_reload_at)) = snap else {
                 break;
             };
-            if !dir.is_dir() {
-                break;
+            if reattach_seq != seen_reattach_seq {
+                seen_reattach_seq = reattach_seq;
+                stop_requested = stop_flag.load(Ordering::Acquire);
+                startup_since = Instant::now();
+                exit_since = None;
+                pace.reset();
+                push_backoff.reset();
+                next_push_retry = None;
+                last_push_err.clear();
             }
 
             let alive = is_session_alive(&pro);
             if alive {
                 seen_alive = true;
-                startup_ticks = 0;
+                exit_since = None;
                 stop_requested = false;
-                renew_ticks += 1;
-                if renew_ticks >= 150 {
-                    renew_ticks = 0;
+                stop_flag.store(false, Ordering::Release);
+                if last_renew.elapsed() >= LOCK_RENEW_INTERVAL {
+                    last_renew = Instant::now();
                     let prev_locked = locked;
                     let prev_holder = lock_holder.clone();
                     let (held, owner) = acquire_remote_lock(&hub, &link, &project_id, &holder).await;
                     locked = held;
                     lock_holder = owner;
                     if locked != prev_locked || lock_holder != prev_holder {
-                        let conflicts = load_sync_meta(&dir).map(|m| m.conflicts).unwrap_or_default();
+                        let conflicts = load_sync_conflicts_async(dir.clone()).await;
                         publish_status(
                             &hub,
                             &RemoteStatus {
@@ -785,129 +956,208 @@ fn spawn_sync_loop(
                     }
                     if held && (!prev_locked || told_locked) {
                         told_locked = false;
+                        push_backoff.reset();
+                        next_push_retry = None;
+                        last_push_err.clear();
                         settle.retry();
+                        pace.reset();
                     }
                 }
-            } else {
-                startup_ticks += 1;
+            } else if seen_alive && exit_since.is_none() {
+                exit_since = Some(Instant::now());
             }
 
             let d2 = dir.clone();
-            let sig = tokio::task::spawn_blocking(move || mirror_sig(&d2))
-                .await
-                .unwrap_or(0);
-            let steady = settle.observe(sig) || (!alive && stop_requested);
-            let meta_conflicts = load_sync_meta(&dir).map(|m| m.conflicts).unwrap_or_default();
-            if steady && locked && meta_conflicts.is_empty() {
-                match remote::sync_push(&hub, &link, &project_id, "", &holder).await {
-                    Ok(v) if v["pushed"].as_u64().unwrap_or(0) > 0 => {
-                        idle_ticks = 0;
-                        told_locked = false;
-                        let status = RemoteStatus {
-                            link: link.clone(),
-                            project: project_id.clone(),
-                            pro: pro.clone(),
-                            dir: dir.to_string_lossy().into_owned(),
-                            state: "synced".into(),
-                            locked: true,
-                            lock_holder: lock_holder.clone(),
-                            conflicts: vec![],
-                            last_sync_at: now_s(),
-                            last_reload_at,
-                            last_error: String::new(),
-                        };
-                        publish_status(&hub, &status).await;
-                        hub.push_all(&json!({"t":"info","info":{"remoteKicad":v}}));
-                    }
-                    Ok(v) if v["conflict"] == true => {
-                        idle_ticks = 0;
-                        let conflicts: Vec<remote::ConflictEntry> =
-                            serde_json::from_value(v["conflicts"].clone()).unwrap_or_default();
-                        let status = RemoteStatus {
-                            link: link.clone(),
-                            project: project_id.clone(),
-                            pro: pro.clone(),
-                            dir: dir.to_string_lossy().into_owned(),
-                            state: "conflict".into(),
-                            locked,
-                            lock_holder: lock_holder.clone(),
-                            conflicts,
-                            last_sync_at: now_s(),
-                            last_reload_at,
-                            last_error: String::new(),
-                        };
-                        publish_status(&hub, &status).await;
-                        hub.push_all(&json!({"t":"info","info":{"remoteKicadConflict":v["conflicts"]}}));
-                    }
-                    Ok(v) if v["locked"] == true => {
-                        idle_ticks = 0;
-                        let by = v["lockedBy"].as_str().unwrap_or("").to_string();
-                        let status = RemoteStatus {
-                            link: link.clone(),
-                            project: project_id.clone(),
-                            pro: pro.clone(),
-                            dir: dir.to_string_lossy().into_owned(),
-                            state: "locked".into(),
-                            locked: false,
-                            lock_holder: by.clone(),
-                            conflicts: meta_conflicts,
-                            last_sync_at,
-                            last_reload_at,
-                            last_error: String::new(),
-                        };
-                        publish_status(&hub, &status).await;
-                        if !told_locked {
-                            hub.push_all(&json!({"t":"info","info":{"remoteKicadLocked":{"link":link,"project":project_id,"lockedBy":by}}}));
-                        }
-                        told_locked = true;
-                    }
-                    Err(e) => {
-                        settle.retry();
-                        idle_ticks += 1;
-                        let status = RemoteStatus {
-                            link: link.clone(),
-                            project: project_id.clone(),
-                            pro: pro.clone(),
-                            dir: dir.to_string_lossy().into_owned(),
-                            state: "error".into(),
-                            locked,
-                            lock_holder: lock_holder.clone(),
-                            conflicts: meta_conflicts,
-                            last_sync_at,
-                            last_reload_at,
-                            last_error: e,
-                        };
-                        publish_status(&hub, &status).await;
-                    }
-                    _ => {
-                        idle_ticks += 1;
-                    }
+            let sig_opt = tokio::task::spawn_blocking(move || {
+                if !d2.is_dir() {
+                    return None;
                 }
-            } else {
-                idle_ticks += 1;
+                Some(mirror_sig(&d2))
+            })
+            .await
+            .unwrap_or(None);
+            let Some(sig) = sig_opt else {
+                break;
+            };
+            let sig_changed = last_sig != Some(sig);
+            last_sig = Some(sig);
+            if sig_changed {
+                pace.reset();
+                push_backoff.reset();
+                next_push_retry = None;
+                last_push_err.clear();
             }
 
-            if !alive && (stop_requested || (seen_alive && idle_ticks >= 4) || (!seen_alive && startup_ticks >= 300)) {
-                release_remote_lock(&hub, &link, &project_id, &holder).await;
-                let removed = state().lock().unwrap().active.remove(&key);
-                if let Some(a) = removed {
+            let steady = settle.observe(sig) || (!alive && stop_requested);
+            let retry_blocked = !stop_requested
+                && next_push_retry.is_some_and(|when| Instant::now() < when);
+            if steady && retry_blocked {
+                // Keep pending push armed until backoff expires instead of hammering every tick.
+                settle.retry();
+            } else if steady && locked {
+                let meta_conflicts = load_sync_conflicts_async(dir.clone()).await;
+                if meta_conflicts.is_empty() {
+                    match remote::sync_push(&hub, &link, &project_id, "", &holder).await {
+                        Ok(v) if v["pushed"].as_u64().unwrap_or(0) > 0 => {
+                            exit_since = if !alive && seen_alive { Some(Instant::now()) } else { None };
+                            told_locked = false;
+                            push_backoff.reset();
+                            next_push_retry = None;
+                            last_push_err.clear();
+                            let status = RemoteStatus {
+                                link: link.clone(),
+                                project: project_id.clone(),
+                                pro: pro.clone(),
+                                dir: dir.to_string_lossy().into_owned(),
+                                state: "synced".into(),
+                                locked: true,
+                                lock_holder: lock_holder.clone(),
+                                conflicts: vec![],
+                                last_sync_at: now_s(),
+                                last_reload_at,
+                                last_error: String::new(),
+                            };
+                            publish_status(&hub, &status).await;
+                            hub.push_all(&json!({"t":"info","info":{"remoteKicad":v}}));
+                        }
+                        Ok(v) if v["conflict"] == true => {
+                            exit_since = if !alive && seen_alive { Some(Instant::now()) } else { None };
+                            push_backoff.reset();
+                            next_push_retry = None;
+                            last_push_err.clear();
+                            let conflicts: Vec<remote::ConflictEntry> =
+                                serde_json::from_value(v["conflicts"].clone()).unwrap_or_default();
+                            let status = RemoteStatus {
+                                link: link.clone(),
+                                project: project_id.clone(),
+                                pro: pro.clone(),
+                                dir: dir.to_string_lossy().into_owned(),
+                                state: "conflict".into(),
+                                locked,
+                                lock_holder: lock_holder.clone(),
+                                conflicts,
+                                last_sync_at: now_s(),
+                                last_reload_at,
+                                last_error: String::new(),
+                            };
+                            publish_status(&hub, &status).await;
+                            hub.push_all(&json!({"t":"info","info":{"remoteKicadConflict":v["conflicts"]}}));
+                        }
+                        Ok(v) if v["locked"] == true => {
+                            exit_since = if !alive && seen_alive { Some(Instant::now()) } else { None };
+                            push_backoff.reset();
+                            next_push_retry = None;
+                            last_push_err.clear();
+                            let by = v["lockedBy"].as_str().unwrap_or("").to_string();
+                            let status = RemoteStatus {
+                                link: link.clone(),
+                                project: project_id.clone(),
+                                pro: pro.clone(),
+                                dir: dir.to_string_lossy().into_owned(),
+                                state: "locked".into(),
+                                locked: false,
+                                lock_holder: by.clone(),
+                                conflicts: meta_conflicts,
+                                last_sync_at,
+                                last_reload_at,
+                                last_error: String::new(),
+                            };
+                            publish_status(&hub, &status).await;
+                            if !told_locked {
+                                hub.push_all(&json!({"t":"info","info":{"remoteKicadLocked":{"link":link,"project":project_id,"lockedBy":by}}}));
+                            }
+                            told_locked = true;
+                        }
+                        Err(e) => {
+                            settle.retry();
+                            next_push_retry = Some(Instant::now() + push_backoff.next_delay());
+                            if last_push_err != e {
+                                last_push_err = e.clone();
+                                let status = RemoteStatus {
+                                    link: link.clone(),
+                                    project: project_id.clone(),
+                                    pro: pro.clone(),
+                                    dir: dir.to_string_lossy().into_owned(),
+                                    state: "error".into(),
+                                    locked,
+                                    lock_holder: lock_holder.clone(),
+                                    conflicts: meta_conflicts,
+                                    last_sync_at,
+                                    last_reload_at,
+                                    last_error: e,
+                                };
+                                publish_status(&hub, &status).await;
+                            }
+                        }
+                        _ => {
+                            push_backoff.reset();
+                            next_push_retry = None;
+                            last_push_err.clear();
+                        }
+                    }
+                }
+            }
+
+            if alive && !sig_changed && (!steady || retry_blocked) && !stop_requested {
+                pace.on_quiet();
+            } else {
+                pace.reset();
+            }
+
+            let should_stop = !alive
+                && (stop_requested
+                    || (seen_alive && exit_since.is_some_and(|t| t.elapsed() >= EXIT_IDLE_GRACE))
+                    || (!seen_alive && startup_since.elapsed() >= STARTUP_GRACE));
+            if should_stop {
+                let removed = {
+                    let mut st = state_lock();
+                    match st.active.get(&key) {
+                        Some(a) if a.loop_gen != loop_gen => {
+                            // Another loop already replaced this one.
+                            None
+                        }
+                        Some(a) if a.reattach_seq != seen_reattach_seq || is_session_alive(&pro) => {
+                            // A fresh attach arrived while we were preparing to exit; stay alive.
+                            stop_requested = false;
+                            stop_flag.store(false, Ordering::Release);
+                            exit_since = None;
+                            pace.reset();
+                            continue;
+                        }
+                        Some(_) => {
+                            let a = st.active.remove(&key);
+                            if let Some(a) = a {
+                                let (tx, rx) = watch::channel(false);
+                                st.releasing.insert(key.clone(), rx);
+                                Some((a, ReleaseGuard { key: key.clone(), tx }))
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                if let Some((a, release_guard)) = removed {
                     let _ = a.shutdown.send(true);
-                    let status = RemoteStatus {
-                        link: a.link,
-                        project: a.project_id,
-                        pro: a.pro.clone(),
-                        dir: a.dir.to_string_lossy().into_owned(),
-                        state: "stopped".into(),
-                        locked: false,
-                        lock_holder: String::new(),
-                        conflicts: load_sync_meta(&a.dir)
-                            .map(|m| m.conflicts)
-                            .unwrap_or_default(),
-                        last_sync_at: now_s(),
-                        last_reload_at: a.last_reload_at,
-                        last_error: String::new(),
-                    };
-                    publish_status(&hub, &status).await;
+                    release_remote_lock(&hub, &link, &project_id, &holder).await;
+                    drop(release_guard);
+                    let conflicts = load_sync_conflicts_async(a.dir.clone()).await;
+                    if state_lock().active.get(&key).is_none() {
+                        let status = RemoteStatus {
+                            link: a.link,
+                            project: a.project_id,
+                            pro: a.pro.clone(),
+                            dir: a.dir.to_string_lossy().into_owned(),
+                            state: "stopped".into(),
+                            locked: false,
+                            lock_holder: String::new(),
+                            conflicts,
+                            last_sync_at: now_s(),
+                            last_reload_at: a.last_reload_at,
+                            last_error: String::new(),
+                        };
+                        publish_status(&hub, &status).await;
+                    }
                 }
                 break;
             }
@@ -954,7 +1204,7 @@ impl RpcHandler for RemoteEmbedRpc {
                 Err(e) => return vec![json!({"t":"reply","id":id,"ok":false,"error":e})],
             };
             let (holder, locked, lock_holder, last_reload_at) = {
-                let st = state().lock().unwrap();
+                let st = state_lock();
                 st.active
                     .get(&norm_key(&pro))
                     .map(|a| (a.holder.clone(), a.locked, a.lock_holder.clone(), a.last_reload_at))
@@ -1899,5 +2149,153 @@ mod tests {
         println!("  local_post_edit_ms:    p50={lp50:.2} p95={lp95:.2} raw={local_edit_ms:?}");
         println!("  remote_manifest_ms:    p50={mp50:.2} p95={mp95:.2} raw={manifest_ms:?}");
         println!("  remote_far_edit_ms:    p50={rp50:.2} p95={rp95:.2} raw={remote_edit_ms:?}");
+    }
+
+    #[test]
+    fn poll_pace_grows_on_quiet_and_resets_immediately() {
+        let mut p = PollPace::default();
+        assert_eq!(p.current(), POLL_FAST);
+        let mut prev = p.current();
+        for _ in 0..10 {
+            let next = p.on_quiet();
+            assert!(next >= prev && next <= POLL_MAX);
+            prev = next;
+        }
+        assert_eq!(p.current(), POLL_MAX);
+        p.reset();
+        assert_eq!(p.current(), POLL_FAST);
+    }
+
+    #[test]
+    fn error_backoff_doubles_to_cap_and_resets() {
+        let mut b = ErrorBackoff::new(400, 3_000);
+        assert_eq!(b.next_delay(), Duration::from_millis(400));
+        assert_eq!(b.next_delay(), Duration::from_millis(800));
+        assert_eq!(b.next_delay(), Duration::from_millis(1_600));
+        assert_eq!(b.next_delay(), Duration::from_millis(3_000));
+        assert_eq!(b.next_delay(), Duration::from_millis(3_000));
+        b.reset();
+        assert_eq!(b.next_delay(), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn make_holder_is_unique_across_generations() {
+        let h1 = make_holder("proj1");
+        let h2 = make_holder("proj1");
+        assert_ne!(h1, h2, "each session generation must mint a distinct remote lock holder");
+        assert!(h1.starts_with("proj1-"));
+    }
+
+    #[test]
+    fn on_session_stopped_sets_sticky_flag_before_task_waits() {
+        let pro = "/tmp/sticky-stop-test/board.kicad_pro";
+        let key = norm_key(pro);
+        let stop = Arc::new(Notify::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (shutdown, _) = watch::channel(false);
+        {
+            let mut st = state_lock();
+            st.active.insert(
+                key.clone(),
+                ActiveMirror {
+                    loop_gen: next_gen(),
+                    reattach_seq: 0,
+                    link: "desk".into(),
+                    project_id: "p1".into(),
+                    pro: pro.into(),
+                    dir: PathBuf::from("/tmp/sticky-stop-test"),
+                    holder: make_holder("p1"),
+                    locked: false,
+                    lock_holder: String::new(),
+                    last_sync_at: 0,
+                    last_reload_at: 0,
+                    stop: stop.clone(),
+                    stop_flag: stop_flag.clone(),
+                    shutdown,
+                },
+            );
+        }
+        // Calling on_session_stopped when nobody is parked in `stop.notified()` must remain sticky.
+        on_session_stopped(pro);
+        assert!(stop_flag.load(Ordering::Acquire), "stop_flag must persist even when Task B is busy");
+        state_lock().active.remove(&key);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_after_stop_acquires_fresh_holder_and_keeps_session_synced() {
+        let rig = TwoHubRig::new("rembed-reattach", "p-reattach").await;
+        let target = RemoteTarget {
+            link: rig.link.clone(),
+            project_id: rig.project_id.clone(),
+            rel: String::new(),
+        };
+        let pro_guess = rig.mirror_dir.join("board.kicad_pro").to_string_lossy().into_owned();
+        mark_test_session_live(&pro_guess, true);
+        let (pro, st1) = prepare_attach(&rig.b_hub, &target).await.unwrap();
+        assert_eq!(st1["state"], "synced");
+        let holder1 = st1["lockHolder"].as_str().unwrap().to_string();
+        assert!(!holder1.is_empty());
+
+        // Stop and immediately re-attach before/during teardown
+        mark_test_session_live(&pro, false);
+        on_session_stopped(&pro);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mark_test_session_live(&pro, true);
+        let (_pro2, st2) = prepare_attach(&rig.b_hub, &target).await.unwrap();
+        assert_eq!(st2["state"], "synced");
+
+        // Give any old teardown task time to finish and verify it did NOT clobber the active session
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let st_after = status_for(&pro);
+        assert_eq!(st_after["state"], "synced", "stale teardown must not overwrite active session: {st_after}");
+        assert_eq!(st_after["locked"], true, "re-attached session must still hold its remote lock");
+
+        // Verify local save still pushes to owner after re-attach
+        let edited = b"(kicad_pcb (version 2024) (after-reattach))";
+        std::fs::write(rig.mirror_dir.join("board.kicad_pcb"), edited).unwrap();
+        for _ in 0..80 {
+            if std::fs::read(rig.proj.join("board.kicad_pcb")).unwrap_or_default() == edited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            std::fs::read(rig.proj.join("board.kicad_pcb")).unwrap(),
+            edited,
+            "local save must push to owner after stop+reattach"
+        );
+
+        mark_test_session_live(&pro, false);
+        on_session_stopped(&pro);
+        for _ in 0..60 {
+            if rig.locks.0.lock().unwrap().is_empty() && status_for(&pro)["state"] == "stopped" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(rig.locks.0.lock().unwrap().is_empty());
+        assert_eq!(status_for(&pro)["state"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn wait_release_if_inflight_blocks_until_release_guard_drops() {
+        let key = norm_key("/tmp/release-guard-test/board.kicad_pro");
+        let (tx, rx) = watch::channel(false);
+        state_lock().releasing.insert(key.clone(), rx);
+        let guard = ReleaseGuard { key: key.clone(), tx };
+
+        let waiter_key = key.clone();
+        let waiter = tokio::spawn(async move {
+            wait_release_if_inflight(&waiter_key).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "reattach must wait while prior unlock RPC is in flight");
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must resume once ReleaseGuard drops")
+            .unwrap();
+        assert!(!state_lock().releasing.contains_key(&key));
     }
 }

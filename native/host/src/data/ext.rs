@@ -193,7 +193,7 @@ fn pick_request(action: &str, th: &str, value: &str) -> (&'static str, Value) {
     }
 }
 /// A thread of this hub, or one of a linked machine this hub mirrors.
-fn known_any(hub: &Hub, m: &crate::model::Model, id: &str) -> bool { known_thread(m, id) || (machines::is_far(id) && hub.far().map_or(false, |f| f.has(id))) }
+pub(super) fn known_any(hub: &Hub, m: &crate::model::Model, id: &str) -> bool { known_thread(m, id) || (machines::is_far(id) && hub.far().map_or(false, |f| f.has(id))) }
 
 fn contains(hay: &str, needle: &str) -> bool { hay.to_lowercase().contains(needle) }
 
@@ -441,7 +441,12 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let cli = if p["editors"] == true {
                 let root = root_of(hub, s(p,"thread")).await.unwrap_or_default();
                 let configured = hub.setting("tscircuit.path").await.unwrap_or_default();
-                tokio::task::spawn_blocking(move || crate::files::kicad::project::cli_status(std::path::Path::new(&root),&configured)).await.ok()
+                let home = hub.cfg.home.clone();
+                let info = hub.info_arc();
+                tokio::task::spawn_blocking(move || {
+                    let status = crate::files::kicad::project::cli_status(&home, std::path::Path::new(&root), &configured);
+                    crate::present::settings::tsci_status(&status, &info)
+                }).await.ok()
             } else { None };
             let budget_default = setting_of(crate::agents::budget::DEFAULT_KEY);
             let quota_five_hour = setting_of(crate::agents::quota::FIVE_HOUR_KEY);
@@ -553,7 +558,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         }
         // feature "mgmt": the management panels (docs/MANAGEMENT.md) and the design checks, the same calls the desktop makes; a BOM edit from the
         // phone is the person's, as the desktop's (kicad/bomedit.rs)
-        "mgmt.watch" | "mgmt.panel" | "mgmt.bom.edit" | "mgmt.bom.alts" | "mgmt.life.part" | "kicad.checks.watch" | "kicad.checks.list" | "kicad.checks.run" | "kicad.checks.focus" | "kicad.checks.fix" => {
+        "mgmt.watch" | "mgmt.panel" | "mgmt.bom.edit" | "mgmt.bom.alts" | "mgmt.bom.search" | "mgmt.bom.recheck" | "mgmt.life.part" | "kicad.checks.watch" | "kicad.checks.list" | "kicad.checks.run" | "kicad.checks.focus" | "kicad.checks.fix" => {
             rpc(hub, c, m, p.clone()).await.map(|r| if r["result"].is_null() { let mut r = r; if let Some(o) = r.as_object_mut() { for k in ["t", "id", "ok"] { o.remove(k); } } r } else { r["result"].clone() })
         }
         "fab.profile" => { let (th, pr) = (s(p, "thread"), s(p, "project")); if th.is_empty() && pr.is_empty() { return Some(Err(err("thread or project"))) }
@@ -989,7 +994,8 @@ pub(super) async fn root_of(hub: &Arc<Hub>, thread: &str) -> Result<String, Valu
     crate::files::root_of(hub, thread).await.map(|p| p.to_string_lossy().into_owned()).ok_or_else(|| err("that thread has no folder"))
 }
 /// A reply's `result`, or its error.
-fn result(r: Value) -> Value { r.get("result").cloned().unwrap_or(json!({})) }
+// File contents and diffs can be large. Transfer the owned payload out of its envelope.
+fn result(mut r: Value) -> Value { r.get_mut("result").map(Value::take).unwrap_or_else(|| json!({})) }
 fn entries_of(text: &str) -> Vec<Value> {
     // the hub's listing: one line per entry, `d` or `f`, a tab, the size, a tab, the name
     text.lines().filter_map(|l| { let mut it = l.splitn(3, '\t'); let (k, size, name) = (it.next()?, it.next()?, it.next()?);
@@ -1199,14 +1205,31 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
         }
     }.await)
 }
+/// A tab operation chooses exactly one action. The helper supplies the new
+/// page from the hub setting, never from the client.
+pub(super) fn tab_action(p: &Value) -> Option<Value> {
+    match (p.get("new"), p.get("selectId"), p.get("closeId")) {
+        (Some(Value::Bool(true)), None, None) => Some(json!({"new":true})),
+        (None, Some(Value::String(id)), None) if !id.is_empty() => Some(json!({"selectId":id})),
+        (None, None, Some(Value::String(id))) if !id.is_empty() => Some(json!({"closeId":id})),
+        _ => None,
+    }
+}
+
 /// The bots.browser requests for a phone's `browser {thread, op, ...}`. The toolbar's back, forward and reload take the page over and go
 /// on its input queue like a tap or a key (the desktop's toolbar answers later on its own socket, which a data/1 reply cannot wait for).
 pub(crate) fn browser_requests(th: &str, p: &Value) -> Result<Vec<Value>, String> {
     let mut q = p.clone(); if let Some(o) = q.as_object_mut() { o.remove("thread"); o.insert("bot".into(), json!(th)); }
     if s(p, "op") != "toolbar" { return Ok(vec![q]) }
     let cmd = s(p, "command");
-    if !matches!(cmd, "back" | "forward" | "reload") { return Err("unsupported browser toolbar command".into()) }
-    Ok(vec![json!({"bot":th,"op":"takeover"}), json!({"bot":th,"op":cmd})])
+    let mut input = match cmd {
+        "back" | "forward" | "reload" => json!({}),
+        "tabs" => tab_action(p).ok_or("invalid tab action")?,
+        _ => return Err("unsupported browser toolbar command".into()),
+    };
+    input["bot"] = json!(th);
+    input["op"] = json!(cmd);
+    Ok(vec![json!({"bot":th,"op":"takeover"}), input])
 }
 /// Frames the hub pushes to this connection that a phone's viewer reads: a plot (binary CBOR, or JSON for "none") and a browser frame's announcement.
 pub fn wants_raw(b: &[u8]) -> bool { b.len() > 7 && (0xA0..=0xB7).contains(&b[0]) && b[1] == 1 && b[2..7] == [0x64, b'p', b'l', b'o', b't'] }
@@ -1453,6 +1476,17 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+
+    #[test]
+    fn result_moves_payload_and_preserves_null() {
+        let reply = json!({"result":{"text":"x".repeat(65536)}});
+        let ptr = reply["result"]["text"].as_str().unwrap().as_ptr();
+        let body = result(reply);
+        assert_eq!(body["text"].as_str().unwrap().as_ptr(), ptr);
+        assert_eq!(result(json!({"result":null})), Value::Null);
+        assert_eq!(result(json!({})), json!({}));
+    }
+
     /// #1197: a phone's pick on a linked machine's thread is the desktop's request with the `<link>~<id>` id kept, which the far router takes; this hub's own as before.
     #[test] fn a_phones_pick_names_a_linked_machines_thread_as_given() {
         for (a, m, k) in [("model", "thread.modes", "model"), ("effort", "thread.effort", "effort"), ("speed", "thread.speed", "speed"), ("provider", "thread.provider", "provider"), ("runtime", "thread.modes", "runtime")] {

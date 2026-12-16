@@ -36,6 +36,11 @@ static ROOTS: LazyLock<RwLock<std::collections::HashMap<PathBuf, Snap>>> = LazyL
 /// The roots of this process's hub (the presenter's).
 pub fn roots() -> Vec<PathBuf> { roots_at(&HOME.read().unwrap().clone()) }
 pub fn roots_at(home: &Path) -> Vec<PathBuf> { ROOTS.read().unwrap().get(home).map(|s| s.all.clone()).unwrap_or_default() }
+/// The hub's allowed share roots, refreshing once from the model if not yet cached.
+pub async fn ensure_roots(hub: &Arc<Hub>) -> Vec<PathBuf> {
+    if !known(&hub.cfg.home) { refresh(hub).await }
+    roots_at(&hub.cfg.home)
+}
 pub fn projects() -> Vec<(String, PathBuf)> { projects_at(&HOME.read().unwrap().clone()) }
 pub fn projects_at(home: &Path) -> Vec<(String, PathBuf)> { ROOTS.read().unwrap().get(home).map(|s| s.projects.clone()).unwrap_or_default() }
 fn known(home: &Path) -> bool { ROOTS.read().unwrap().contains_key(home) }
@@ -222,13 +227,6 @@ pub fn open_checked(who: Who, roots: &[PathBuf], home: &Path, p: &str) -> Result
     rule(who, roots, home, &real)?; // refused before anything is opened
     open_real(who, roots, home, &real)
 }
-/// Message snapshots outlive the request and can be read by browser clients too.
-/// Use the shared subset of roots, never native-only extra roots or far copies.
-pub(super) fn open_message_image(home: &Path, src: &str) -> Result<(std::fs::File, PathBuf), &'static str> {
-    let opened = open_checked(Who::Browser, &roots_for(Who::Browser, home), home, src)?;
-    Ok((opened.file, opened.real))
-}
-
 /// `real` already canonical: opened without following a last link and without blocking on a FIFO, then checked by its handle.
 pub fn open_real(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<Opened, &'static str> {
     use crate::plat::fs::OpenOptionsExt;
@@ -490,6 +488,8 @@ pub fn ctype(name: &str) -> &'static str {
     match e {
         "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "bmp" => "image/bmp",
         "mp4" => "video/mp4", "mov" => "video/quicktime", "m4v" => "video/x-m4v", "webm" => "video/webm", "3gp" => "video/3gpp", "mkv" => "video/x-matroska",
+        "avif" => "image/avif", "ico" => "image/x-icon", "tif" | "tiff" => "image/tiff", "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "ogg" | "oga" => "audio/ogg", "opus" => "audio/ogg; codecs=opus", "flac" => "audio/flac", "m4a" => "audio/mp4", "aac" => "audio/aac", "weba" => "audio/webm",
         "pdf" => "application/pdf", "zip" => "application/zip", "csv" => "text/csv; charset=utf-8", "json" => "application/json",
         "txt" | "md" | "log" | "yaml" | "yml" | "gbr" | "drl" | "xln" | "gbrjob" => "text/plain; charset=utf-8",
         "step" | "stp" => "model/step", "glb" => "model/gltf-binary", "stl" => "model/stl",
@@ -521,7 +521,8 @@ pub fn head_bytes(who: Who, status: &str, ctype: &str, len: u64, extra: &str) ->
     format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: {cache}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n{extra}\r\n").into_bytes()
 }
 /// The types a file may be shown inline as (`inline=1`): pictures, videos, PDF and plain text only; never HTML, SVG or anything a browser runs.
-pub fn inline_ok(ctype: &str) -> bool { matches!(ctype, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "video/mp4" | "video/quicktime" | "video/x-m4v" | "video/webm" | "video/3gpp" | "application/pdf" | "text/plain; charset=utf-8") }
+pub fn inline_ok(ctype: &str) -> bool { matches!(ctype, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "video/mp4" | "video/quicktime" | "video/x-m4v" | "video/webm" | "video/3gpp" | "video/x-matroska" | "video/ogg" | "image/avif"
+    | "audio/mpeg" | "audio/wav" | "audio/ogg" | "audio/ogg; codecs=opus" | "audio/flac" | "audio/mp4" | "audio/aac" | "audio/webm" | "application/pdf" | "text/plain; charset=utf-8") }
 pub fn refusal(status: &str, why: &str) -> Vec<u8> { refusal_with(status, why, "") }
 /// A 416 says the file's size (`Content-Range: bytes */<size>`, RFC 9110): a client that has every byte knows it is done.
 pub fn unsatisfiable(size: u64) -> Vec<u8> { refusal_with("416 Range Not Satisfiable", "range not satisfiable", &format!("Content-Range: bytes */{size}\r\n")) }

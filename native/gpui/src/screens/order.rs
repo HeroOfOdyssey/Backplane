@@ -1,12 +1,24 @@
 //! A buy thread's Order card: `thread.order` from the hub (settings/order.rs `card`), null for any other thread.
 //! The hub decides everything: the steps and which is on, the line, the total with its customs line, and Buy now's link
-//! (only while the quote can be paid). Buy now opens that link in the browser, as the phones do.
+//! (only while the quote can be paid), and the boards' specs once quoted. Above Buy now an optional box takes notes for manufacturing:
+//! with notes, Buy now asks the hub to send them (`order.notes`) and opens the link only once the order server has them; without, it
+//! opens the link at once, as the phones do.
+use super::composer::Composer;
 use crate::{i18n::{tf, trs}, string, theme, Backplane};
 use gpui::{prelude::*, *};
 use serde_json::Value;
 
+/// A board's specs as the hub says them: its name and (label, value) rows, both English words drawn through trs.
+pub type Spec = (String, Vec<(String, String)>);
 #[derive(Debug, Clone, PartialEq)]
-pub struct Card { pub name: String, pub steps: Vec<(String, String)>, pub line: String, pub waiting: bool, pub total: String, pub customs: String, pub pay: String, pub label: String, pub requote: bool, pub lead_days: u64, pub estimate_warnings: String }
+pub struct Card { pub name: String, pub steps: Vec<(String, String)>, pub line: String, pub waiting: bool, pub total: String, pub customs: String, pub pay: String, pub label: String, pub requote: bool, pub lead_days: u64, pub estimate_warnings: String, pub cancellable: bool, pub dismissable: bool, pub specs: Vec<Spec> }
+
+/// The notes box of the card on screen: which thread it is for, what the hub said when it did not take them, and whether Buy now waits on it.
+#[derive(Default)]
+pub struct Notes { pub thread: String, pub input: Option<Entity<Composer>>, pub error: String, pub busy: bool }
+/// The order server keeps at most this many characters of notes.
+pub const NOTES_MAX: usize = 2000;
+pub const NOTES_TAG: u64 = 0xF1_0000_0002;
 
 pub fn parse(order: &Value) -> Option<Card> {
     if !order.is_object() { return None; }
@@ -18,7 +30,59 @@ pub fn parse(order: &Value) -> Option<Card> {
         pay: string(order, "pay"), label: string(order, "label"), requote: order["requote"].as_bool().unwrap_or(false),
         lead_days: order["lead_days"].as_u64().unwrap_or(0),
         estimate_warnings: string(order, "estimate_warnings"),
+        cancellable: order["cancellable"].as_bool().unwrap_or(false),
+        dismissable: order["dismissable"].as_bool().unwrap_or(false),
+        specs: order["specs"].as_array().into_iter().flatten().map(|b| (string(b, "name"), b["rows"].as_array().into_iter().flatten().map(|r| (string(r, "label"), string(r, "value"))).collect())).collect(),
     })
+}
+
+/// What Buy now does with the box's text: None opens the link at once (no notes); Some(Err) is a line to show (too long); Some(Ok) asks the hub.
+pub fn pay_request(thread: &str, notes: &str) -> Option<Result<Value, ()>> {
+    let t = notes.trim(); if t.is_empty() { return None }
+    if t.chars().count() > NOTES_MAX { return Some(Err(())) }
+    Some(Ok(serde_json::json!({"thread": thread.rsplit('|').next().unwrap_or(""), "notes": t})))
+}
+/// The box for the card's thread, made when a payable card shows and new for another thread (its text is that quote's only).
+pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    let pays = parse(&this.data["thread"]["order"]).is_some_and(|c| payable(&c));
+    if !pays { if this.screens.order_notes.thread != this.selected { this.screens.order_notes = Notes::default(); } return }
+    if this.screens.order_notes.thread == this.selected && this.screens.order_notes.input.is_some() { return }
+    let input = cx.new(|cx| Composer::with_context(cx, "ImpInput"));
+    input.update(cx, |i, _| i.set_placeholder(&tf("gpui.order.notes.hint", &[])));
+    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+    this.screens.order_notes = Notes { thread: this.selected.clone(), input: Some(input), error: String::new(), busy: false };
+}
+/// Whether a link pressed in the thread is its Order card's Buy now (the quote message carries the same link).
+pub fn is_card_pay(order: &Value, href: &str) -> bool { parse(order).is_some_and(|c| payable(&c) && c.pay == href) }
+/// Buy now, from the card or the quote message: with notes in the box they go to the hub first, else the link opens at once.
+pub fn pay(this: &mut Backplane, link: &str, cx: &mut Context<Backplane>) {
+    if this.screens.order_notes.busy { return }
+    let text = this.screens.order_notes.input.as_ref().map(|i| i.read(cx).content.to_string()).unwrap_or_default();
+    match pay_request(&this.selected, &text) {
+        None => { this.screens.order_notes.error.clear(); cx.open_url(link) }
+        Some(Err(())) => this.screens.order_notes.error = tf("gpui.order.notes.long", &[("max", (NOTES_MAX as u64).into())]),
+        Some(Ok(p)) => { this.screens.order_notes.error.clear(); this.screens.order_notes.busy = true; let _ = this.tx.try_send(crate::hub::Command::Ask("order.notes".into(), p, NOTES_TAG)); }
+    }
+    cx.notify();
+}
+/// The hub's answer to `order.notes`: the link opens only once the notes are with the order server; otherwise the card says why.
+pub fn answered(this: &mut Backplane, tag: u64, reply: &Value, cx: &mut Context<Backplane>) -> bool {
+    if tag != NOTES_TAG { return false }
+    let n = &mut this.screens.order_notes; n.busy = false;
+    let link = reply["result"]["pay"].as_str().unwrap_or("");
+    if reply["ok"] == true && (link.starts_with("https://") || link.starts_with("http://")) { n.error.clear(); cx.open_url(link) }
+    else { n.error = if reply["ok"] == true { tf("gpui.order.notes.failed", &[]) } else { crate::hub::rpc_error(reply) } }
+    cx.notify(); true
+}
+fn specs_view(light: bool, specs: &[Spec]) -> Option<AnyElement> {
+    if specs.is_empty() { return None }
+    let c = |n: &str| theme::color(light, n);
+    Some(div().id("order-specs").flex().flex_col().gap_2().children(specs.iter().map(|(name, rows)| {
+        div().flex().flex_col().gap(px(2.)).text_size(crate::scale::tpx(11.))
+            .when(!name.is_empty(), |d| d.child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(12.)).child(name.clone())))
+            .children(rows.iter().map(|(l, v)| div().flex().gap_2().child(div().w(crate::scale::tpx(120.)).flex_shrink_0().text_color(c("dim")).child(trs(l))).child(div().text_color(c("text")).child(trs(v))).into_any_element()))
+            .into_any_element()
+    }).collect::<Vec<_>>()).into_any_element())
 }
 
 /// Only an http(s) link is opened: anything else the hub sent is drawn without a button.
@@ -29,8 +93,45 @@ pub fn payable(card: &Card) -> bool { card.pay.starts_with("https://") || card.p
 /// The request a Re-quote press sends (as the composer's Send does); `thread` is the window's key, `<hub>|<id>`.
 pub fn requote_request(thread: &str) -> Value { serde_json::json!({"thread": thread.rsplit('|').next().unwrap_or(""), "text": REQUOTE_TEXT, "mode": "steer"}) }
 pub const REQUOTE_TAG: u64 = 0xF1_0000_0000;
+/// The request a Cancel / Dismiss press sends to `order.cancel`; `thread` is the window's key, `<hub>|<id>`.
+pub fn cancel_request(thread: &str) -> Value { serde_json::json!({"thread": thread.rsplit('|').next().unwrap_or("")}) }
+pub const CANCEL_TAG: u64 = 0xF1_0000_0001;
 
-pub fn view(cx: &mut Context<Backplane>, light: bool, order: &Value) -> Option<AnyElement> {
+/// Summarize pre-flight fab stock readiness from `mgmt.bom.<digest>` for display on the Order card.
+/// Returns `(tone, text)` where tone is `"bad"`, `"warn"`, `"dim"`, or `"ok"`.
+pub fn bom_readiness_banner(bom: &Value) -> Option<(&'static str, String)> {
+    let r = bom.get("readiness").filter(|v| v.is_object())?;
+    let total = r["total"].as_u64().unwrap_or(0);
+    if total == 0 { return None }
+    let out = r["out"].as_u64().unwrap_or(0);
+    let low = r["low"].as_u64().unwrap_or(0);
+    let unknown = r["unknown"].as_u64().unwrap_or(0);
+    let unassigned = r["unassigned"].as_u64().unwrap_or(0);
+    let checking = r["checking"].as_u64().unwrap_or(0);
+    let extended = r["extended"].as_u64().unwrap_or(0);
+    let no_fee = r["basic"].as_u64().unwrap_or(0) + r["preferred"].as_u64().unwrap_or(0);
+    if out > 0 || unknown > 0 || unassigned > 0 || low > 0 {
+        let mut bits: Vec<String> = Vec::new();
+        if out > 0 { bits.push(format!("{out} {}", trs("out of stock"))); } // i18n-ok: formatted with trs label
+        if low > 0 { bits.push(format!("{low} {}", trs("low stock"))); } // i18n-ok: formatted with trs label
+        if unknown > 0 { bits.push(format!("{unknown} {}", trs("not in fab stock"))); } // i18n-ok: formatted with trs label
+        if unassigned > 0 { bits.push(format!("{unassigned} {}", trs("missing part number"))); } // i18n-ok: formatted with trs label
+        if extended > 0 { bits.push(format!("{extended} {}", trs("extended"))); } // i18n-ok: formatted with trs label
+        let tone = if out > 0 { "bad" } else { "warn" };
+        return Some((tone, format!("{}: {}", trs("Parts check"), bits.join(" · "))));
+    }
+    if checking > 0 {
+        return Some(("dim", format!("{} ({checking}/{total})", trs("Checking fab stock…")))); // i18n-ok: formatted with trs label
+    }
+    let detail = if extended > 0 {
+        format!("{no_fee} {} · {extended} {}", trs("no-fee"), trs("extended")) // i18n-ok: formatted with trs labels
+    } else {
+        format!("{no_fee} {}", trs("no-fee")) // i18n-ok: formatted with trs label
+    };
+    Some(("ok", format!("✓ {total} {} ({detail})", trs("BOM lines in fab stock")))) // i18n-ok: formatted with trs label
+}
+
+pub fn view(cx: &mut Context<Backplane>, light: bool, order: &Value, bom: &Value, notes: &Notes) -> Option<AnyElement> {
     let card = parse(order)?;
     let c = |n: &str| theme::color(light, n);
     let steps = div().flex().flex_wrap().gap_1().items_center().children(card.steps.iter().enumerate().map(|(i, (label, mark))| {
@@ -39,10 +140,31 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, order: &Value) -> Option<A
         div().flex().gap_1().items_center().text_size(crate::scale::tpx(11.)).text_color(fg).when(bold, |d| d.font_weight(FontWeight::BOLD))
             .when(i > 0, |d| d.child(div().text_color(c("faint")).child("›"))).child(t).into_any_element()
     }).collect::<Vec<_>>());
+    let mut head = div().flex().items_center().justify_between().gap_2()
+        .child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(13.)).child(if card.name.is_empty() { trs("Order") } else { tf("gpui.order.named", &[("name", card.name.as_str().into())]) }));
+    if card.cancellable || card.dismissable {
+        let lbl = if card.cancellable { trs("Cancel") } else { trs("Dismiss") };
+        /* i18n-ok: a ui: id is what drivers press */ head = head.child(crate::ui::with_rect(div().id("order-cancel"), || "ui:Cancel order".to_string())
+            .px_2().py(px(2.)).text_size(crate::scale::tpx(11.)).text_color(c("dim")).bg(c("raise")).border_1().border_color(c("line"))
+            .cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text")).border_color(c("danger")))
+            .child(lbl)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let r = cancel_request(&this.selected);
+                let _ = this.tx.try_send(crate::hub::Command::Ask("order.cancel".into(), r, CANCEL_TAG));
+                cx.notify();
+            })));
+    }
     let mut col = div().id("order-card").flex().flex_col().gap_2().p_3().bg(c("panel")).border_1().border_color(c("line"))
-        .child(div().flex().items_center().gap_2().child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(13.)).child(if card.name.is_empty() { trs("Order") } else { tf("gpui.order.named", &[("name", card.name.as_str().into())]) })))
+        .child(head)
         .child(steps)
         .child(div().text_size(crate::scale::tpx(12.)).text_color(if card.waiting { c("dim") } else { c("text") }).child(trs(&card.line)));
+    if let Some((tone, text)) = bom_readiness_banner(bom) {
+        let show_btn = matches!(tone, "bad" | "warn");
+        col = col.child(div().flex().items_center().gap_2().px_2().py_1().border_l_2().border_color(c(tone)).bg(c("raise")).text_size(crate::scale::tpx(11.))
+            .child(div().flex_1().min_w_0().text_color(c(tone)).child(text))
+            .when(show_btn, |d| d.child(div().id("order-review-bom").flex_shrink_0().px_2().py(px(1.)).border_1().border_color(c("line")).bg(c("panel")).text_color(c("text")).cursor_pointer().hover(|s| s.bg(c("bg")))
+                .child(trs("Review BOM")).on_click(cx.listener(|this, _, _, cx| crate::screens::mgmt::open_bom_issues(this, cx))))));
+    }
     if !card.total.is_empty() {
         col = col.child(div().flex().flex_col().gap_1().child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(14.)).child(card.total.clone()))
             .children((!card.customs.is_empty()).then(|| div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs(&card.customs)))));
@@ -54,12 +176,20 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, order: &Value) -> Option<A
         col = col.child(div().px_2().py_1().border_l_2().border_color(c("warn")).bg(c("raise")).text_size(crate::scale::tpx(11.)).text_color(c("warn"))
             .child(tf("order.estimate.warnings", &[("warnings", card.estimate_warnings.as_str().into())])));
     }
+    if let Some(s) = specs_view(light, &card.specs) { col = col.child(s); }
     if payable(&card) {
         let link = card.pay.clone();
         let label = if card.label.is_empty() { trs("Buy now") } else { trs(&card.label) };
-        /* i18n-ok: a ui: id is what drivers press */ col = col.child(div().flex().child(crate::ui::with_rect(div().id("order-pay"), || "ui:Buy now".to_string()).px_3().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer()
-            .bg(c("accent")).text_color(c("on-accent")).border_1().border_color(c("accent")).child(label)
-            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&link)))));
+        if let Some(input) = notes.input.clone() {
+            col = col.child(div().flex().flex_col().gap_1().child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(tf("gpui.order.notes", &[])))
+                .child(div().id("order-notes").w_full().px_2().py_1().border_1().border_color(c("line")).bg(c("view")).child(input)));
+        }
+        if !notes.error.is_empty() { col = col.child(div().text_size(crate::scale::tpx(11.)).text_color(c("bad")).child(trs(&notes.error))); }
+        let busy = notes.busy;
+        /* i18n-ok: a ui: id is what drivers press */ col = col.child(div().flex().items_center().gap_2().child(crate::ui::with_rect(div().id("order-pay"), || "ui:Buy now".to_string()).px_3().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer()
+            .bg(c("accent")).text_color(c("on-accent")).border_1().border_color(c("accent")).when(busy, |d| d.opacity(0.6)).child(label)
+            .on_click(cx.listener(move |this, _, _, cx| pay(this, &link, cx))))
+            .when(busy, |d| d.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(tf("gpui.order.notes.sending", &[])))));
     }
     if card.requote {
         /* i18n-ok: a ui: id is what drivers press */ col = col.child(div().flex().child(crate::ui::with_rect(div().id("order-requote"), || "ui:Re-quote".to_string()).px_3().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer()
@@ -80,6 +210,16 @@ mod tests {
         assert!(!parse(&serde_json::json!({"name":"b"})).unwrap().requote);
     }
     #[test] fn a_thread_without_an_order_has_no_card() { assert_eq!(parse(&Value::Null), None); }
+    #[test] fn the_specs_are_the_hubs_and_notes_go_only_when_written() {
+        let v = serde_json::json!({"name":"b","steps":[],"line":"x","pay":"https://s/q/q_1?t=x","label":"Buy now","specs":[{"name":"Main board","rows":[{"label":"Surface finish","value":"Lead-free HASL"},{"label":"Quantity","value":"5"}]}]});
+        let c = parse(&v).unwrap(); assert_eq!(c.specs, vec![("Main board".to_string(), vec![("Surface finish".to_string(), "Lead-free HASL".to_string()), ("Quantity".to_string(), "5".to_string())])]);
+        assert!(parse(&serde_json::json!({"name":"b"})).unwrap().specs.is_empty());
+        assert!(is_card_pay(&v, "https://s/q/q_1?t=x") && !is_card_pay(&v, "https://elsewhere") && !is_card_pay(&Value::Null, "https://s/q/q_1?t=x"), "the message's Buy now is the card's");
+        assert_eq!(pay_request("hub|t_9", "  \n "), None, "no notes: the link opens at once");
+        assert_eq!(pay_request("hub|t_9", " lead-free only \n"), Some(Ok(serde_json::json!({"thread":"t_9","notes":"lead-free only"}))));
+        assert_eq!(pay_request("t", &"x".repeat(NOTES_MAX)).map(|r| r.is_ok()), Some(true)); assert_eq!(pay_request("t", &"é".repeat(NOTES_MAX + 1)), Some(Err(())));
+        assert_ne!(NOTES_TAG, REQUOTE_TAG); assert_ne!(NOTES_TAG, CANCEL_TAG);
+    }
     #[test] fn the_card_is_the_hubs() {
         let v: Value = serde_json::from_str(r#"{"name":"Main board","steps":[{"label":"Details","mark":"done"},{"label":"Quote","mark":"on"},{"label":"Pay","mark":""}],
             "line":"Quoted. Buy now to place the order.","waiting":false,"total":"$27.20","customs":"Includes import VAT and duties: nothing to pay on delivery.","pay":"http://127.0.0.1:3871/q/q_1?t=x","label":"Buy now · $27.20"}"#).unwrap();
@@ -91,5 +231,24 @@ mod tests {
         assert_eq!(c_extra.lead_days, 9); assert_eq!(c_extra.estimate_warnings, "thin board");
         let mut v2 = v.clone(); v2["pay"] = "".into(); assert!(!payable(&parse(&v2).unwrap()), "no link, no button");
         v2["pay"] = "javascript:alert(1)".into(); assert!(!payable(&parse(&v2).unwrap()), "only http(s) opens");
+    }
+    #[test] fn cancel_and_dismiss_flags_parse_and_build_cancel_request() {
+        let c = parse(&serde_json::json!({"name":"Main","cancellable":true,"dismissable":false})).unwrap();
+        assert!(c.cancellable && !c.dismissable);
+        let d = parse(&serde_json::json!({"name":"Main","cancellable":false,"dismissable":true})).unwrap();
+        assert!(!d.cancellable && d.dismissable);
+        assert_eq!(cancel_request("hub|t_42"), serde_json::json!({"thread": "t_42"}));
+        assert_eq!(cancel_request("t_42"), serde_json::json!({"thread": "t_42"}));
+    }
+    #[test] fn bom_readiness_banner_surfaces_stock_blockers_before_checkout() {
+        assert_eq!(bom_readiness_banner(&Value::Null), None);
+        let bad = serde_json::json!({"readiness": {"total": 10, "out": 2, "low": 1, "unknown": 1, "unassigned": 1, "extended": 3, "basic": 5, "preferred": 0}});
+        let (tone, text) = bom_readiness_banner(&bad).unwrap();
+        assert_eq!(tone, "bad");
+        assert!(text.contains("2 ") && text.contains("out of stock") && text.contains("missing part number"));
+        let ok = serde_json::json!({"readiness": {"total": 12, "in_stock": 12, "out": 0, "low": 0, "unknown": 0, "unassigned": 0, "checking": 0, "basic": 8, "preferred": 2, "extended": 2}});
+        let (tone_ok, text_ok) = bom_readiness_banner(&ok).unwrap();
+        assert_eq!(tone_ok, "ok");
+        assert!(text_ok.contains("12") && text_ok.contains("10 "));
     }
 }

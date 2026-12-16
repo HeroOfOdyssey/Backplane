@@ -15,14 +15,12 @@ pub struct Package { pub platform: &'static str, pub version: &'static str, pub 
     pub caps: &'static [&'static str],
     /// The oldest OS it starts on where the pin says it (a feed pin's `min_os`); empty: the platform's (`os_floor`).
     pub min_os: &'static [u32] }
-/// Linux: bp.12.4 (bp.12.1's DRC zone guard, `drc-zone-guard`; bp.12.2's plan view keys, `plan-keys`; opening a board changes nothing in it
-/// and an unchanged file saves nothing, `no-load-migration`, bp.12.3; an open Symbol Editor no longer refuses other documents' saves,
-/// bp.12.4, no capability). Windows: bp.10 until its fixes ship. Apple Silicon: bp.12.5, the bp.12.4 code with the macOS build, its
-/// launchers (bin/kicad, bin/pcbnew, bin/eeschema) and manifest minOs 15.0 (`os_floor`); bp.13 brings KiCad in the pane there. Each pin is
-/// its one line; the tests read them. A newer pin published in the signed feed (`pins.rs`, docs/kicad-pins.md) replaces one at run time.
-pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.13.6.tar.gz", sha256: "c47bf61b8330c7e2a3fa9e9fb7f2e79228373185026c74df763d6973de06d012", format: "tar.gz", cli: "bin/kicad-cli", size: 1033259702, caps: &[], min_os: &[] };
-pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.13.6.tar.gz", sha256: "bf8ac75a6e009dbe9941397ab3188901c25b2f3c1e123f128ce1f381f3723808", format: "tar.gz", cli: "bin/kicad-cli", size: 1118273079, caps: &[], min_os: &[] };
-pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.13.6.zip", sha256: "77001973b594d956005b0d6be1903cc88179d706c62777dca87b46f35e2ab8ab", format: "zip", cli: "bin/kicad-cli.exe", size: 876225118, caps: &[], min_os: &[] };
+// Keep a compatible Apple silicon runtime for Macs below the current build's deployment target.
+const MAC_15: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.13.6.tar.gz", sha256: "bf8ac75a6e009dbe9941397ab3188901c25b2f3c1e123f128ce1f381f3723808", format: "tar.gz", cli: "bin/kicad-cli", size: 1118273079, caps: &[], min_os: &[15, 0] };
+// scripts/kicad-pin.py updates one line per platform. The signed feed can supply a newer compatible pin.
+pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.17.2", release: "backplane-kicad-v10.99.0-bp.17.2", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.17.2.tar.gz", sha256: "bb75f31d981e266e2417dd1a393371283a9b84fe3811aa923a1f68d296598f9a", format: "tar.gz", cli: "bin/kicad-cli", size: 1034945153, caps: &[], min_os: &[] };
+pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.17.2", release: "backplane-kicad-v10.99.0-bp.17.2", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.17.2.tar.gz", sha256: "f71d503e228b717804f9c8e7f452a1476961b81e57576127bfb0d0a6f9826c78", format: "tar.gz", cli: "bin/kicad-cli", size: 1118232663, caps: &[], min_os: &[26, 0] };
+pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.17.2", release: "backplane-kicad-v10.99.0-bp.17.2", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.17.2.zip", sha256: "3f78fa0bc6f9c514f6bcc4c2f6b3b5afaf24eb6e11c45fb7e90bea5231650662", format: "zip", cli: "bin/kicad-cli.exe", size: 876721711, caps: &[], min_os: &[] };
 /// A package's download in words: "about 1.1 GB", "about 980 MB"; "about 1 GB" while its size is not known (a placeholder pin).
 pub fn size_words(p: &Package) -> String {
     let mb = p.size >> 20;
@@ -33,10 +31,19 @@ pub const FROM: &str = "github.com/BackplaneWorks/Backplane_KiCad";
 
 /// Install.pick: the package for an OS and architecture (Rust's names or uname's), None where none is published.
 pub fn pick(os: &str, arch: &str) -> Option<&'static Package> {
+    pick_on(os, arch, &os_version())
+}
+fn pick_on(os: &str, arch: &str, have: &str) -> Option<&'static Package> {
     let os = os.to_lowercase(); let arch = arch.to_lowercase();
     let os = if ["cygwin_nt-", "mingw64_nt-", "msys_nt-"].iter().any(|p| os.starts_with(p)) || os == "windows_nt" || os == "win32" { "windows".to_string() } else if os == "macos" { "darwin".into() } else { os };
     let arch = match arch.as_str() { "amd64" | "x64" => "x86_64", "aarch64" => "arm64", a => a };
-    match (os.as_str(), arch) { ("linux", "x86_64") => Some(&LINUX), ("darwin", "arm64") => Some(&MAC), ("windows", "x86_64") => Some(&WINDOWS), _ => None }
+    match (os.as_str(), arch) {
+        ("linux", "x86_64") => Some(&LINUX),
+        ("darwin", "arm64") if too_old(&MAC, have).is_some() => Some(&MAC_15),
+        ("darwin", "arm64") => Some(&MAC),
+        ("windows", "x86_64") => Some(&WINDOWS),
+        _ => None,
+    }
 }
 /// This hub's package (the hub's own OS, never a connecting client's); None where none is published or this OS is older than the package's
 /// floor (`too_old`): a runtime that would not start is never installed.
@@ -44,9 +51,7 @@ pub fn pick(os: &str, arch: &str) -> Option<&'static Package> {
 pub fn package() -> Option<&'static Package> { here().filter(|p| too_old(p, &os_version()).is_none()) }
 /// This hub's pin, whatever its OS version: the feed's newer one, else the compiled one.
 pub fn here() -> Option<&'static Package> { pick(std::env::consts::OS, std::env::consts::ARCH).map(|c| super::pins::taken(c).unwrap_or(c)) }
-/// The oldest OS version a package's programs start on, where it is above what Backplane itself runs on: the macOS runtime is built on
-/// macos-15 and its kicad and bundled dylibs say minos 15.0 (lane M, Nov 15; bp.6 was built the same way; bp.12.5's manifest says minOs 15.0), while the client runs on 12.
-/// A feed pin may raise it (`min_os`).
+/// Older Mac pins without an explicit deployment target require macOS 15.
 pub fn os_floor(p: &Package) -> Option<(&'static str, &'static [u32])> {
     match p.platform { "darwin-arm64" => Some(("macOS", if p.min_os.is_empty() { &[15, 0] } else { p.min_os })), _ => None }
 }
@@ -587,6 +592,12 @@ pub async fn fetch(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; if std::fs::metadata(&cli).map_or(0, |m| m.permissions().mode()) & 0o111 == 0 { return Err("KiCad launcher is not executable".into()) } }
     }
     manifest_ok(&std::fs::read_to_string(runtime.join("manifest.json")).unwrap_or_default(), p)?;
+    if !crate::update::bundles::visible(&dir) {
+        say(step, "Testing the new KiCad CLI".into());
+        let ok = tokio::task::spawn_blocking(move || super::ipc::cli_version_output_path(&cli)
+            .is_some_and(|out| out.status.success() && !out.stdout.is_empty())).await.map_err(|e| e.to_string())?;
+        if !ok { return Err("KiCad failed its startup check. Keeping the previous version".into()) }
+    }
     if dir.exists() || dir.symlink_metadata().is_ok() { return Err("Runtime destination appeared; existing installation preserved".into()) }
     std::fs::rename(&runtime, &dir).map_err(|e| format!("Could not move KiCad into {}: {e}", dir.display()))?;
     let _ = std::fs::remove_file(&pkg); if let Some(d) = pkg.parent() { let _ = std::fs::remove_dir(d); }
@@ -777,7 +788,7 @@ pub async fn run(standin: Option<&Path>, parent: &Path, p: &Package, log: &Path,
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// What Settings > CAD's row says: `{"state":"running"|"failed"|"done","version","note"}` in info `kicad.install`.
+/// What Settings > CAD's row says: `{"state":"running"|"failed"|"done"|"updated","version","note"}` in info `kicad.install`.
 /// An info key is not in the log, so open views are told to ask again (`bump_views`): the row moves with each step.
 async fn say(hub: &Arc<Hub>, state: &str, version: &str, note: &str) { say_bytes(hub, state, version, note, None).await }
 /// The same with the download's progress: `done`, `total` (bytes; 0 not known), `rate` (bytes a second), `eta` (seconds; 0 not known).
@@ -793,14 +804,37 @@ pub fn partial_bytes(home: &Path, p: &Package) -> u64 { std::fs::metadata(partia
 
 /// `kicad.install {consent}`: refused, or started (the reply says so; the info key says the rest).
 pub async fn install(hub: &Arc<Hub>, consent: bool) -> Result<String, String> {
+    start_install(hub, consent, false).await
+}
+
+fn managed_upgrade(places: &super::ipc::Places, env: &super::ipc::Env, p: &Package) -> bool {
+    if places.setting.as_deref().is_some_and(|s| !s.is_empty()) || places.env_cli.is_some()
+        || !older(&env.version, p) { return false }
+    let legacy = Path::new(&places.data).join("backplane/kicad");
+    [legacy, places.install.clone(), places.hub_home.join("kicad")].iter()
+        .any(|base| base.join(&env.version).join(p.cli) == Path::new(&env.cli))
+}
+
+pub(crate) async fn upgrade(hub: &Arc<Hub>) {
+    if running() { return }
+    if let Err(why) = start_install(hub, true, true).await {
+        if !running() { say(hub, "failed", package().map_or("", |p| p.version), &why).await; }
+    }
+}
+
+async fn start_install(hub: &Arc<Hub>, consent: bool, automatic: bool) -> Result<String, String> {
     if crate::copy::on() { return Err("a copy of the log installs nothing".into()) }
-    let env = super::ipc::runtime(hub).await;
-    if let Some(why) = refusal(&env.cli, &env.status, &env.version, consent, RUNNING.load(Ordering::SeqCst), package()) { return Err(why) }
-    let p = package().expect("refusal checks the package");
+    let places = super::ipc::places(&hub.cfg.home, hub.setting("kicad.path").await);
+    let env = super::ipc::pick(super::ipc::candidates(&places));
+    let pkg = package();
+    if automatic && !pkg.is_some_and(|p| managed_upgrade(&places, &env, p)) { return Ok(String::new()) }
+    if let Some(why) = refusal(&env.cli, &env.status, &env.version, consent, running(), pkg) { return Err(why) }
+    let p = pkg.expect("refusal checks the package");
     let parent = parent(&hub.cfg.home);
     // enough space for it, before anything downloads (what an earlier try left counts: the download continues it)
     let folder = folder_words(&parent, std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).as_deref(), cfg!(windows));
     if let Some(why) = space_refusal(need_bytes(p, partial_bytes(&hub.cfg.home, p)), free_bytes(&parent), &folder) { eprintln!("kicad: install refused: {why}"); return Err(why) }
+    let hold = automatic.then(|| crate::update::bundles::Hold::new(parent.join(p.version))).transpose()?;
     if RUNNING.swap(true, Ordering::SeqCst) { return Err("KiCad is being installed already".into()) }
     // a stand-in installer (tests and rigs): the same arguments, so no real KiCad is downloaded or touched
     let standin = std::env::var_os("BACKPLANE_KICAD_INSTALLER").filter(|s| !s.is_empty()).map(PathBuf::from);
@@ -825,6 +859,16 @@ pub async fn install(hub: &Arc<Hub>, consent: bool) -> Result<String, String> {
         let r = run(standin.as_deref(), &parent, p, &parent.join(".install.log"), |l| { let _ = tx.send(Ok(l)); }, |b| { let _ = tx2.send(Err(b)); }).await;
         drop(tx2);
         drop(tx); let seen = relay.await.unwrap_or_default();
+        if r.is_ok() {
+            if let Some(gate) = &hold {
+                let busy = async || super::ipc::busy().await || super::embed::any_session_live();
+                if busy().await {
+                    say(&h, "running", p.version, "Verified. Waiting for KiCad sessions to close or Backplane to restart").await;
+                    gate.wait(busy).await;
+                }
+            }
+        }
+        drop(hold);
         RUNNING.store(false, Ordering::SeqCst);
         // Settings > CAD names the new KiCad (and its Install row goes) before the install says it is done: whoever reads "done" reads the new status with it
         super::ipc::publish_cad(&h).await;
@@ -835,7 +879,9 @@ pub async fn install(hub: &Arc<Hub>, consent: bool) -> Result<String, String> {
             Ok(dir) => {
                 super::ae_theme::sync_for_runtime(p.version, "dark");
                 eprintln!("kicad: installed Backplane KiCad {} in {dir}", p.version);
-                say(&h, "done", p.version, &format!("Installed Backplane KiCad {} in {dir}", p.version)).await
+                // "done" instructs desktop clients to reopen the active pane.
+                // Background upgrades only change subsequent launches.
+                say(&h, if automatic { "updated" } else { "done" }, p.version, &format!("Installed Backplane KiCad {} in {dir}", p.version)).await
             }
             // a stopped download is not a failure for good: its own words, and its bytes (the bar stays where it got to)
             Err(why) if why.starts_with("The download stopped") => { eprintln!("kicad: download stopped: {why}"); say_bytes(&h, "failed", p.version, why, Some(Bytes { rate: 0, eta: 0, ..seen })).await }
@@ -892,16 +938,20 @@ mod tests {
     }
     #[test] fn the_catalog_is_0_14s_by_the_hubs_own_os_and_arch() {
         assert_eq!(pick("linux", "x86_64"), Some(&LINUX)); assert_eq!(pick("Linux", "amd64"), Some(&LINUX));
-        assert_eq!(pick("macos", "aarch64"), Some(&MAC)); assert_eq!(pick("Darwin", "arm64"), Some(&MAC));
+        assert_eq!(pick_on("macos", "aarch64", "26.0"), Some(&MAC)); assert_eq!(pick_on("Darwin", "arm64", "26.1"), Some(&MAC));
         assert_eq!(pick("windows", "x86_64"), Some(&WINDOWS)); assert_eq!(pick("MINGW64_NT-10.0", "x86_64"), Some(&WINDOWS));
         assert_eq!(pick("linux", "aarch64"), None); assert_eq!(pick("macos", "x86_64"), None);
-        for p in [&LINUX, &MAC, &WINDOWS] { assert_eq!(p.release, format!("backplane-kicad-v{}", p.version)); assert_eq!(p.asset, format!("backplane-kicad-{}-{}.{}", p.platform, p.version, p.format)); assert_eq!(p.sha256.len(), 64) }
+        for p in [&LINUX, &MAC, &MAC_15, &WINDOWS] { assert_eq!(p.release, format!("backplane-kicad-v{}", p.version)); assert_eq!(p.asset, format!("backplane-kicad-{}-{}.{}", p.platform, p.version, p.format)); assert_eq!(p.sha256.len(), 64) }
     }
 
     #[test] fn a_mac_older_than_the_runtimes_floor_is_refused_with_its_reason() {
-        let why = too_old(&MAC, "14.7.2").expect("macOS 14 is under the runtime's minos 15.0");
+        let mac = |os| pick_on("macos", "aarch64", os).unwrap();
+        assert_eq!(mac("15.7"), &MAC_15);
+        assert_eq!(mac("26"), &MAC);
+        assert!(too_old(&MAC, "15.7").is_some());
+        let why = too_old(mac("14.7.2"), "14.7.2").expect("macOS 14 is under the runtime's minos 15.0");
         assert_eq!(why, "Backplane KiCad needs macOS 15 or later; this computer has macOS 14.7.2");
-        for ok in ["15.0", "15", "15.1", "26.0.1"] { assert_eq!(too_old(&MAC, ok), None, "{ok}"); }
+        for ok in ["15.0", "15", "15.1", "26.0.1"] { assert_eq!(too_old(mac(ok), ok), None, "{ok}"); }
         // an unreadable version is never a reason to refuse; Linux and Windows packages have no floor here
         for unknown in ["", "fifteen", "15.x"] { assert_eq!(too_old(&MAC, unknown), None, "{unknown:?}"); }
         assert_eq!(too_old(&LINUX, "1.0"), None); assert_eq!(too_old(&WINDOWS, "6.1"), None);
@@ -1021,6 +1071,32 @@ cp \"$f\" \"$out\"
         let mut steps = vec![];
         let got = rt().block_on(fetch(&t, "https://x/r/", &r.join("home/kicad"), p, &r.join("log"), &mut |l| steps.push(l), &mut |_| {}));
         (got, steps)
+    }
+    #[cfg(unix)] #[test] fn automatic_upgrade_uses_only_managed_same_line_and_holds_discovery() {
+        use crate::files::kicad::ipc::{Places, pick, candidates};
+        let r = tmp("auto"); let (p, bin) = fixture_v(&r, false, "0.0.1-bp.10");
+        let parent = r.join("home/kicad");
+        let old = parent.join("0.0.1-bp.9");
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        exe(&old.join(p.cli), "#!/bin/sh\necho old\n");
+        std::fs::write(old.join("manifest.json"), r#"{"version":"0.0.1-bp.9"}"#).unwrap();
+        let places = Places { install: parent.clone(), hub_home: r.join("home"), data: r.to_string(), ..Default::default() };
+        let current = || pick(candidates(&places));
+        let env = current();
+        assert!(managed_upgrade(&places, &env, &p));
+        assert!(!managed_upgrade(&Places { setting: Some(env.cli.clone()), ..places.clone() }, &env, &p));
+        assert!(!managed_upgrade(&Places { env_cli: Some(env.cli.clone().into()), ..places.clone() }, &env, &p));
+        assert!(!managed_upgrade(&places, &super::super::ipc::Env { cli: "/usr/bin/kicad-cli".into(), ..env.clone() }, &p));
+        assert!(!managed_upgrade(&places, &env, &LINUX));
+        let gate = crate::update::bundles::Hold::new(parent.join(p.version)).unwrap();
+        let (result, steps) = fetch_run(&r, &p, &sysdirs(&bin));
+        result.unwrap();
+        assert!(steps.iter().any(|s| s.contains("Testing")));
+        assert_eq!(current().cli, env.cli);
+        drop(gate);
+        assert_eq!(current().version, p.version);
+        assert!(!managed_upgrade(&places, &current(), &p));
+        assert!(old.join(p.cli).is_file());
     }
     #[cfg(unix)] #[test] fn the_rust_fetch_installs_a_checked_package_and_says_each_step() {
         let r = tmp("rf-ok"); let (p, bin) = fixture(&r, false);
@@ -1274,7 +1350,7 @@ cp \"$f\" \"$out\"
         }
         for bad in ["r\\..\\x", "C:/r/x", "r/x:stream"] { assert!(members_ok(&format!("r/\n{bad}\n"), "r", true).unwrap_err().starts_with("Unsafe"), "{bad}"); }
         assert!(members_ok("", "r", false).is_err());
-        for p in [&LINUX, &MAC, &WINDOWS] { assert_eq!(check_package(p), Ok(()), "{}", p.version) }
+        for p in [&LINUX, &MAC, &MAC_15, &WINDOWS] { assert_eq!(check_package(p), Ok(()), "{}", p.version) }
     }
     #[cfg(unix)] #[test] fn a_link_out_of_the_runtime_is_refused() {
         let r = tmp("rf-link"); let rt_ = r.join("u/root"); std::fs::create_dir_all(rt_.join("lib")).unwrap();

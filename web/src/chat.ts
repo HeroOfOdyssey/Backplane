@@ -66,6 +66,7 @@ export interface EntryAttachment {
   previewUrl?: string;
 }
 import { attachedFileUrl, isVideoAttachment } from "./video-attach";
+import { mediaCard, mediaKindOf, ownLineMediaCards } from "./inline-media";
 
 export interface EntryAttachedFile {
   name: string;
@@ -159,6 +160,12 @@ export interface EntryItem {
   attachments?: EntryAttachment[];
   attached?: EntryAttachedFile[];
   files?: MarkdownFileLink[];
+  /** Inline terminal card fields (`kind === "term"`). */
+  key?: string;
+  title?: string;
+  cols?: number;
+  rows?: number;
+  state?: string;
 }
 export interface ReviewBar { on?: boolean; text?: string; button?: string; }
 export interface UnansweredNotice {
@@ -199,6 +206,12 @@ export interface ChatCallbacks {
   onAckPush?: (id: string, acked: boolean) => void;
   onAckAllPush?: (threadId: string) => void;
   onLoadImage: (entryId: string, path: string) => Promise<{ url?: string; mime?: string; data?: string } | null>;
+  /** Hub client for live inline terminal cards (`kind === "term"`). */
+  hub?: import("./ws").HubClient;
+  /** Open the right-side Terminal viewer (already targeted by `bp-term-focus-key`). */
+  onOpenSideTerminal?: (key: string, title: string) => void;
+  /** Return keyboard focus to the composer (e.g. Shift+Esc from an inline terminal). */
+  onFocusComposer?: () => void;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -262,23 +275,33 @@ export function formatFoldDetail(text: string, maxChars = FOLD_DETAIL_MAX): stri
 
 /** Format the fold drawer header label (matching present/thread.rs `label`: tool calls, design changes, steers). */
 export function formatFoldLabel(run: EntryItem[]): string {
-  let calls = 0;
-  let steps = 0;
-  let steers = 0;
-  const kinds: string[] = [];
-  for (const e of run) {
-    if (isSteerEntry(e)) {
-      steers += 1;
-    } else if (e.kind === "step") {
-      steps += 1;
-    } else {
-      calls += 1;
-      const nm = (e.tool?.name || e.label || "").trim();
-      if (nm && !kinds.includes(nm) && kinds.length < 3) {
-        kinds.push(nm);
-      }
-    }
+  return foldLabel(summarizeFold(run));
+}
+
+interface FoldSummary {
+  calls: number;
+  steps: number;
+  steers: number;
+  kinds: string[];
+}
+
+function addToFold(summary: FoldSummary, e: EntryItem): void {
+  if (isSteerEntry(e)) summary.steers++;
+  else if (e.kind === "step") summary.steps++;
+  else {
+    summary.calls++;
+    const name = (e.tool?.name || e.label || "").trim();
+    if (name && summary.kinds.length < 3 && !summary.kinds.includes(name)) summary.kinds.push(name);
   }
+}
+
+function summarizeFold(run: EntryItem[]): FoldSummary {
+  const summary: FoldSummary = { calls: 0, steps: 0, steers: 0, kinds: [] };
+  for (const e of run) addToFold(summary, e);
+  return summary;
+}
+
+function foldLabel({ calls, steps, steers, kinds }: FoldSummary): string {
   const parts: string[] = [];
   if (calls > 0) {
     parts.push(`${calls} ${calls === 1 ? "tool call" : "tool calls"}`);
@@ -349,8 +372,9 @@ function attachTimelineCopyHandler(scrollEl: HTMLElement): void {
   });
 }
 
-function isHiddenSystemNote(e: EntryItem): boolean {
-  if (e.agentOnly) return true;
+function isHiddenEntry(e: EntryItem): boolean {
+  // Older hubs may include a provisional assistant entry on open or subscribe.
+  if (e.agentOnly || (e.kind === "assistant" && e.live)) return true;
   // Match desktop GPUI: routine git snapshot/repo-init notes are not drawn in the chat timeline.
   if (e.kind === "note") {
     const txt = (e.text || "").trim();
@@ -501,13 +525,13 @@ export function computeVirtualWindow(
 }
 
 type DisplayRow =
-  | { kind: "fold"; key: string; firstId: string; run: EntryItem[] }
+  | { kind: "fold"; key: string; firstId: string; run: EntryItem[]; summary: FoldSummary; revision: number }
   | { kind: "entry"; key: string; entry: EntryItem; prevUserAt?: number };
 
 interface CachedRow {
   fp: string;
   el: HTMLElement;
-  liveBody?: HTMLElement;
+  dispose?: () => void;
 }
 
 function fnv1a32(s: string): number {
@@ -563,14 +587,14 @@ export class ChatView {
   private thread: ThreadItem | null = null;
   private entries: EntryItem[] = [];
   private displayRows: DisplayRow[] = [];
+  private entryIndices = new Map<string, number>();
+  private displayCount = 0;
+  private foldRevision = 0;
   private rowHeights = new Map<string, number>();
   private rowCache = new Map<string, CachedRow>();
   private lastWindow: VirtualWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
   private scrollRafId = 0;
-  private liveRafId = 0;
   private slowOlderTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingLiveIds = new Set<string>();
-  private pendingLiveScrollBottom = false;
   private hasMore = false;
   private loadingOlder = false;
   private olderSlowVisible = false;
@@ -580,7 +604,6 @@ export class ChatView {
   private unanswered: UnansweredNotice | null = null;
   private noProvider: NoProviderNotice | null = null;
   private btwNote: { q: string; a: string } | null = null;
-  private liveNodes = new Map<string, HTMLElement>();
   private imageCache = new Map<string, string>();
   private pinnedToBottom = true;
   private openFolds = new Set<string>();
@@ -758,20 +781,16 @@ export class ChatView {
       cancelAnimationFrame(this.scrollRafId);
     }
     this.scrollRafId = 0;
-    if (this.liveRafId && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.liveRafId);
-    }
-    this.liveRafId = 0;
     this.clearSlowOlderTimer();
     this.olderSlowVisible = false;
     this.olderError = "";
     this.prefetchChainCount = 0;
-    this.pendingLiveIds.clear();
-    this.pendingLiveScrollBottom = false;
     this.displayRows = [];
+    this.entryIndices.clear();
+    this.displayCount = 0;
     this.rowHeights.clear();
+    for (const c of this.rowCache.values()) c.dispose?.();
     this.rowCache.clear();
-    this.liveNodes.clear();
     this.lastWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
   }
 
@@ -808,7 +827,7 @@ export class ChatView {
       this.olderStatusEl.append(lbl);
       return;
     }
-    if (!this.hasMore && this.entries.length >= 40) {
+    if (!this.hasMore && this.displayCount >= 40) {
       this.olderStatusEl.className = "bp-older-status is-start";
       this.olderStatusEl.setAttribute("data-boundary", "start");
       const lbl = document.createElement("span");
@@ -957,6 +976,7 @@ export class ChatView {
   /** Diagnostic stats for tests and performance benchmarks. */
   public getVirtualStats(): {
     totalEntries: number;
+    displayCount: number;
     totalRows: number;
     mountedRows: number;
     cacheSize: number;
@@ -968,6 +988,7 @@ export class ChatView {
       : 0;
     return {
       totalEntries: this.entries.length,
+      displayCount: this.displayCount,
       totalRows: this.displayRows.length,
       mountedRows: mounted,
       cacheSize: this.rowCache.size,
@@ -1049,8 +1070,8 @@ export class ChatView {
     this.latestBtn.textContent = `↓ ${t("web.chat.latest", "Latest")}`;
     this.renderOlderStatus();
     this.renderBanners();
+    for (const c of this.rowCache.values()) c.dispose?.();
     this.rowCache.clear();
-    this.liveNodes.clear();
     if (this.thread && this.entries.length > 0) {
       this.renderEntries(false);
     }
@@ -1077,7 +1098,7 @@ export class ChatView {
       this.planReviseDrafts.clear();
     }
     this.thread = thread;
-    this.entries = entries.filter((e) => !isHiddenSystemNote(e));
+    this.entries = entries.filter((e) => !isHiddenEntry(e));
     this.hasMore = hasMore;
     this.loadingOlder = false;
     this.review = review;
@@ -1123,7 +1144,7 @@ export class ChatView {
     const prevFirstKey = this.displayRows[0]?.key ?? "";
     const anchor = this.captureViewportAnchor();
     const seen = new Set(this.entries.map((e) => e.id));
-    const add = older.filter((e) => !isHiddenSystemNote(e) && !seen.has(e.id));
+    const add = older.filter((e) => !isHiddenEntry(e) && !seen.has(e.id));
     this.entries = [...add, ...this.entries];
     this.hasMore = hasMore;
 
@@ -1173,9 +1194,34 @@ export class ChatView {
   }
 
   public upsertEntry(entry: EntryItem): void {
-    if (isHiddenSystemNote(entry)) return;
+    if (isHiddenEntry(entry)) return;
+    let idx = this.entryIndices.get(entry.id) ?? -1;
+    // A closed tail drawer has a fixed single-line height. Append or patch it
+    // without reconciling the viewport, changing focus or measuring any rows.
+    const tail = this.displayRows[this.displayRows.length - 1];
+    if (tail?.kind === "fold" && isFoldableEntry(entry) && !entry.clientId &&
+        !this.openFolds.has(tail.firstId) && tail.run.at(-1) === this.entries.at(-1)) {
+      const offset = idx - (this.entries.length - tail.run.length);
+      if (idx === -1 || offset >= 0) {
+        if (idx === -1) {
+          this.entryIndices.set(entry.id, this.entries.length);
+          this.entries.push(entry);
+          tail.run.push(entry);
+          addToFold(tail.summary, entry);
+        } else {
+          const old = tail.run[offset];
+          this.entries[idx] = tail.run[offset] = entry;
+          if (old.kind !== entry.kind || old.label !== entry.label ||
+              old.tool?.name !== entry.tool?.name || isSteerEntry(old) !== isSteerEntry(entry)) {
+            tail.summary = summarizeFold(tail.run);
+          }
+        }
+        tail.revision = ++this.foldRevision;
+        if (this.rowCache.has(tail.key)) this.getOrBuildRow(tail);
+        return;
+      }
+    }
     const atBottom = this.isNearBottom() || (entry.kind === "user" && Boolean(entry.clientId));
-    let idx = this.entries.findIndex((e) => e.id === entry.id);
     if (idx < 0 && entry.clientId) {
       idx = this.entries.findIndex((e) => e.clientId && e.clientId === entry.clientId);
     }
@@ -1235,71 +1281,6 @@ export class ChatView {
       this.rowHeights.delete(entryId);
       this.renderEntries(false);
     }
-  }
-
-  public appendLiveText(entryId: string, append: string, at: number): void {
-    const atBottom = this.pinnedToBottom && this.isNearBottom();
-    let entry: EntryItem | undefined;
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      if (this.entries[i].id === entryId) { entry = this.entries[i]; break; }
-    }
-    if (!entry) {
-      entry = { id: entryId, kind: "assistant", text: append, at, live: true };
-      this.entries.push(entry);
-      this.renderEntries(atBottom);
-      return;
-    }
-    entry.text += append;
-    entry.live = true;
-    const node = this.liveNodes.get(entryId);
-    if (node) {
-      this.pendingLiveIds.add(entryId);
-      if (atBottom) this.pendingLiveScrollBottom = true;
-      if (typeof requestAnimationFrame === "function") {
-        if (!this.liveRafId) {
-          this.liveRafId = requestAnimationFrame(() => {
-            this.liveRafId = 0;
-            this.flushPendingLiveText();
-          });
-        }
-      } else {
-        this.flushPendingLiveText();
-      }
-    } else {
-      this.renderEntries(atBottom);
-    }
-  }
-
-  private flushPendingLiveText(): void {
-    if (this.pendingLiveIds.size === 0) return;
-    const ids = Array.from(this.pendingLiveIds);
-    const shouldScroll = this.pendingLiveScrollBottom && this.pinnedToBottom;
-    this.pendingLiveIds.clear();
-    this.pendingLiveScrollBottom = false;
-
-    for (const entryId of ids) {
-      let entry: EntryItem | undefined;
-      for (let i = this.entries.length - 1; i >= 0; i--) {
-        if (this.entries[i].id === entryId) { entry = this.entries[i]; break; }
-      }
-      const node = this.liveNodes.get(entryId);
-      if (!entry || !node) continue;
-      node.replaceChildren(
-        renderMarkdown(entry.text, {
-          onOpenLink: this.cb.onOpenLink,
-          files: entry.files,
-          allowRelativePaths: this.allowsRelativePaths(),
-        }),
-      );
-      const cached = this.rowCache.get(entryId);
-      if (cached) {
-        const row = this.displayRows.find((r) => r.key === entryId);
-        if (row) cached.fp = this.rowFingerprint(row);
-        if (cached.el.offsetHeight > 0) this.rowHeights.set(entryId, cached.el.offsetHeight);
-      }
-    }
-    if (shouldScroll && this.pinnedToBottom) this.scrollToBottom();
-    else this.updateLatestPill();
   }
 
   private isNearBottom(): boolean {
@@ -1544,7 +1525,7 @@ export class ChatView {
             ? t("web.chat.finished.dur", "Finished {time} · {dur}", { time: ts, dur })
             : t("web.chat.finished", "Finished {time}", { time: ts }))
         : "";
-      timeEl.textContent = entry.live ? t("web.chat.streaming", "Streaming…") : finished;
+      timeEl.textContent = finished;
       foot.append(timeEl, copyBtn, ...(replyable ? [replyBtn] : []), ...(delEl ? [delEl] : []));
     }
     return foot;
@@ -1567,18 +1548,28 @@ export class ChatView {
 
   private rebuildDisplayRows(): void {
     const rows: DisplayRow[] = [];
+    this.entryIndices.clear();
+    this.displayCount = 0;
     let lastUserAt = 0;
     for (let i = 0; i < this.entries.length; i++) {
       const entry = this.entries[i];
+      this.entryIndices.set(entry.id, i);
       if (entry.kind === "user" && entry.at) lastUserAt = entry.at;
 
       if (isFoldableEntry(entry)) {
         const run: EntryItem[] = [entry];
         while (i + 1 < this.entries.length && isFoldableEntry(this.entries[i + 1])) {
           run.push(this.entries[++i]);
+          this.entryIndices.set(this.entries[i].id, i);
         }
         const firstId = run[0]?.id || "fold";
-        rows.push({ kind: "fold", key: `fold:${firstId}`, firstId, run });
+        rows.push({ kind: "fold", key: `fold:${firstId}`, firstId, run, summary: summarizeFold(run), revision: ++this.foldRevision });
+        continue;
+      }
+
+      this.displayCount++;
+      if (entry.kind === "term" && entry.key) {
+        rows.push({ kind: "entry", key: entry.id, entry });
         continue;
       }
 
@@ -1600,7 +1591,7 @@ export class ChatView {
       const hasImages = Boolean(entry.images && entry.images.length > 0);
       const hasAtts = Boolean(entry.attachments && entry.attachments.length > 0);
       const hasAttached = Boolean(entry.attached && entry.attached.length > 0);
-      if (!hasBody && !hasImages && !hasAtts && !hasAttached && !entry.live) continue;
+      if (!hasBody && !hasImages && !hasAtts && !hasAttached) continue;
 
       rows.push({
         kind: "entry",
@@ -1622,15 +1613,7 @@ export class ChatView {
   private rowFingerprint(row: DisplayRow): string {
     if (row.kind === "fold") {
       const isOpen = this.openFolds.has(row.firstId);
-      const last = row.run[row.run.length - 1];
-      if (!isOpen) {
-        return `fold|0|${row.run.length}|${last?.id ?? ""}|${formatFoldLabel(row.run)}`;
-      }
-      let h = row.run.length;
-      for (const item of row.run) {
-        h = (Math.imul(h, 31) + fnv1a32(item.id) + (item.text?.length ?? 0)) >>> 0;
-      }
-      return `fold|1|${row.run.length}|${last?.id ?? ""}|${h.toString(36)}`;
+      return isOpen ? `open|${row.revision}` : `closed|${foldLabel(row.summary)}`;
     }
     const e = row.entry;
     const delState = this.deleteAsk.asking === e.id ? 1 : 0;
@@ -1674,20 +1657,24 @@ export class ChatView {
     }
 
     const built = row.kind === "fold"
-      ? { fp, el: this.renderFoldRun(row.run) }
+      ? { fp, el: this.renderFoldRun(row, existing?.el) }
       : this.buildEntryRow(row.entry, row.prevUserAt, fp);
 
+    if (existing) existing.dispose?.();
     this.rowCache.delete(row.key);
     this.rowCache.set(row.key, built);
     while (this.rowCache.size > ROW_CACHE_MAX) {
       const oldestKey = this.rowCache.keys().next().value;
       if (oldestKey === undefined || oldestKey === row.key) break;
+      this.rowCache.get(oldestKey)?.dispose?.();
       this.rowCache.delete(oldestKey);
     }
     return built;
   }
 
   private renderEntries(scrollToBottom: boolean): void {
+    if (this.thread && this.entries.length) this.rebuildDisplayRows();
+    else this.displayCount = 0;
     this.renderOlderStatus();
     if (!this.thread) {
       this.resetRowCaches();
@@ -1708,10 +1695,8 @@ export class ChatView {
       this.proposalModal.sync([]);
       return;
     }
-    this.rebuildDisplayRows();
     this.renderPushSummaryBar();
     if (this.displayRows.length === 0) {
-      this.liveNodes.clear();
       this.lastWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
       const empty = document.createElement("div");
       empty.className = "bp-empty-state";
@@ -1784,15 +1769,11 @@ export class ChatView {
     this.topSpacerEl.style.height = `${win.topPx}px`;
     this.bottomSpacerEl.style.height = `${win.bottomPx}px`;
 
-    this.liveNodes.clear();
     const desired: HTMLElement[] = [this.topSpacerEl];
     const mountedRows: Array<{ key: string; el: HTMLElement; idx: number }> = [];
     for (let i = win.start; i <= win.end; i++) {
       const row = this.displayRows[i];
       const cached = this.getOrBuildRow(row);
-      if (cached.liveBody && row.kind === "entry") {
-        this.liveNodes.set(row.entry.id, cached.liveBody);
-      }
       desired.push(cached.el);
       mountedRows.push({ key: row.key, el: cached.el, idx: i });
     }
@@ -1876,10 +1857,57 @@ export class ChatView {
     const row = document.createElement("article");
     const localState = entry.localState ?? (entry.id.startsWith("local-") ? "sending" : undefined);
     row.className = `bp-entry bp-entry-${entry.kind}`
-      + (entry.live ? " is-live" : "")
       + (localState === "failed" ? " is-failed" : "")
       + (localState === "queued" ? " is-queued" : "");
     row.setAttribute("data-entry-id", entry.id);
+
+    if (entry.kind === "term" && entry.key && this.cb.hub) {
+      const slot = document.createElement("div");
+      slot.className = "bp-inline-term-slot";
+      slot.setAttribute("data-testid", `term-slot-${entry.id}`);
+      slot.textContent = `Loading terminal ${entry.title || entry.key}…`;
+      row.appendChild(slot);
+
+      let disposed = false;
+      let handle: { destroy(): void } | null = null;
+      const hub = this.cb.hub;
+      const termUrl = "/assets/terminal.js";
+      void import(/* @vite-ignore */ termUrl).then(
+        (mod: {
+          mountInlineTerminalCard?: (
+            el: HTMLElement,
+            opts: import("./viewers/inline-terminal").InlineTerminalOptions
+          ) => { destroy(): void };
+        }) => {
+          if (disposed || !mod?.mountInlineTerminalCard) return;
+          handle = mod.mountInlineTerminalCard(slot, {
+            id: entry.id,
+            key: entry.key!,
+            title: entry.title || entry.label || entry.key!,
+            cols: entry.cols,
+            rows: entry.rows,
+            state: entry.state,
+            hub,
+            initialLight: document.documentElement.dataset.theme === "light",
+            onPopOut: (k, title) => this.cb.onOpenSideTerminal?.(k, title),
+            onReturnFocus: () => this.cb.onFocusComposer?.(),
+          });
+        },
+        () => {
+          if (!disposed) slot.textContent = "Terminal unavailable";
+        }
+      );
+
+      return {
+        fp,
+        el: row,
+        dispose: () => {
+          disposed = true;
+          handle?.destroy();
+          handle = null;
+        },
+      };
+    }
 
     if (entry.kind === "handoff" && entry.handoff) {
       const h = entry.handoff;
@@ -2219,8 +2247,7 @@ export class ChatView {
       row.appendChild(rq);
     }
 
-    let liveBody: HTMLElement | undefined;
-    if (hasBody || entry.live) {
+    if (hasBody) {
       const body = document.createElement("div");
       body.className = "bp-entry-body";
       if (entry.kind === "user") {
@@ -2232,28 +2259,22 @@ export class ChatView {
       } else {
         body.appendChild(renderMarkdown(entry.text || "", { onOpenLink: this.cb.onOpenLink, files: entry.files, allowRelativePaths: this.allowsRelativePaths() }));
       }
-      if (entry.live) liveBody = body;
       row.appendChild(body);
     }
 
+    const openPath = this.cb.onOpenLink ? (path: string) => this.cb.onOpenLink?.(path) : undefined;
     if (hasAtts && entry.attachments) {
       const atts = document.createElement("div");
       atts.className = "bp-entry-images";
       for (const a of entry.attachments) {
-        const isVid = isVideoAttachment(a.mime, a.name || a.path);
-        if (isVid && a.previewUrl) {
-          const vid = document.createElement("video");
-          vid.className = "bp-reply-video";
-          vid.controls = true;
-          vid.playsInline = true;
-          vid.preload = "metadata";
-          vid.src = a.previewUrl;
-          vid.setAttribute("aria-label", a.name || "video");
-          atts.appendChild(vid);
-        } else if (isVid) {
+        const media = mediaKindOf(a.mime, a.name || a.path);
+        const src = a.previewUrl || (media && a.path ? attachedFileUrl(a.path, true) : "");
+        if (media && src) {
+          atts.appendChild(mediaCard({ kind: media, src, name: a.name || a.path || media, path: a.path, onOpen: openPath }).el);
+        } else if (media) {
           const pill = document.createElement("span");
           pill.className = "bp-tool-pill bp-video-pill";
-          pill.textContent = `▶ ${a.name || a.path || "video"}`;
+          pill.textContent = `${media === "video" ? "▶" : "♪"} ${a.name || a.path || media}`;
           atts.appendChild(pill);
         } else if (a.previewUrl) {
           const img = document.createElement("img");
@@ -2262,6 +2283,7 @@ export class ChatView {
           img.decoding = "async";
           img.src = a.previewUrl;
           img.alt = a.name || "attachment";
+          if (a.path && openPath) this.makeImageOpenable(img, a.path, openPath);
           atts.appendChild(img);
         } else if (a.path || a.name) {
           const pill = document.createElement("span");
@@ -2277,23 +2299,9 @@ export class ChatView {
       const filesWrap = document.createElement("div");
       filesWrap.className = "bp-entry-images";
       for (const f of entry.attached) {
-        if (isVideoAttachment(undefined, f.path || f.name)) {
-          const card = document.createElement("div");
-          card.className = "bp-video-card";
-          const vid = document.createElement("video");
-          vid.className = "bp-reply-video";
-          vid.controls = true;
-          vid.playsInline = true;
-          vid.preload = "metadata";
-          vid.src = attachedFileUrl(f.path, true);
-          vid.setAttribute("aria-label", f.name || "video");
-          const cap = document.createElement("a");
-          cap.className = "bp-tool-pill bp-video-pill";
-          cap.href = attachedFileUrl(f.path, false);
-          cap.download = f.name || "";
-          cap.textContent = f.name || f.path;
-          card.append(vid, cap);
-          filesWrap.appendChild(card);
+        const media = mediaKindOf(undefined, f.path || f.name);
+        if (media) {
+          filesWrap.appendChild(mediaCard({ kind: media, src: attachedFileUrl(f.path, true), name: f.name || f.path, path: f.path, onOpen: openPath }).el);
         } else {
           const link = document.createElement("a");
           link.className = "bp-tool-pill";
@@ -2306,6 +2314,13 @@ export class ChatView {
       if (filesWrap.childElementCount > 0) row.appendChild(filesWrap);
     }
 
+    // a video or sound an agent names by its absolute path on a line of its own plays in place
+    if (hasBody && !entry.live && entry.kind !== "user") {
+      const attachedPaths = new Set((entry.attached ?? []).map((f) => f.path));
+      const cards = ownLineMediaCards(entry.text || "", openPath, attachedPaths);
+      if (cards) row.appendChild(cards);
+    }
+
     if (entry.images && entry.images.length > 0) {
       const imgs = document.createElement("div");
       imgs.className = "bp-entry-images";
@@ -2315,6 +2330,7 @@ export class ChatView {
         img.loading = "lazy";
         img.decoding = "async";
         img.alt = p;
+        if (openPath) this.makeImageOpenable(img, p, openPath);
         const cacheKey = `${entry.id}|${p}`;
         const cached = this.imageCache.get(cacheKey);
         if (cached) img.src = cached;
@@ -2333,82 +2349,89 @@ export class ChatView {
     }
 
     row.appendChild(this.makeEntryActions(entry, entry.kind === "user", prevUserAt));
-    return { fp, el: row, liveBody };
+    return { fp, el: row };
   }
 
-  private renderFoldRun(run: EntryItem[]): HTMLElement {
-    const firstId = run[0]?.id || "fold";
+  /** A picture in the timeline opens in the right viewer on a press (Enter or Space from the keyboard). */
+  private makeImageOpenable(img: HTMLImageElement, path: string, open: (path: string) => void): void {
+    img.classList.add("is-openable");
+    img.tabIndex = 0;
+    img.setAttribute("role", "button");
+    img.title = t("viewer.open.in.viewer", "Open in the viewer");
+    img.addEventListener("click", () => open(path));
+    img.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(path); } });
+  }
+
+  private renderFoldRun({ run, firstId, summary }: Extract<DisplayRow, { kind: "fold" }>, existing?: HTMLElement): HTMLElement {
     const isOpen = this.openFolds.has(firstId);
-    const art = document.createElement("article");
-    art.className = "bp-entry bp-entry-fold";
-    art.setAttribute("data-entry-id", `fold:${firstId}`);
-
-    const box = document.createElement("div");
-    box.className = "bp-tool-fold";
-
-    const headBtn = document.createElement("button");
-    headBtn.type = "button";
-    headBtn.className = "bp-tool-fold-head";
-    headBtn.setAttribute("data-testid", `tool-fold-${firstId}`);
-    headBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-
-    const caret = document.createElement("span");
-    caret.className = "bp-tool-fold-caret";
+    const art = existing ?? document.createElement("article");
+    const box = existing?.querySelector<HTMLElement>(".bp-tool-fold") ?? document.createElement("div");
+    const headBtn = existing?.querySelector<HTMLButtonElement>(".bp-tool-fold-head") ?? document.createElement("button");
+    const caret = existing?.querySelector<HTMLElement>(".bp-tool-fold-caret") ?? document.createElement("span");
+    const lbl = existing?.querySelector<HTMLElement>(".bp-tool-fold-lbl") ?? document.createElement("span");
+    if (!existing) {
+      art.className = "bp-entry bp-entry-fold";
+      art.setAttribute("data-entry-id", `fold:${firstId}`);
+      box.className = "bp-tool-fold";
+      headBtn.type = "button";
+      headBtn.className = "bp-tool-fold-head";
+      headBtn.setAttribute("data-testid", `tool-fold-${firstId}`);
+      caret.className = "bp-tool-fold-caret";
+      lbl.className = "bp-tool-fold-lbl";
+      headBtn.append(caret, lbl);
+      headBtn.addEventListener("click", () => {
+        if (this.openFolds.has(firstId)) this.openFolds.delete(firstId);
+        else this.openFolds.add(firstId);
+        this.rowHeights.delete(`fold:${firstId}`);
+        const top = this.scrollEl.scrollTop;
+        this.reconcileWindow(false);
+        this.scrollEl.scrollTop = top;
+      });
+      box.appendChild(headBtn);
+      art.appendChild(box);
+    }
+    headBtn.setAttribute("aria-expanded", String(isOpen));
     caret.textContent = isOpen ? "▾" : "▸";
-
-    const lbl = document.createElement("span");
-    lbl.className = "bp-tool-fold-lbl";
-    lbl.textContent = formatFoldLabel(run);
-
-    headBtn.append(caret, lbl);
-    headBtn.addEventListener("click", () => {
-      if (this.openFolds.has(firstId)) {
-        this.openFolds.delete(firstId);
-      } else {
-        this.openFolds.add(firstId);
-      }
-      // drawn again where the reader is: opening a drawer must not jump the timeline
-      const top = this.scrollEl.scrollTop;
-      this.renderEntries(false);
-      this.scrollEl.scrollTop = top;
-    });
-    box.appendChild(headBtn);
+    lbl.textContent = foldLabel(summary);
+    const previous = box.querySelector<HTMLElement>(".bp-tool-fold-list");
+    if (!isOpen) previous?.remove();
 
     // Lazily mount the run's full rows only when expanded (PR #1807 parity)
     if (isOpen) {
-      const list = document.createElement("div");
+      const list = previous ?? document.createElement("div");
       list.className = "bp-tool-fold-list";
       list.setAttribute("data-testid", `tool-fold-list-${firstId}`);
-      for (const item of run) {
+      for (const [index, item] of run.entries()) {
         const steer = isSteerEntry(item);
-        const row = document.createElement("div");
+        const old = list.childNodes[index] as HTMLElement | undefined;
+        const row = old ?? document.createElement("div");
         row.className = "bp-tool-fold-row" + (steer ? " is-steer" : "");
         row.setAttribute("data-entry-id", item.id);
 
-        const tag = document.createElement("span");
+        const tag = old?.querySelector<HTMLElement>(".bp-tool-fold-tag") ?? document.createElement("span");
         tag.className = "bp-tool-fold-tag";
-        tag.textContent = steer
+        const name = steer
           ? "steer"
           : item.kind === "step"
             ? "step"
             : item.tool?.name || item.label || "tool";
 
+        if (tag.textContent !== name) tag.textContent = name;
         const rawDetail = steer
           ? steerBody(item.text || "")
           : item.kind === "step"
             ? item.label || item.text || ""
             : item.text || item.tool?.summary || "";
-        const detail = document.createElement("span");
+        const detail = old?.querySelector<HTMLElement>(".bp-tool-fold-detail") ?? document.createElement("span");
         detail.className = "bp-tool-fold-detail";
-        detail.textContent = formatFoldDetail(rawDetail);
+        const text = formatFoldDetail(rawDetail);
+        if (detail.textContent !== text) detail.textContent = text;
 
-        row.append(tag, detail);
-        list.appendChild(row);
+        if (!old) { row.append(tag, detail); list.appendChild(row); }
       }
-      box.appendChild(list);
+      while (list.childNodes.length > run.length) list.removeChild(list.childNodes[run.length]);
+      if (!previous) box.appendChild(list);
     }
-
-    art.appendChild(box);
     return art;
   }
 

@@ -22,10 +22,22 @@ which a symbol that extends another (`AMS1117-3.3`) saves as a library mismatch.
 `Description` are a symbol's own fields, never user fields (KiCad answers OK to a Footprint user field and does not
 write it).
 
+Before creating files (`create`) or sending any KiCad IPC command, the hub validates the entire `ops` array locally
+(`kedit/batch.rs`: verbs, document kind, selector filters, and settable keys/types), so a late schema typo never leaves
+partial commits or stray files behind. `delete` accepts `optional: true` (on the op or inside the selector) to return
+`{deleted: 0}` on zero matches and skip `IDS_NONEXISTENT` by UUID without aborting the batch, while still enforcing the
+filter guard (`delete needs more than a kind`, ignoring non-filter keys such as `limit`, `fields`, `raw`, and `optional`).
+
 An op that fails drops the commit: none of the call's item changes stay and nothing is saved. Net classes, rules and
 raw `ipc` commands that ran before it are not undone; the error names them. KiCad shows a commit's changes only once it
 ends, so a `find` after a change ends the commit so far (its rows are the document as changed); a later failure then
-keeps and saves what came before that find, and says so.
+keeps and saves what came before that split, and attaches structured resumable fields on the error JSON
+(`committed_through`, `failed_op`, `committed_saved`, `dropped_ops` excluding already-applied non-transactional ops and
+already-committed new sheets, `dropped_op_indices`, `partial_results`). When `place_footprint` carries post-placement
+fields (`ref`, `value`, `fields`), it commits the staged placement before sending `UpdateItems` (avoiding KiCad's
+`ISC_NONEXISTENT` on uncommitted `BOARD_COMMIT` additions) and rolls back on update failure; if rollback or commit-end
+status is incomplete or deferred, the error sets `replay_unsafe: true` with `retained_ids` and omits `dropped_ops` so
+callers inspect the document instead of replaying blindly.
 
 The answer is `{results: [one per op], saved, check, nets, shown}`. A change answers with the items as they now are (24
 at most, else their count), so nothing is read again to check it.
@@ -120,6 +132,23 @@ and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items)
   named in place of a net stands for the nets on its pads, and another net's track lying on one of those pads is taken
   up with its net and routed again, and an old track's end where a pad stood before the exchange is cut back to where it
   still joins something (what a footprint exchange leaves).
+  With `{route: ["D+", "D-"], ripup: true, atomic: true}`, a failed net or expired search budget skips
+  all copper changes for this route, including ripups, trims and automatically added crossing nets.
+  The result has `applied: false` and a per-net `would_change` list. Earlier ops retain their normal
+  commit boundaries. If `applied: true` comes with a nonzero `deferred` count, KiCad accepted the
+  route but queued those updates or deletes while another editor held the items. Check `GetNotices`
+  for the merge outcome and read back the affected copper before relying on its final geometry.
+  The default `atomic: false` keeps partial routes and reports created KIIDs and lengths
+  in `failed[].partial`. A failed grid search reports the closest frontier, up to three blockers with
+  clearance deficits at rejected steps, and `pad_escape_impossible` when the search exhausted a single
+  source pad without leaving it. Grid safety margins can reject a step with zero physical deficit.
+- **`corridor`** measures a straight cross-section in mm without editing the board.
+  For example, `{corridor: {from: [139.6, 20], to: [139.6, 21], layer: "In2.Cu", nets: ["D+", "D-"]}}`
+  measures the opening around the midpoint. Use `net` for one representative net. The larger resolved
+  pair width and gap apply unless overridden by `width` and `gap`. The result includes `flanks`,
+  `available_mm`, `required_mm` (two widths, the gap and both outer clearances) and `deficit_mm`.
+  Extend the cut into each obstacle to identify both flanks. A free end uses the net clearance.
+  This estimate uses the router's geometry and net classes. It cannot certify a route or check custom rules.
 - **`place`.** A part goes next to a pin: its pad on the pin's net lands within `within` mm, at one of the four
   rotations square to the pin's part, at the nearest place where its courtyard overlaps no other and its pads keep
   their clearance. A courtyard that overlaps is pushed out the shortest way and centred in a slot between two parts; a
@@ -200,10 +229,12 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 
 | Op | What it does |
 |---|---|
-| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, junction, no_connect, sheet (a sheet symbol's row: `id, name, file, at, size, page, pins: {name: [x, y]}, sheet`). `fields: true` adds a part's fields, `raw: true` gives KiCad's own items, `limit` (200). |
-| `{move: refs, by: [dx, dy]}` | Also `to: [x, y]` and `rot`. |
+| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, text, junction, no_connect, sheet (a sheet symbol's row: `id, name, file, at, size, page, pins: {name: [x, y]}, sheet`). `fields: true` adds a part's fields, `raw: true` gives KiCad's own items, `limit` (200). |
+| `{move: refs, by: [dx, dy]}` | Also `to: [x, y]` and `rot`. Supports addressable field placement: `{move: {ref: "C5", field: "Value"}, by: [dx, dy]}` (or `to: [x, y]`, or `{move: "C5", field: "Value", ...}`). |
 | `{set: refs, footprint: "Lib:Name"}` | A board: the footprint exchanged (above), answered with the pads' new places. A schematic: the symbols' Footprint. |
-| `{set: refs or {kind, ...match}, ...row keys}` | Change what the row shows: `value`, `fields: {MPN: ...}`, `at`, `rot`, a zone's `clearance`, `min_width`, `name`, `priority`, a track's `width`, `layer`, `net`. `raw: {...}` merges into KiCad's own item; a symbol's `definition` is refused (its library symbol is not changed by an update: delete and add). |
+| `{set: refs or {kind, ...match}, ...row keys}` | Change what the row shows: `value`, `fields: {MPN: ...}`, `at`, `rot`, BOM/board attributes (`dnp`, `in_bom`, `on_board` on symbols, `in_pos`, `in_sim`), a zone's `clearance`, `min_width`, `name`, `priority`, a track's `width`, `layer`, `net`. `raw: {...}` merges into KiCad's own item; a symbol's `definition` is refused (its library symbol is not changed by an update: delete and add). |
+| `{set: "U1.4" or ["U1.4", "U2.1"] or {kind: "pad", ref?, pad?, id?, ...}, ...pad keys}` | Board only: mutate pads via their owning footprint `definition` (`size`, `shape`, `roundrect_ratio`, `chamfer_ratio`, `teardrop`, `mask_margin`, `paste_margin`, `paste_margin_ratio`, `net`, `rot`, `at`, `clearance`, `drill`, `locked`, `raw`) and refill zones. Reads back KiCad's `UpdateItems` response indexed by pad KIID, surfacing `warnings` (and `unconfirmed: true` / `deferred: true`) if KiCad ignores or defers a change. |
+| `{set: {ref, field, at?, rot?, visible?, justify?, text?, size?, bold?, italic?, show_name?, layer?}}` | Addressable field placement for `Reference`, `Value`, `Footprint`, `Datasheet`, `Description`, and custom symbol/footprint fields (also `{set: {ref, field}, at, rot, visible, justify}` or `{set: "C5", field: "Value", ...}`). Moving a schematic field clears `fields_autoplaced` so KiCad keeps the placement. |
 | `{add: [...], sheet?, fit?}` | `{track: {from, to, width, layer, net}}`, `{via: {at, size, drill, net, layers}}`, `{wire: [[x, y] or "REF.PIN", ...]}`, `{label: {text, at, type, dir}}` (`dir`: the way the text runs from its anchor, `left` (KiCad's own when none is given), `right`, `up`, `down`: say it for a label on a pin, away from the part), `{junction: [x, y]}`, `{no_connect: [x, y]}`, `{sheet: {name, file, at, size, pins}}` (a new hierarchical sheet: "New files"), `{symbol: {lib, ref, value, at, rot, footprint, fields, pins}}`, or KiCad's own item with `@type` (a `SchematicSymbolInstance` naming only `definition.id` is placed from its library first, KiCad's definition kept whole, its own keys over it). A new symbol answers with its pins' places. A symbol KiCad gives with no pins and nothing drawn, fields only, is refused unless `allow_empty: true` (#1192: an HTTP library part whose source symbol had not loaded in the headless KiCad up to bp.13.2; place the source symbol itself with the part's fields instead). |
 | `{delete: ids or {kind, ...match}}` | A selector must say more than a kind. A selector first ends the call's open commit, so it finds what this call added. |
 | `{netclass: {name, clearance, track_width, diff_pair_width, diff_pair_gap, via_diameter, via_drill, patterns}}` | Added or changed (merged), the patterns assigned to it. |
@@ -212,7 +243,7 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 | `{route: nets or parts, width, layers, vias, via: {size, drill}, ripup}` | Route what is unconnected on those nets (above). Answers per net: width, length, vias, layers; `failed` with why; `already_connected`. |
 | `{place: {ref: "U1.26", ...}, within, pad}` | Each part next to that pin (above). Answers its place, rotation, side and the pad's distance. |
 | `{place_footprint: {lib: "Lib:FP", at: [x, y], rot?, layer?, ref?, value?, fields?}}` | Board only: place one footprint (or a list) from a library at `(x, y)` in mm with optional rotation, layer (`F.Cu`/`B.Cu`), ref, value, and fields. Waits out any library load in flight. |
-| `{reload_library: "MyLib" or ["A", "B"] or {type?, scope?, nickname?, all?} or true}` | Reload specific symbol/footprint library tables (`ReloadLibrary`) after editing local `.kicad_sym`/`.kicad_mod` files, or load all libraries (`true`/`"all"`/`{all: true}` -> `LoadAllLibraries`). Does not save or run DRC/ERC. |
+| `{reload_library: "MyLib" or ["A", "B"] or {type?, scope?, nickname?, all?} or true}` | Reload specific symbol/footprint library tables (`ReloadLibrary`) after editing local `.kicad_sym`/`.kicad_mod` files, or load all libraries (`true`/`"all"`/`{all: true}` -> `LoadAllLibraries`). Nicknames resolve in the project first, with global fallback for missing entries. Give `scope: "global"` or `scope: "project"` to restrict lookup to one table. Does not save or run DRC/ERC. |
 | `{import_netlist: true or "path.net" or "path.kicad_sch" or {path?, schematic?, netlist?, dry_run?, match_mode?, delete_extra_footprints?, update_footprints?, transfer_groups?, override_locks?}}` | Board only: import a netlist into the board (`ImportNetlist`). Passing `true`, `{}` or a `.kicad_sch` exports a KiCad S-expression netlist via `kicad-cli sch export netlist` first and cleans up the temp file. |
 | `{page_settings: "A3" or {size?, user_size?: [w, h], orientation?: "landscape"\|"portrait", portrait?, drawing_sheet?, sheet?}}` | Update paper size (`A5`..`A0`, `USLetter`, `USLegal`, `USLedger`, `ANSI_A`..`ANSI_E`, `User`), orientation, or drawing sheet (`GetPageSettings` + merge + `SetPageSettings`). |
 | `{title_block: {title?, rev?, date?, company?, comments?: [...] or {"1": ...}, comment1..comment9?, sheet?}}` | Update title block metadata (`GetTitleBlockInfo` + merge + `SetTitleBlockInfo`), preserving untouched fields. |
@@ -228,19 +259,39 @@ A row is what an agent reads and, with the same keys, what `set` writes:
 
 | Kind | Row |
 |---|---|
-| footprint | `id, ref, value, at, rot, layer` (+ `fields`) |
-| pad | `id, ref, pad, net, at, pin` |
+| footprint | `id, ref, value, at, rot, layer` (+ non-default `dnp, in_bom, in_pos, in_sim` + `fields`) |
+| pad | `id, ref, pad, net, at, pin` (+ `size, rot, layer, shape, teardrop, mask_margin, paste_margin` when present) |
 | track, arc | `id, from, to, width, layer, net` |
 | via | `id, at, size, drill, net` |
 | zone | `id, name, net, layers, priority, clearance, min_width, corners, type` |
-| symbol | `id, ref, value, at, rot, lib, unit, sheet` (+ `fields`) |
+| symbol | `id, ref, value, at, rot, lib, unit, sheet` (+ non-default `dnp, in_bom, on_board, in_pos, in_sim` + `fields`) |
 | wire | `id, from, to, type` |
 | label | `id, text, at, type` |
+| text | `id, text, at, size, rot, justify` and board `layer` |
+| shape | `id, layer, shape_type, width, fill` and geometry below |
 
 How an item is written back: the hub reads KiCad's own item, changes what the op names and sends it whole, so a field's
 text style, a zone's outline and every setting the row does not show stay as they were. A zone goes without its fills
 (KiCad refills it), a footprint without its body unless a field in it changed, a symbol without its library body; a
 symbol is updated on its own sheet, so one `set` reaches every sheet of a hierarchy.
+
+## Board graphics and text
+
+```json
+{"add":[
+  {"shape":{"shape_type":"rounded_rect","from":[20,20],"to":[50,40],"radius":2,"layer":"Edge.Cuts"}},
+  {"text":{"text":"REV A","at":[25,25],"size":1,"justify":"left","layer":"F.SilkS"}}
+]}
+```
+
+Use `from` and `to` for a `segment` or opposite corners of a `rect`. A `rounded_rect` adds a corner
+`radius`. Use half the shorter dimension for a slot. An `arc` takes `from`, `mid` and `to`, a `circle`
+takes `center` and `radius`, and a `poly` takes an array of `points` and closes automatically.
+The default stroke `width` is 0.05 mm and `fill` defaults to false. Use `set` to edit the same
+geometry keys on an existing shape. For example, `{"set":{"kind":"shape","id":"…"},"width":0.1}`.
+
+Text takes a scalar size or `[width,height]` in mm, `rot` in degrees and `justify` of `left`,
+`center` or `right`. Board text defaults to F.SilkS. Omit the layer for schematic notes.
 
 ## Schematic capture
 
@@ -273,6 +324,12 @@ plan, not the sheet, is the source: a redraw after a fix starts from an empty sh
 - a short or misplaced command name is completed (`GetItems`, `kiapi.board.commands.CreateItems`), and `"$doc"` /
   `"$project"` in a message stand for the open document and its project. Only the name is completed: a misspelt field
   in the message is still KiCad's error.
+
+## Library inspection & multi-PCB matching
+
+- **`{lib_inspect: "Lib:Name" | {id?, symbol?, footprint?, ids?, kind?, library?, name?}}`** (`native/host/src/kicad/klib.rs`): read-only inspection across project + global `sym-lib-table` / `fp-lib-table` (including nested `(type "Table")` entries; project overrides global). Returns symbol `pins` (`number`, `name`, `electrical_type`, `pos`, `orientation`, `length`, `unit`, `hidden`), `default_footprint`, `fields`, `units`, `body_bbox` (resolving `(extends ...)`), and footprint `pads` (`number`, `type`, `shape`, `at`, `rot`, `size`, `drill`, `layers`), `courtyard_bbox` / `courtyard_size`, and resolved 3D `models`. Standalone calls run offline without opening KiCad.
+- **`{lib_search: "query" | {query?, kind?: "symbol"|"footprint"|"all", library?, scope?: "project"|"global"|"all", limit?}}`**: fast read-only search across project and global symbol/footprint libraries (or lists available libraries when `query` and `library` are empty).
+- **Exact multi-PCB document matching** (`Agents::match_open_document` in `agents/design.rs`): when two `.kicad_pcb` files share a single `.kicad_pro`, `GetOpenDocuments` and `OpenDocument` match `board_filename` (and reject conflicting `project.path` or ambiguous unnamed docs) rather than silently targeting `documents[0]`, while preserving hierarchical sheet selection for `DOCTYPE_SCHEMATIC`.
 
 ## For Claude
 

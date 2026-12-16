@@ -190,9 +190,36 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
     }
     docs
 }
-/// A schematic file's own uuid (its root sheet's): the first `(uuid ...)` at its top level.
+/// A schematic file's own uuid (its root sheet's): the first `(uuid ...)` at its top level,
+/// regardless of indentation (tabs, spaces, single-line, CRLF) or quoted/bare atom syntax.
 pub fn root_uuid(text: &str) -> Option<String> {
-    let i = text.find("\n\t(uuid \"")? + "\n\t(uuid \"".len(); text[i..].split('"').next().map(str::to_string)
+    let bytes = text.as_bytes();
+    let (mut depth, mut instr, mut esc, mut i) = (0i32, false, false, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if instr {
+            if esc { esc = false } else if b == b'\\' { esc = true } else if b == b'"' { instr = false }
+            i += 1; continue;
+        }
+        match b {
+            b'"' => { instr = true; i += 1; }
+            b'(' => {
+                if depth == 1 && bytes[i..].starts_with(b"(uuid") && bytes.get(i + 5).is_some_and(|c| c.is_ascii_whitespace()) {
+                    let rest = text[i + 5..].trim_start();
+                    let val = if let Some(q) = rest.strip_prefix('"') {
+                        q.split('"').next().unwrap_or("")
+                    } else {
+                        rest.split(|c: char| c.is_ascii_whitespace() || c == ')').next().unwrap_or("")
+                    };
+                    if !val.is_empty() { return Some(val.to_string()) }
+                }
+                depth += 1; i += 1;
+            }
+            b')' => { depth -= 1; i += 1; }
+            _ => { i += 1; }
+        }
+    }
+    None
 }
 /// What an edit does: per sheet document, the symbols to update (each symbol once: a sheet used several times has one symbol and several
 /// instances, and KiCad keeps its fields per symbol, its Reference per instance); the field's value before; the references found; the
@@ -240,10 +267,20 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
     if wrong.is_empty() { Ok(()) } else { Err(format!("KiCad did not take the change for {}", wrong.join(", "))) }
 }
 /// The saved files: whether every reference's symbol carries `field` = `value` in the schematic's sheet files (the file read back, never
-/// the API's word alone). A symbol block is found by its instance's `(reference "R")`; its field by the property's name.
+/// the API's word alone). A symbol block is found by its instance's `(reference "R")`, or by `(property "Reference" "R" ...)` when the
+/// symbol has no `(instances ...)` block (KiCad 6 / single-sheet schematics); its field by the property's name.
 pub fn file_shows(texts: &[String], reference: &str, field: &str, value: &str) -> bool {
+    let esc_ref = reference.replace('\\', "\\\\").replace('"', "\\\"");
     let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
-    texts.iter().any(|t| symbol_blocks(t).into_iter().any(|b| b.contains(&format!("(reference \"{reference}\")")) && block_has(b, field, &esc, value)))
+    texts.iter().any(|t| symbol_blocks(t).into_iter().any(|b| block_has_ref(b, &esc_ref) && block_has(b, field, &esc, value)))
+}
+fn block_has_ref(b: &str, esc_ref: &str) -> bool {
+    if b.contains(&format!("(reference \"{esc_ref}\")")) { return true }
+    if b.contains("(instances") { return false }
+    let pat = format!("(property \"Reference\" \"{esc_ref}\"");
+    b.match_indices(&pat).any(|(i, _)| {
+        b.as_bytes().get(i + pat.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b')')
+    })
 }
 fn block_has(b: &str, field: &str, esc: &str, value: &str) -> bool {
     match field {
@@ -253,7 +290,7 @@ fn block_has(b: &str, field: &str, esc: &str, value: &str) -> bool {
         _ => {
             let names: &[&str] = if field == "mpn" { &MPN } else { &["lcsc"] };
             b.match_indices("(property \"").any(|(i, _)| { let rest = &b[i + 11..]; let Some(e) = rest.find('"') else { return false };
-                names.contains(&rest[..e].to_ascii_lowercase().as_str()) && rest[e..].starts_with(&format!("\" \"{esc}\"")) })
+                names.iter().any(|n| rest[..e].eq_ignore_ascii_case(n)) && rest[e..].starts_with(&format!("\" \"{esc}\"")) })
         }
     }
 }
@@ -399,7 +436,7 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
 
 pub struct BomEditRpc;
 impl crate::api::RpcHandler for BomEditRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.bom.edit", "mgmt.bom.alts"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.bom.edit", "mgmt.bom.alts", "mgmt.bom.search", "mgmt.bom.recheck"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a crate::api::Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let err = |e: &str| vec![json!({"t":"reply","id":id,"ok":false,"error":e})];
@@ -410,6 +447,31 @@ impl crate::api::RpcHandler for BomEditRpc {
                 let fab = p["fab"].as_str().unwrap_or("").trim().to_ascii_uppercase();
                 if fab.is_empty() || !fab.starts_with('C') { return err("fab: the line's fab part number") }
                 return match super::parts::alternatives(hub, &fab, p["need"].as_u64().unwrap_or(1)).await { Ok(v) => vec![json!({"t":"reply","id":id,"ok":true,"result":v})], Err(e) => err(&e) }
+            }
+            if _m == "mgmt.bom.search" {
+                let query = p["query"].as_str().unwrap_or("").trim();
+                if query.is_empty() || query.len() > 200 { return err("query: 1 to 200 characters") }
+                let pkg = p["package"].as_str().unwrap_or("");
+                let lt = p["library_type"].as_str().unwrap_or("all");
+                let min_stock = p["min_stock"].as_u64().unwrap_or(10);
+                let need = p["need"].as_u64().unwrap_or(1);
+                let limit = p["limit"].as_u64().unwrap_or(20);
+                return match super::parts::search(hub, query, pkg, lt, min_stock, need, limit).await {
+                    Ok(v) => vec![json!({"t":"reply","id":id,"ok":true,"result":v})],
+                    Err(e) => err(&e),
+                }
+            }
+            if _m == "mgmt.bom.recheck" {
+                let pro2 = pro.clone();
+                let keys = tokio::task::spawn_blocking(move || super::bompanel::project_keys(&pro2)).await.unwrap_or_default();
+                return match super::parts::recheck_batch(hub, &keys).await {
+                    Ok(v) => {
+                        let (h, pr) = (hub.clone(), pro.clone());
+                        tokio::spawn(async move { super::bompanel::publish(&h, &pr).await });
+                        vec![json!({"t":"reply","id":id,"ok":true,"result":v})]
+                    }
+                    Err(e) => err(&e),
+                }
             }
             let sch = super::bompanel::sch_of(&pro);
             match edit(hub, &pro, &sch, p).await {
@@ -489,6 +551,12 @@ mod tests {
         let named = vec![ts[0].replace("(lib_id \"Device:R_POT\")", "(lib_name \"R_1\")\n\t\t(lib_id \"Device:R_POT\")")];
         assert!(file_shows(&named, "RV201", "mpn", "X1"), "a placed symbol with a lib_name first");
         assert_eq!(root_uuid("(kicad_sch\n\t(version 1)\n\t(uuid \"5b96\")\n\t(symbol (uuid \"x\"))"), Some("5b96".to_string()));
+        assert_eq!(root_uuid("(kicad_sch\n  (version 20250114)\n  (symbol (uuid \"nested\"))\n  (uuid \"sp-uuid\")\n)"), Some("sp-uuid".to_string()), "2-space indent ignores nested symbol uuid");
+        assert_eq!(root_uuid("(kicad_sch (version 20250114) (uuid bare-uuid) (symbol (uuid \"x\")))"), Some("bare-uuid".to_string()), "single-line bare uuid atom");
+        assert_eq!(root_uuid("(kicad_sch\r\n  (property \"Note\" \"(uuid \\\"fake\\\")\")\r\n  (uuid \"real-uuid\")\r\n)"), Some("real-uuid".to_string()), "string literal ignored, CRLF supported");
+        let no_inst = vec!["(kicad_sch\n  (symbol\n    (lib_id \"Device:R\")\n    (property \"Reference\" \"R1\" (at 0 0 0))\n    (property \"MPN\" \"RC0603\" (at 0 0 0))\n  )\n  (symbol\n    (lib_id \"Device:R\")\n    (property \"Reference\" \"R10\" (at 0 0 0))\n    (property \"MPN\" \"OTHER\" (at 0 0 0))\n  )\n)".to_string()];
+        assert!(file_shows(&no_inst, "R1", "mpn", "RC0603"), "single-sheet symbol without (instances ...) matches Reference property");
+        assert!(!file_shows(&no_inst, "R1", "mpn", "OTHER"), "R1 does not prefix-match R10");
     }
     #[test] fn requests_are_checked() {
         assert!(check(&json!({"field": "colour", "refs": ["R1"], "value": "x"})).is_err());

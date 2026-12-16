@@ -88,7 +88,7 @@ pub fn is_retryable_err(why: &str) -> bool {
 pub fn key(kind: u32, root: &str, path: &str) -> String { format!("{kind}|{root}|{path}") }
 /// An Altium board file (.PcbDoc, any case): read by altium/pcb.rs
 pub fn is_altium_board(p: &str) -> bool { p.to_ascii_lowercase().ends_with(".pcbdoc") }
-pub fn kind_of(name: &str) -> Option<u32> { Some(match name { "board" => 0, "schematic" => 1, "3d" => 2, "3d-bare" => 3, "3d-full" => 4, _ => return None }) }
+pub fn kind_of(name: &str) -> Option<u32> { Some(match name { "board" => 0, "schematic" => 1, "3d" => 2, "3d-bare" => 3, "3d-full" => 4, "board-net" => plotgen::NETCOLOR, _ => return None }) }
 /// FNV-1a of a key (Key.hash), the info file's name.
 pub fn fnv(s: &str) -> u32 { s.chars().fold(2166136261u32, |h, c| (h ^ c as u32).wrapping_mul(16777619)) }
 
@@ -116,11 +116,26 @@ fn own_file(kind: u32, root: &str) -> String { let f = project::read(root); if k
 /// `mech_warming`: the projects whose Mech parts are being meshed ahead (warm_mech)
 /// `waiting`: the clients whose view shows "no board/schematic yet", `wait_busy` while their projects are being looked at
 /// `warming`: each board's prewarm converting now, by its file: its stop, set when the board's 3D view starts its own parts (start_parts)
-struct State { srcs: HashMap<String, Src>, subs: HashMap<u64, Vec<Sub>>, client_kept_chunks: HashMap<u64, std::collections::HashSet<u64>>, sets: HashMap<u64, Option<String>>, sheet_sent: HashMap<(u64, String), (String, String, Stamp)>, waiting: HashMap<u64, Wait>, wait_busy: bool, polling: bool, idle: Vec<String>, prewarmed: HashMap<String, String>, took: HashMap<String, u64>, mech_warming: std::collections::HashSet<String>, warming: HashMap<String, Arc<std::sync::atomic::AtomicBool>> }
+struct State { srcs: HashMap<String, Src>, subs: HashMap<u64, Vec<Sub>>, /** per client, the 3D models it stopped watching (key, mesh sent, part frames sent), the newest last, at most LEFT_MODELS: taken up again only when the client says it still holds the model (`keptModels`) */ left: HashMap<u64, Vec<(String, Vec<u8>, usize)>>, client_kept_chunks: HashMap<u64, std::collections::HashSet<u64>>, sets: HashMap<u64, Option<String>>, sheet_sent: HashMap<(u64, String), (String, String, Stamp)>, waiting: HashMap<u64, Wait>, wait_busy: bool, polling: bool, idle: Vec<String>, prewarmed: HashMap<String, String>, took: HashMap<String, u64>, mech_warming: std::collections::HashSet<String>, warming: HashMap<String, Arc<std::sync::atomic::AtomicBool>> }
+
+/// How many 3D models one client stopped watching are remembered as sent (a thread switched away from and back to: the desktop keeps a few).
+pub const LEFT_MODELS: usize = 4;
+/// The models of `had` this client stopped watching are remembered as sent, the oldest past LEFT_MODELS forgotten.
+fn leave_models(left: &mut Vec<(String, Vec<u8>, usize)>, had: Vec<(String, Vec<u8>, usize)>) {
+    for h in had { left.retain(|l| l.0 != h.0); left.push(h); }
+    let over = left.len().saturating_sub(LEFT_MODELS); left.drain(..over);
+}
+/// What this client was sent of `ky` before it stopped watching it, taken up again when the client still holds that model (`holds`) and the
+/// source's model is still the one sent (`now`: its current mesh, None when none is made yet: sent again). Else nothing: everything is sent.
+fn take_left(left: &mut Vec<(String, Vec<u8>, usize)>, ky: &str, holds: bool, now: Option<&[u8]>) -> Option<(Vec<u8>, usize)> {
+    let i = left.iter().position(|l| l.0 == ky)?;
+    let (_, mesh, parts_at) = left.remove(i);
+    (holds && now == Some(mesh.as_slice())).then_some((mesh, parts_at))
+}
 
 /// The most distinct sources one client's `kicad.watch.set` holds.
 pub const MAX_WATCH_SOURCES: usize = 12;
-pub struct Plots { gen: std::sync::atomic::AtomicU64, st: Mutex<State>, bin: PathBuf, dir: PathBuf, home: PathBuf, readers: tokio::sync::Semaphore, solid: tokio::sync::Mutex<()>, wake: Arc<tokio::sync::Notify> }
+pub struct Plots { gen: std::sync::atomic::AtomicU64, st: Mutex<State>, bin: PathBuf, dir: PathBuf, home: PathBuf, readers: tokio::sync::Semaphore, solid_readers: tokio::sync::Semaphore, solid: tokio::sync::Mutex<()>, wake: Arc<tokio::sync::Notify> }
 
 fn plots_registry() -> &'static Mutex<HashMap<PathBuf, std::sync::Weak<Plots>>> {
     static R: std::sync::OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<Plots>>>> = std::sync::OnceLock::new();
@@ -149,7 +164,7 @@ impl Plots {
     pub fn new(home: &std::path::Path) -> Arc<Plots> {
         let bin = std::env::var_os("BACKPLANE_PLOT_BIN").map(PathBuf::from).unwrap_or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(format!("backplane-serve{}", std::env::consts::EXE_SUFFIX)))).unwrap_or_else(|| "backplane-serve".into()));
         let dir = home.join("plot"); let _ = std::fs::create_dir_all(&dir);
-        let plots = Arc::new(Plots { gen: Default::default(), st: Mutex::new(State::default()), bin, dir, home: home.to_path_buf(), readers: tokio::sync::Semaphore::new(READERS), solid: tokio::sync::Mutex::new(()), wake: Arc::new(tokio::sync::Notify::new()) });
+        let plots = Arc::new(Plots { gen: Default::default(), st: Mutex::new(State::default()), bin, dir, home: home.to_path_buf(), readers: tokio::sync::Semaphore::new(READERS), solid_readers: tokio::sync::Semaphore::new(READERS), solid: tokio::sync::Mutex::new(()), wake: Arc::new(tokio::sync::Notify::new()) });
         {
             let mut reg = plots_registry().lock().unwrap();
             if reg.len() > 64 { reg.retain(|_, w| w.strong_count() > 0); }
@@ -225,6 +240,11 @@ impl Plots {
     /// watches the board's plot beside the model. `kept` names the model the client has cached: its key ("" for any of this view's) and id (0: none).
     /// Returns the keys of the plots this view shows, so a client can drop what arrives late for the view it left.
     pub fn watch(self: &Arc<Self>, hub: &Arc<Hub>, client: u64, kind: Option<u32>, root: &str, path: &str, tree: &str, kept: (&str, u64), force: bool) -> Vec<String> {
+        self.watch_holding(hub, client, kind, root, path, tree, kept, force, &[])
+    }
+    /// `watch`, with the 3D sources the client says it still holds the models of (`keptModels`): one it was sent before it watched another is
+    /// not sent again (its parts neither), while the hub's model is the one it was sent.
+    pub fn watch_holding(self: &Arc<Self>, hub: &Arc<Hub>, client: u64, kind: Option<u32>, root: &str, path: &str, tree: &str, kept: (&str, u64), force: bool, holds: &[String]) -> Vec<String> {
         if !root.is_empty() { crate::present::viewer::refresh_gerber_sets_for_root(root); }
         // A connection that holds a layout's set (`watch_set`) keeps it: a plain watch of this thread (the desktop's follow of a Mech key, a page's own) is
         // folded in as one more member and never drops a sibling, a plain stop is ignored; only the presenter's own leave (`release_set`, before it) clears the set.
@@ -251,13 +271,17 @@ impl Plots {
         let keys: Vec<String> = views.iter().map(|v| v.1.clone()).collect();
         let mut todo = vec![];
         { let mut st = self.st.lock().unwrap();
-          let carry = if force { Default::default() } else { st.subs.get(&client).and_then(|v| v.iter().find(|s| s.key.starts_with("0|") || s.key.starts_with("1|"))).map(|s| (s.held.clone(), s.base.clone())).unwrap_or_default() };
+          let carry = if force { Default::default() } else { st.subs.get(&client).and_then(|v| v.iter().find(|s| s.key.starts_with("0|") || s.key.starts_with("1|") || s.key.starts_with("5|"))).map(|s| (s.held.clone(), s.base.clone())).unwrap_or_default() };
           // a model this client was already sent for the same source stays sent: a second watch of it (the Mech page's own beside the
           // view's) does not send its frames again; a forced watch (Retry) drops held state and re-reads even with an unchanged stamp
           let mut had: Vec<(String, Vec<u8>, usize)> = if fold { vec![] } else if force { st.subs.remove(&client); vec![] } else { st.subs.remove(&client).unwrap_or_default().into_iter().filter(|s| !s.mesh.is_empty()).map(|s| (s.key, s.mesh, s.parts_at)).collect() };
           for (i, (k, ky, f)) in views.into_iter().enumerate() {
               let carries = !force && i == 0 && !solid_kind(k);
-              let (mesh, parts_at) = had.iter().position(|h| h.0 == ky).map(|i| { let h = had.swap_remove(i); (h.1, h.2) }).unwrap_or_default();
+              let (mesh, parts_at) = had.iter().position(|h| h.0 == ky).map(|i| { let h = had.swap_remove(i); (h.1, h.2) })
+                  .or_else(|| { if force || !solid_kind(k) { return None }
+                      let now = st.srcs.get(&ky).and_then(|s| s.plot.as_ref()).and_then(|p| p.solid.as_ref()).map(|so| so.d.clone());
+                      st.left.get_mut(&client).and_then(|l| take_left(l, &ky, holds.iter().any(|h| *h == ky), now.as_deref())) })
+                  .unwrap_or_default();
               let held_already = fold && st.subs.get(&client).is_some_and(|v| v.iter().any(|s| s.key == ky));
               let room = st.subs.get(&client).map_or(0, |v| v.len()) < MAX_WATCH_SOURCES;
               let (kc, wch) = if force { (Default::default(), false) } else { (st.client_kept_chunks.get(&client).cloned().unwrap_or_default(), true) };
@@ -271,6 +295,8 @@ impl Plots {
               else if !s.busy && !super::tscircuit::is_source(&s.file) && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None } // Pv.fresh: a plot of an older file is not sent
               todo.push(ky);
           }
+          // the models this client stopped watching (another thread's page): remembered as sent, for when it comes back to them
+          if !had.is_empty() { leave_models(st.left.entry(client).or_default(), had); }
           self.gc(&mut st);
           if !st.polling { st.polling = true; let me = self.clone(); let hub = hub.clone(); tokio::spawn(async move { me.poll(hub).await }); } }
         for ky in todo { self.fan_one(hub, &ky, Some(client)) }
@@ -412,9 +438,9 @@ impl Plots {
     /// and parts again (`kept` still names a model it has). A phone drops the last view's model and parts when it switches views; the hub
     /// keeping them as sent left Split after 3D (and 3D after Split) on a bare board, or on "Loading 3D" until the board changed.
     /// The sources stay (no gc here): the watch that follows takes them up again.
-    pub fn forget(&self, client: u64) { let mut st = self.st.lock().unwrap(); st.subs.remove(&client); st.sets.remove(&client); st.sheet_sent.retain(|(c, _), _| *c != client); }
+    pub fn forget(&self, client: u64) { let mut st = self.st.lock().unwrap(); st.subs.remove(&client); st.left.remove(&client); st.sets.remove(&client); st.sheet_sent.retain(|(c, _), _| *c != client); }
     fn drop_subs(&self, client: u64) {
-        let mut st = self.st.lock().unwrap(); st.subs.remove(&client); st.sets.remove(&client); st.sheet_sent.retain(|(c, _), _| *c != client); st.waiting.remove(&client); self.gc(&mut st);
+        let mut st = self.st.lock().unwrap(); st.subs.remove(&client); st.left.remove(&client); st.sets.remove(&client); st.sheet_sent.retain(|(c, _), _| *c != client); st.waiting.remove(&client); self.gc(&mut st);
     }
     /// The views waiting for a project's first board or schematic: each whose file is there now is watched as if it had just been opened
     /// (same key, so the client's "none" gives way to the drawing). The folders are read on a blocking thread, one look at a time.
@@ -447,7 +473,7 @@ impl Plots {
     }
     /// kicad.warm / PWarm: a saved version plotted ahead and kept, no view watching it (scrubbing the history comes back to it at once).
     pub fn warm(self: &Arc<Self>, hub: &Arc<Hub>, kind: u32, root: &str, path: &str) {
-        if path.is_empty() || kind > 1 { return }
+        if path.is_empty() || !(kind <= 1 || kind == plotgen::NETCOLOR) { return }
         let ky = key(kind, root, path);
         let need = { let mut st = self.st.lock().unwrap();
             let s = st.srcs.entry(ky.clone()).or_insert_with(|| Src { kind, root: root.to_string(), file: path.to_string(), ..Default::default() });
@@ -655,7 +681,8 @@ impl Plots {
                 // the board's own model too, kept by content, so its first 3D view reads it back instead of meshing it (Thunderscope: 1.5 s)
                 let rev = stamp(&pcb).rev;
                 let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = std::panic::catch_unwind(|| if stopped() {} else if let Ok(made) = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
+                let meta = pcb3d::stream::companion_bytes(std::path::Path::new(&pcb));
+                let _ = std::panic::catch_unwind(|| if stopped() {} else if let Ok(made) = pcb3d::stream::board_model_kept_with_meta(&bytes, meta.as_deref(), &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
                     if !made.layers.is_empty() { let name = std::path::Path::new(&pcb).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); pcb3d::stream::keep_glb(&made.layers, &name, &pcb, &rev) }
                 });
                 #[cfg(all(target_os = "linux", target_env = "gnu"))] unsafe { libc::malloc_trim(0); } // the meshing's memory goes back
@@ -697,7 +724,8 @@ impl Plots {
                 // kept by content: a reopened board (after a restart, in another worktree, an old version) is read back, not meshed again;
                 // a file whose own GLB is not kept yet is meshed (its layers make that GLB)
                 let glb_kept = is_version(&f) || stepglb::have(&pcb3d::stream::glb_path(&abs, &stamp(&f).rev).to_string_lossy());
-                let made = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !glb_kept)?;
+                let meta = if is_version(&f) { None } else { pcb3d::stream::companion_bytes(std::path::Path::new(&abs)) };
+                let made = pcb3d::stream::board_model_kept_with_meta(&bytes, meta.as_deref(), &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !glb_kept)?;
                 let tris = made.plot.solid.as_ref().map_or(0, |s| s.n as u64);
                 eprintln!("pcb3d: {abs} board {:.0} ms (parse {:.0}, mesh {:.0}), {tris} triangles", t.elapsed().as_secs_f64() * 1000.0, made.ms.0, made.ms.1);
                 let plan = if kind == 3 { None } else {
@@ -727,10 +755,8 @@ impl Plots {
             let solid3 = solid_kind(kind);
             let about = if solid3 { me.st.lock().unwrap().took.get(&file).copied().unwrap_or_else(|| first_estimate(kind, &file, &stepglb::machine(&me.home))) } else { 0 };
             let say = |text: &str| if solid3 { me.stage(&hub, &ky, text, t0.elapsed().as_millis() as u64, about) };
-            if solid3 && me.readers.available_permits() == 0 { say("Waiting for another drawing to finish…") }
-            let _slot = me.readers.acquire().await.ok();
-            // Pv.read.at: a model whose GLB is known too big is refused at once, not behind another model's read. An Altium board's 3D is
-            // always made here (altium/board3d.rs reads the .PcbDoc itself: no KiCad, no kicad-cli)
+            // Separate 2D (`readers`: schematics, boards, Gerbers) from 3D/Mech (`solid_readers` + `solid`)
+            // so slow STEP/SolidCraft conversions never head-of-line block instant 2D schematic/board loads.
             let native3d = solid3 && !file.starts_with("diff\n") && (is_altium_board(&file) || (file.ends_with(".kicad_pcb") && Self::board3d_native(&hub).await));
             let known = if solid3 && !native3d { solidread::known(kind, &file) } else { 0 };
             let fits = solid::fits_asked(known, solidread::is_step(&file), asked);
@@ -738,6 +764,9 @@ impl Plots {
                 let g = match me.solid.try_lock() { Ok(g) => g, Err(_) => { say("Waiting for another 3D model to finish…"); me.solid.lock().await } };
                 Some(g)
             } else { None };
+            let pool = if solid3 { &me.solid_readers } else { &me.readers };
+            if solid3 && pool.available_permits() == 0 { say("Waiting for another drawing to finish…") }
+            let _slot = pool.acquire().await.ok();
             if solid3 { say(&stage_text(kind, &file, native3d, known > 0, &stepglb::machine(&me.home))) }
             let rt = (!root.is_empty()).then(|| std::path::Path::new(&root));
             let circuit = super::tscircuit::is_source(&file);
@@ -749,7 +778,7 @@ impl Plots {
             let before = if circuit { circuit_stamp().await } else if is_version(&file) { Stamp::default() } else { stamp_in(&file, rt) };
             let mut parts = None;
             let out = if super::tscircuit::is_source(&file) {
-                let cli = hub.setting("tscircuit.path").await.unwrap_or_default();
+                let cli = crate::update::tsci::prepare(&hub, &root).await;
                 match super::tscircuit::artifact(&me.home, &root, &file, &before.rev, kind, &cli).await {
                     Ok(path) if kind == 1 => {
                         let infos = me.infos(&ky);
@@ -892,7 +921,23 @@ impl Plots {
         }).await.ok()
     }
     async fn run_child(&self, kind: u32, root: &str, file: &str, ky: &str, asked: bool) -> Option<(i32, String)> {
-        let mut c = if solid_kind(kind) { let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, "nice"); c.args(["-n", "10"]).arg(&self.bin); c } else { crate::proc::tokio_cmd(crate::proc::Kind::Local, &self.bin) };
+        #[cfg(unix)]
+        let mut c = if solid_kind(kind) {
+            let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, "nice");
+            c.args(["-n", "10"]).arg(&self.bin);
+            c
+        } else {
+            crate::proc::tokio_cmd(crate::proc::Kind::Local, &self.bin)
+        };
+        #[cfg(windows)]
+        let mut c = {
+            let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, &self.bin);
+            if solid_kind(kind) {
+                const BELOW_NORMAL: u32 = 0x0000_4000;
+                c.creation_flags(crate::plat::proc::NO_WINDOW | BELOW_NORMAL);
+            }
+            c
+        };
         if !root.is_empty() { c.env("BACKPLANE_PLOT_ROOT", root); }
         if asked { c.env("BACKPLANE_PLOT_ASKED", "1"); }
         c.arg("--plot").arg(kind.to_string()).arg(file).arg(self.infos(ky)).stdin(std::process::Stdio::null()).kill_on_drop(false);
@@ -944,7 +989,7 @@ impl Plots {
             { let mut st = self.st.lock().unwrap();
               // clients that went away
               let gone: Vec<u64> = st.subs.keys().chain(st.waiting.keys()).copied().filter(|c| !hub.is_attached(*c)).collect();
-              for c in gone { st.subs.remove(&c); st.client_kept_chunks.remove(&c); st.sets.remove(&c); st.sheet_sent.retain(|(cl, _), _| *cl != c); st.waiting.remove(&c); }
+              for c in gone { st.subs.remove(&c); st.left.remove(&c); st.client_kept_chunks.remove(&c); st.sets.remove(&c); st.sheet_sent.retain(|(cl, _), _| *cl != c); st.waiting.remove(&c); }
               self.gc(&mut st);
               if st.subs.is_empty() && st.waiting.is_empty() { st.polling = false; return }
               let watched: std::collections::HashSet<String> = st.subs.values().flatten().map(|s| s.key.clone()).collect();
@@ -1072,8 +1117,10 @@ fn resolve_tree_file(root: &str, own_sch: &str, path: &str, tree: &str) -> Strin
     tree_root(own_sch, path, &inferred)
 }
 /// Hist.key.family for a live source: "kind|root|path" with the path's family (the live file a version is of).
+/// Net-Color board plots (`5|`) share the normal board family (`0|`) so toggling Net-Color preserves the viewer's camera pan & zoom.
 pub fn family(ky: &str) -> String {
     let mut it = ky.splitn(3, '|'); let (k, r, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+    let k = if k == "5" { "0" } else { k };
     format!("{k}|{r}|{}", live_path(p))
 }
 
@@ -1151,7 +1198,11 @@ impl RpcHandler for KicadRpc {
                         self.0.set_kept_chunks(who.client, hashes);
                     }
                     let keys = if kind == "split" { self.0.watch_split(hub, who.client, &root, &path, &tree, &board, force) }
-                    else { self.0.watch(hub, who.client, kind_of(&kind), &root, &path, &tree, kept_of(&k), force) };
+                    else {
+                        // keptModels: the 3D sources whose models the client still holds (the desktop's few kept 3D pages)
+                        let holds: Vec<String> = p.get("keptModels").and_then(Value::as_array).into_iter().flatten().take(16).filter_map(|v| v.as_str().map(str::to_string)).collect();
+                        self.0.watch_holding(hub, who.client, kind_of(&kind), &root, &path, &tree, kept_of(&k), force, &holds)
+                    };
                     if crate::session::finish_watch(who.client, ticket, p) { hub.bump_views(); }
                     vec![json!({"t":"reply","id":id,"ok":true,"result":{"keys":keys}})]
                 }
@@ -1166,7 +1217,7 @@ impl RpcHandler for KicadRpc {
                     let mut views = vec![]; let mut tiles: serde_json::Map<String, Value> = serde_json::Map::new();
                     for src in list {
                         let (tile, kind, path) = (src["tile"].as_str().unwrap_or(""), src["kind"].as_str().unwrap_or(""), src["path"].as_str().unwrap_or("").to_string());
-                        let Some(k) = kind_of(kind).filter(|k| *k <= 2) else { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile watches a board, a schematic or a 3D model"})] };
+                        let Some(k) = kind_of(kind).filter(|k| *k <= 2 || *k == plotgen::NETCOLOR) else { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile watches a board, a schematic or a 3D model"})] };
                         if tile.is_empty() || tile.len() > 32 { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile has an id"})] }
                         let tree = src["tree"].as_str().unwrap_or("");
                         if !tree.is_empty() && !super::known_root(hub, &root, tree).await { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that folder is not in this project"})] }
@@ -1202,9 +1253,10 @@ impl RpcHandler for KicadRpc {
                 },
                 "kicad.warm" => { // the saved versions before and after a step, plotted ahead
                     let (kind, root) = (s("kind"), s("root"));
+                    let k = kind_of(&kind).filter(|k| *k <= 1 || *k == plotgen::NETCOLOR).unwrap_or(0);
                     for path in [s("before"), s("after")] {
                         if path.is_empty() || !super::known_root(hub, &root, &path).await { continue }
-                        self.0.warm(hub, if kind == "schematic" { 1 } else { 0 }, &root, &path);
+                        self.0.warm(hub, k, &root, &path);
                     }
                     vec![json!({"t":"reply","id":id,"ok":true})]
                 }
@@ -1240,6 +1292,26 @@ impl RpcHandler for KicadRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A thread switched away from and back to: the 3D model this client was sent is not sent again while the client still holds it and the
+    /// hub's model is the one sent; a client that dropped it, a model made again, or one past LEFT_MODELS is sent whole.
+    #[test] fn a_model_left_by_a_switch_is_not_sent_again_while_the_client_holds_it() {
+        let m = |b: u8| vec![b; 8];
+        let mut left = vec![];
+        leave_models(&mut left, vec![("2|/a|".into(), m(1), 5)]);
+        assert_eq!(take_left(&mut left, "2|/a|", true, Some(&m(1))), Some((m(1), 5)), "held and unchanged: its 5 part frames count as sent");
+        assert!(left.is_empty(), "taken once (it is watched again)");
+        leave_models(&mut left, vec![("2|/a|".into(), m(1), 5)]);
+        assert_eq!(take_left(&mut left, "2|/a|", false, Some(&m(1))), None, "the client let it go: sent again");
+        leave_models(&mut left, vec![("2|/a|".into(), m(1), 5)]);
+        assert_eq!(take_left(&mut left, "2|/a|", true, Some(&m(2))), None, "the board changed meanwhile");
+        leave_models(&mut left, vec![("2|/a|".into(), m(1), 5)]);
+        assert_eq!(take_left(&mut left, "2|/a|", true, None), None, "no model made yet");
+        for i in 0..LEFT_MODELS + 2 { leave_models(&mut left, vec![(format!("2|/m{i}|"), m(i as u8), 0)]); }
+        assert_eq!(left.len(), LEFT_MODELS);
+        assert!(take_left(&mut left, "2|/m0|", true, Some(&m(0))).is_none(), "the oldest went");
+        leave_models(&mut left, vec![(format!("2|/m{}|", LEFT_MODELS + 1), m(9), 3)]);
+        assert_eq!(left.iter().filter(|l| l.0 == format!("2|/m{}|", LEFT_MODELS + 1)).count(), 1, "left again: one record");
+    }
     /// watch.wait.adapt: a change puts the pace back to fast at once; quiet grows it by half up to POLL_MAX; it never dips below fast.
     #[test] fn a_quiet_poll_waits_longer_and_a_change_resets_it() {
         let mut w = POLL_MS;
@@ -1944,5 +2016,20 @@ mod tests {
         let parent_rev = recv_rev(&mut out, &ky_parent, "").await.expect("parent sheet navigation works");
         assert!(!parent_rev.is_empty());
         plots.stop(5);
+    }
+
+    #[tokio::test]
+    async fn solid_readers_never_block_2d_schematic_readers() {
+        let home = crate::plat::tmp::dir("separate-2d-3d-readers");
+        let plots = Plots::new(&home);
+        // Exhaust every 3D/Mech permit and hold the solid mutex (simulating slow STEP/SolidCraft conversions).
+        let _solid_guard = plots.solid.lock().await;
+        let _s1 = plots.solid_readers.acquire().await.unwrap();
+        let _s2 = plots.solid_readers.acquire().await.unwrap();
+        assert_eq!(plots.solid_readers.available_permits(), 0);
+        // 2D schematic & board reader slots remain immediately available with zero blocking.
+        assert_eq!(plots.readers.available_permits(), READERS);
+        let p2d = plots.readers.try_acquire();
+        assert!(p2d.is_ok(), "2D schematic/board reads must never wait on 3D/Mech slots");
     }
 }

@@ -27,9 +27,10 @@ const ROUNDS: usize = 5;
 
 // ---------- Env and resolution ----------
 
-/// The variables a model path is expanded with.
+/// The variables a model path is expanded with, plus all discovered KiCad 3D model root directories
+/// (so models installed in a secondary KiCad version dir still resolve if the primary lacks them).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Env { vars: BTreeMap<String, String> }
+pub struct Env { vars: BTreeMap<String, String>, extra_3d_dirs: Vec<PathBuf> }
 
 fn is_model_var(n: &str) -> Option<u32> {
     let rest = n.strip_prefix("KICAD")?.strip_suffix("_3DMODEL_DIR")?;
@@ -59,6 +60,23 @@ impl Env {
             "/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels",
             "/Applications/KiCad.app/Contents/SharedSupport/3dmodels"].iter().map(PathBuf::from).collect();
         if !home.is_empty() { dirs.push(PathBuf::from(&home).join(".local/share/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels")) }
+        #[cfg(windows)]
+        {
+            let mut win_dirs: Vec<(Vec<u64>, PathBuf)> = vec![];
+            for env_var in ["ProgramFiles", "ProgramW6432"] {
+                if let Some(root) = std::env::var_os(env_var) {
+                    let kicad = PathBuf::from(root).join("KiCad");
+                    for e in std::fs::read_dir(&kicad).into_iter().flatten().flatten() {
+                        let d = e.path().join("share").join("kicad").join("3dmodels");
+                        if d.is_dir() { win_dirs.push((version_key(&e.file_name().to_string_lossy()), d)) }
+                    }
+                    let flat = kicad.join("share").join("kicad").join("3dmodels");
+                    if flat.is_dir() { win_dirs.push((vec![0], flat)) }
+                }
+            }
+            win_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, d) in win_dirs { dirs.push(d); }
+        }
         if let Some(c) = kicad_cli.and_then(|c| c.parent()) { dirs.insert(0, c.join("..").join("share").join("kicad").join("3dmodels")) }
         Env::build(std::env::vars().collect(), &roots, &dirs, prefer.as_deref())
     }
@@ -82,12 +100,31 @@ impl Env {
                 if let Some(s) = v.as_str() { if !s.is_empty() { vars.entry(k.clone()).or_insert_with(|| s.to_string()); } }
             }
         }
-        if let Some(d) = dirs.iter().find(|d| d.is_dir()) {
+        let mut extra_3d_dirs: Vec<PathBuf> = vec![];
+        for d in dirs.iter().filter(|d| d.is_dir()) {
+            if !extra_3d_dirs.contains(d) { extra_3d_dirs.push(d.clone()); }
+        }
+        if let Some(d) = extra_3d_dirs.first() {
             let d = d.to_string_lossy().into_owned();
             for n in 6..=10 { vars.entry(format!("KICAD{n}_3DMODEL_DIR")).or_insert_with(|| d.clone()); }
             vars.entry("KISYS3DMOD".into()).or_insert(d);
         }
-        Env { vars }
+        Env { vars, extra_3d_dirs }
+    }
+    /// All distinct existing 3D model root dirs (explicit `KICAD*_3DMODEL_DIR` vars + all discovered system dirs).
+    fn all_3d_dirs(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = vec![];
+        let mut push = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && p.is_dir() && !out.contains(&p) { out.push(p); }
+        };
+        let mut kv: Vec<(u32, &str)> = self.vars.iter()
+            .filter_map(|(k, v)| (!v.is_empty()).then(|| is_model_var(k).map(|n| (n, v.as_str()))).flatten())
+            .collect();
+        kv.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, v) in kv { push(PathBuf::from(v)); }
+        if let Some(v) = self.vars.get("KISYS3DMOD").filter(|v| !v.is_empty()) { push(PathBuf::from(v)); }
+        for d in &self.extra_3d_dirs { push(d.clone()); }
+        out
     }
 }
 
@@ -110,20 +147,47 @@ fn expand_at(raw: &str, board_dir: &Path, env: &Env, depth: u8) -> Option<String
     Some(out)
 }
 
+fn check_model_file(c: &Path) -> Option<PathBuf> {
+    if is_wrl(c) {
+        for e in ["step", "stp", "STEP", "STP"] {
+            let s = c.with_extension(e);
+            if s.is_file() { return Some(s) }
+        }
+    }
+    if c.is_file() { return Some(c.to_path_buf()) }
+    None
+}
+
+/// Extract the relative tail after a `${KICADn_3DMODEL_DIR}/` or `${KISYS3DMOD}/` prefix, if present.
+fn strip_kicad_3d_var(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("${").or_else(|| raw.strip_prefix("$("))?;
+    let end = rest.find(['}', ')'])?;
+    let var = &rest[..end];
+    if is_model_var(var).is_none() && var != "KISYS3DMOD" { return None }
+    let tail = rest[end + 1..].trim_start_matches(['/', '\\']);
+    (!tail.is_empty()).then_some(tail)
+}
+
 /// A model reference to the file to convert: variables expanded, a relative path from the board's folder (else under the 3D model dir),
 /// a STEP of the same stem preferred over a `.wrl` (as kicad-cli's `--subst-models`), else the file as named. None: no such file.
 pub fn resolve(raw: &str, board_dir: &Path, env: &Env) -> Option<PathBuf> {
-    let s = expand(raw.trim(), board_dir, env)?;
+    let raw = raw.trim();
+    let s = expand(raw, board_dir, env)?;
     if s.is_empty() { return None }
     let p = PathBuf::from(&s);
     let mut cands = vec![];
-    if p.is_absolute() { cands.push(p) } else {
+    if p.is_absolute() { cands.push(p.clone()) } else {
         cands.push(board_dir.join(&p));
         if let Some(m) = env.get("KICAD10_3DMODEL_DIR") { cands.push(Path::new(m).join(&p)) }
     }
-    for c in cands {
-        if is_wrl(&c) { for e in ["step", "stp", "STEP", "STP"] { let s = c.with_extension(e); if s.is_file() { return Some(s) } } }
-        if c.is_file() { return Some(c) }
+    for c in &cands {
+        if let Some(hit) = check_model_file(c) { return Some(hit) }
+    }
+    let tail = strip_kicad_3d_var(raw).map(Path::new).or_else(|| (!p.is_absolute()).then_some(p.as_path()))?;
+    if tail.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        for d in env.all_3d_dirs() {
+            if let Some(hit) = check_model_file(&d.join(tail)) { return Some(hit) }
+        }
     }
     None
 }
@@ -164,7 +228,7 @@ pub fn embedded(bytes: &[u8], dir: &Path) -> HashMap<String, PathBuf> {
             } else { packed };
             let _ = std::fs::create_dir_all(dir);
             let tmp = dir.join(format!(".{}.{}.part", file.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-            if std::fs::write(&tmp, &data).is_err() || std::fs::rename(&tmp, &file).is_err() { let _ = std::fs::remove_file(&tmp); continue }
+            if std::fs::write(&tmp, &data).is_err() || crate::plat::fs::rename(&tmp, &file).is_err() { let _ = std::fs::remove_file(&tmp); continue }
         }
         out.insert(name.to_string(), file);
     }
@@ -372,10 +436,25 @@ fn run(opts: Opts, cache: &Cache, mut misses: Vec<Job>, tools: &[Mesher], stop: 
 }
 
 fn nice_cmd(program: &str, nice: i32) -> std::process::Command {
-    let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, "nice");
-    c.args(["-n", &nice.clamp(0, 19).to_string(), program]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir("/");
-    // a group of its own: FreeCAD's AppImage forks a helper that holds its FUSE mount, and a stop must take that down too (`end`)
-    #[cfg(unix)] { use std::os::unix::process::CommandExt; c.process_group(0); }
+    #[cfg(unix)]
+    let mut c = {
+        use std::os::unix::process::CommandExt;
+        let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, "nice");
+        c.args(["-n", &nice.clamp(0, 19).to_string(), program]);
+        // a group of its own: FreeCAD's AppImage forks a helper that holds its FUSE mount, and a stop must take that down too (`end`)
+        c.process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL: u32 = 0x0000_4000;
+        let _ = nice;
+        let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, program);
+        c.creation_flags(crate::plat::proc::NO_WINDOW | BELOW_NORMAL);
+        c
+    };
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir(std::path::MAIN_SEPARATOR_STR);
     c
 }
 /// A worker ended: first left to exit by itself (it may be writing its last model), then its whole group asked to stop, then made to.
@@ -694,6 +773,17 @@ mod tests {
         let old = Env::empty().with("KICAD7_3DMODEL_DIR", &lib.to_string_lossy());
         assert_eq!(resolve("${KICAD10_3DMODEL_DIR}/a.3dshapes/r.step", &board, &old), Some(lib.join("a.3dshapes/r.step")), "another version's dir stands in");
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn secondary_roots_resolve_only_the_requested_model() {
+        let d = dir("secondary");
+        let lib10 = d.join("10");
+        let lib9 = d.join("9");
+        let legacy = lib9.join("Legacy.3dshapes/Part.step");
+        touch(&legacy);
+        touch(&lib10.join("Connector_USB.3dshapes/USB_C_Receptacle_Other.step"));
+        let env = Env::build(vec![], &[], &[lib10, lib9], None);
+        assert_eq!(resolve("${KICAD10_3DMODEL_DIR}/Legacy.3dshapes/Part.step", &d, &env), Some(legacy));
+        assert_eq!(resolve("${KICAD10_3DMODEL_DIR}/Connector_USB.3dshapes/USB_C_Receptacle_Missing.step", &d, &env), None);
     }
     #[test] fn env_layers_process_then_kicad_common_then_defaults() {
         let d = dir("env"); let cfg = d.join("kicad"); let m = d.join("models"); std::fs::create_dir_all(&m).unwrap();

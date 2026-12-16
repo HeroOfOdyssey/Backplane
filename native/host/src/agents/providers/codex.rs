@@ -54,4 +54,14 @@ mod tests {
         let mut d = CodexDriver::new(); assert_eq!(d.on_line(&serde_json::json!({"type":"item.delta","text":"x"})).shapes.len(), 1); assert!(d.on_line(&Value::String("warning".into())).shapes.is_empty());
         assert!(super::super::driver("codex").is_some());
     }
+    #[test] fn a_codex_exit_keeps_its_scrubbed_stderr_and_gains_the_windows_hints() {
+        // the driver has no exit words of its own: the exit row is rules::exit_why_stderr (agents/mod.rs `gone`), then codex::enrich_error
+        assert!(CodexDriver::new().exit_why(1).is_none());
+        let msg = crate::agents::rules::exit_why_stderr(1, "Error: config profile `bp-9-0` not found token=SECRET123");
+        assert!(msg.contains("agent exited with code 1") && msg.contains("bp-9-0") && !msg.contains("SECRET123"), "{msg}");
+        let enriched = c::enrich_error(msg, "auto", true);
+        assert!(enriched.contains("v0.167+"), "{enriched}");
+        let e206 = c::enrich_error(crate::agents::rules::exit_why_stderr(1, "The filename or extension is too long. (os error 206)"), "auto", true);
+        assert!(e206.contains("os error 206") && e206.contains("Full access"), "{e206}");
+    }
 }
