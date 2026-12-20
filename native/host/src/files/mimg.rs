@@ -3,13 +3,13 @@
 //! effects/message_image.js, core/images): `<home>/message-images/<sha256>.<ext>` plus a ref `<sha256(entry NUL path)>.json`
 //! naming it. The route serves only a snapshot a ref names (the message's own text granted the path); the credential must be the
 //! hub's own (Conn.allowed AND Auth.credential), not a browser's cross-site request. The snapshot code is hub's, line for line:
-//! raster signatures only (no SVG/HTML renamed to .png), 24 MiB encoded, 32 megapixels decoded, no symlink anywhere on the source path,
+//! raster signatures only (no SVG/HTML renamed to .png), 32 MiB encoded, 32 megapixels decoded, no symlink anywhere on the source path,
 //! the file read once with O_NOFOLLOW and checked unchanged. Older messages that no ref names answer 404 (hub looks their text up in
 //! store.db; this hub keeps no entry-id index) - stated limitation.
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::{Path, PathBuf}}; use crate::plat::fs::{MetadataExt, OpenOptionsExt};
 
-pub const MI_BYTES: u64 = 24 * 1024 * 1024;
+pub const MI_BYTES: u64 = 32 * 1024 * 1024;
 pub const MI_PIXELS: u64 = 32 * 1024 * 1024;
 const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
 
@@ -131,7 +131,7 @@ fn read_opened_image(mut f: std::fs::File, st: &std::fs::Metadata) -> Result<Vec
     if after.len() != st.len() || after.mtime() != st.mtime() || after.mtime_nsec() != st.mtime_nsec() || after.ctime() != st.ctime() || after.ctime_nsec() != st.ctime_nsec() { return Err("Image changed") }
     Ok(b)
 }
-/// mi_regular + mi_read: a regular file (not a link), 1..=24 MiB, opened without following, unchanged while read.
+/// mi_regular + mi_read: a regular file (not a link), 1..=32 MiB, opened without following, unchanged while read.
 pub fn read_image(file: &Path) -> Result<Vec<u8>, &'static str> {
     let before = std::fs::symlink_metadata(file).map_err(|_| "Image unavailable")?;
     if !before.is_file() || before.file_type().is_symlink() || before.len() == 0 || before.len() > MI_BYTES { return Err("Image unavailable") }
@@ -339,6 +339,16 @@ Wide chip — {dir}/h.png;\n\nFolder: `{dir}`\n- i.png — the last\n- missing.p
         assert!(set_thread(&home, "m1", &fs, "t9")); assert_eq!(lookup(&home, "m1", &fs).unwrap().thread.as_deref(), Some("t9"));
         assert!(!set_thread(&home, "nope", &fs, "t9"));
     }
+    #[test] fn inline_image_byte_limit_is_inclusive() {
+        let dir = tmp("size-limit");
+        let path = dir.join("image.png");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(32 << 20).unwrap();
+        assert_eq!(read_image(&path).unwrap().len(), 32 << 20);
+        file.set_len((32 << 20) + 1).unwrap();
+        assert!(read_image(&path).is_err());
+    }
+
     #[test] fn snapshot_refs_and_refusals() {
         let home = tmp("home"); let src = tmp("src"); let f = src.join("p.png"); std::fs::write(&f, png(8, 8)).unwrap();
         let fs = f.to_string_lossy().into_owned();
@@ -350,7 +360,7 @@ Wide chip — {dir}/h.png;\n\nFolder: `{dir}`\n- i.png — the last\n- missing.p
         assert!(snapshot(&home, "m2", &fs, "t1").is_err());
         // refusals: a link anywhere on the path, a non-raster, a relative path, "..", a big file
         let real = src.join("real"); std::fs::create_dir_all(&real).unwrap(); std::fs::write(real.join("a.png"), png(4, 4)).unwrap(); crate::plat::fs::symlink(&real, src.join("ln")).unwrap();
-        crate::plat::fs::symlink(real.join("a.png"), src.join("l.png")).unwrap(); std::fs::write(src.join("x.png"), b"<svg/>").unwrap(); std::fs::write(src.join("big.png"), vec![0u8; 25 << 20]).unwrap();
+        crate::plat::fs::symlink(real.join("a.png"), src.join("l.png")).unwrap(); std::fs::write(src.join("x.png"), b"<svg/>").unwrap(); std::fs::write(src.join("big.png"), vec![0u8; MI_BYTES as usize + 1]).unwrap();
         for bad in [src.join("ln/a.png"), src.join("l.png"), src.join("x.png"), src.join("big.png"), src.join("none.png"), PathBuf::from("rel/a.png"), src.join("real/../real/a.png")] { assert!(snapshot(&home, "m3", &bad.to_string_lossy(), "t").is_err(), "{bad:?}") }
         assert!(snapshot(&home, "m3", &real.join("a.png").to_string_lossy(), "t").is_ok());
         // a ref pointing at something that is not its own hash is refused; ref names are hub's hash of entry NUL path

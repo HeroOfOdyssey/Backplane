@@ -19,7 +19,7 @@ pub fn start(hub: &Arc<Hub>) {
     let h = hub.clone();
     tokio::spawn(async move { retain_loop(h, retained).await });
 }
-/// The longest a request waits for the snapshot loop to catch up with the log (a message naming several 24 MiB images is read, hashed and written one at a time).
+/// The longest a request waits for the snapshot loop to catch up with the log (a message naming several 32 MiB images is read, hashed and written one at a time).
 const CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
 const CHUNK: usize = 200;
 

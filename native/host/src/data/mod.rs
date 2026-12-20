@@ -1154,13 +1154,19 @@ async fn message_image(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     use base64::Engine;
     let (entry, path) = (s(p, "entry"), s(p, "path"));
     let snap = crate::files::imgroutes::find_snapshot(hub, None, entry, path).await.ok_or_else(|| err("image unavailable"))?;
-    let file = snap.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&file)).await.map_err(|_| err("image unavailable"))?.map_err(|_| err("image unavailable"))?;
-    if bytes.len() > MAX_ATTACH_BYTES { return Err(err("image too large for the phone")) }
+    // Blob clients download the snapshot directly. Keep legacy base64 replies
+    // within their original frame budget, independent of the upload limit.
+    let meta_only = p["metaOnly"] == true;
+    let home = hub.cfg.home.clone();
     let mime = crate::files::fm::ctype(&snap.path.to_string_lossy());
-    let sha = crate::files::blob::register_bytes(&hub.cfg.home, snap.path, mime, &bytes);
+    let (bytes, sha) = tokio::task::spawn_blocking(move || {
+        let bytes = crate::files::mimg::read_image(&snap.path).map_err(|_| err("image unavailable"))?;
+        if !meta_only && bytes.len() > MAX_ATTACH_BYTES { return Err(err("image too large for the phone")) }
+        let sha = crate::files::blob::register_message_image(&home, snap.path, mime, &bytes);
+        Ok((bytes, sha))
+    }).await.map_err(|_| err("image unavailable"))??;
     let mut out = json!({"mime":mime,"sha256":sha,"bytes":bytes.len(),"blob":format!("/blob/{sha}")});
-    if p["metaOnly"] != true { out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes)); }
+    if !meta_only { out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes)); }
     Ok(out)
 }
 /// `attachment.get {id}`: an image a message carries, from the thread's folder; the id names the thread and the stored file.
