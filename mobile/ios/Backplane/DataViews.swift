@@ -2563,7 +2563,10 @@ struct DataThreadView: View {
                 .accessibilityLabel(Tr.t("Attach pictures")).accessibilityIdentifier("data.attach")
                 let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pending.isEmpty && pendingFiles.isEmpty
                 if running && blank {
-                    Button(Tr.t("Stop")) { Task { await client.interrupt(id) } }.buttonStyle(DButton(danger: true)).accessibilityLabel(Tr.t("Stop")).accessibilityIdentifier("thread.send")
+                    Button(Tr.t("Stop")) {
+                        if let lastSend, lastSend.thread == id, ContinuousClock.now < lastSend.stopAllowedAt { return }
+                        Task { await client.interrupt(id) }
+                    }.buttonStyle(DButton(danger: true)).accessibilityLabel(Tr.t("Stop")).accessibilityIdentifier("thread.send")
                 } else {
                     let sendLbl = client.commandOf(text)?.label ?? (planPrimary ? Tr.k("gpui.mgmt.plan.tab") : Tr.t("Send"))
                     Button(streamed(client.commandOf(text) != nil ? Tr.t(sendLbl) : sendLbl)) { send() }.buttonStyle(DButton(primary: true)).disabled(blank || !uploading.isEmpty).accessibilityIdentifier("thread.send")
@@ -2624,10 +2627,14 @@ struct DataThreadView: View {
             } catch { notice = (error as? DError)?.message ?? "That could not be done." }
         }
     }
+    @State private var lastSend: (thread: String, stopAllowedAt: ContinuousClock.Instant)?
+
     private func send() {
         let t = text
         guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty || !pendingFiles.isEmpty, uploading.isEmpty else { return }
         if client.commandOf(t) != nil { run(t); return }
+        lastSend = (id, ContinuousClock.now.advanced(by: .milliseconds(300)))
+        ComposerHandle.view?.resignFirstResponder()
         let (images, files) = client.takePendingAttachments(id)
         text = ""; userScrolling = false; userHasScrolled = false; atEnd = true
         // a dictated draft goes marked as spoken (the agent is told; edited when typed in)
