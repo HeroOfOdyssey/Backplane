@@ -1536,6 +1536,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
     LaunchedEffect(id, thread?.state, DataClient.conn) { if (DataClient.conn == DataClient.Conn.ONLINE && !DataClient.has("open") && thread?.state != "working") runCatching { DataClient.buyOf(id) }.onSuccess { buy = it } }
     val startBuy: () -> Unit = { if (!buying) { buying = true; scope.launch { try { val t = DataClient.buy(id); if (t.isNotEmpty()) go(t) } catch (e: Exception) { notice = e.message ?: Msg.android_buy_failed } finally { buying = false } } } }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    var stopAllowedAt by remember(id) { mutableStateOf(0L) }
     // Choose a file (a datasheet, a CSV): sent to the hub at once, as the desktop's paperclip does; a chip with its name until the message goes
     val pendingFiles = remember(id) { DataClient.pendingFiles(id) }
     var uploading by remember(id) { mutableStateOf("") }
@@ -1813,12 +1814,15 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                     else micAsk.launch(android.Manifest.permission.RECORD_AUDIO)
                 }
                 val blank = draft.isBlank() && pending.isEmpty() && pendingFiles.isEmpty()
-                if (running && blank) DBtn(Msg.composer_stop, false, modifier = Modifier.height(40.dp).testTag("thread.stop"), danger = true) { DataClient.interrupt(id) }
+                if (running && blank) DBtn(Msg.composer_stop, false, modifier = Modifier.height(40.dp).testTag("thread.stop"), danger = true) {
+                    if (android.os.SystemClock.uptimeMillis() >= stopAllowedAt) DataClient.interrupt(id)
+                }
                 else DBtn(word?.label?.let(Tr::t) ?: (if (planPrimary) Msg.gpui_mgmt_plan_tab else Msg.composer_send), true, !blank && uploading.isEmpty(), Modifier.height(40.dp).testTag("thread.send")) {
                     notice = ""; existing = null
                     // sent: the keyboard goes away, so the reply has the screen (a tap on the box brings it back)
                     // (focus first: the keyboard's word in progress is committed before the box empties, never after it)
                     if (word == null) {
+                        stopAllowedAt = android.os.SystemClock.uptimeMillis() + 300
                         val text = draft; focus.clearFocus()
                         val (imgs, files) = DataClient.takePendingAttachments(id)
                         val hasAtt = imgs.isNotEmpty() || files.isNotEmpty()
