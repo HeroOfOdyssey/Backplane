@@ -28,6 +28,7 @@ const MAX_BLOB_BYTES: u64 = 16 << 20; // 16 MiB
 struct Entry {
     path: PathBuf,
     mime: String,
+    limit: u64,
 }
 
 #[derive(Default)]
@@ -60,29 +61,21 @@ pub fn register_file(home: &Path, path: PathBuf, mime: &str) -> Option<(String, 
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    let sha = hex::encode(Sha256::digest(&bytes));
-    let key = (home.to_path_buf(), sha.clone());
-    let mut g = store().lock().unwrap();
-    if !g.by_key.contains_key(&key) {
-        g.order.push_back(key.clone());
-        while g.order.len() > MAX_BLOBS {
-            if let Some(old) = g.order.pop_front() {
-                g.by_key.remove(&old);
-            }
-        }
-    }
-    g.by_key.insert(
-        key,
-        Entry {
-            path,
-            mime: sanitize_mime(mime),
-        },
-    );
+    let sha = register_bytes(home, path, mime, &bytes);
     Some((sha, bytes.len() as u64))
 }
 
 /// Register already-read authorized bytes with their backing path (avoids a second disk read).
 pub fn register_bytes(home: &Path, path: PathBuf, mime: &str, bytes: &[u8]) -> String {
+    register_with_limit(home, path, mime, bytes, MAX_BLOB_BYTES)
+}
+
+/// Only validated message snapshots use the larger inline image budget.
+pub(crate) fn register_message_image(home: &Path, path: PathBuf, mime: &str, bytes: &[u8]) -> String {
+    register_with_limit(home, path, mime, bytes, super::mimg::MI_BYTES)
+}
+
+fn register_with_limit(home: &Path, path: PathBuf, mime: &str, bytes: &[u8], limit: u64) -> String {
     let sha = hex::encode(Sha256::digest(bytes));
     let key = (home.to_path_buf(), sha.clone());
     let mut g = store().lock().unwrap();
@@ -99,6 +92,7 @@ pub fn register_bytes(home: &Path, path: PathBuf, mime: &str, bytes: &[u8]) -> S
         Entry {
             path,
             mime: sanitize_mime(mime),
+            limit,
         },
     );
     sha
@@ -154,8 +148,14 @@ impl HttpHandler for BlobHttp {
             let path = entry.path.clone();
             let mime = entry.mime.clone();
             let hash_s = hash.to_string();
-            match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
-                Ok(Ok(bytes)) if (bytes.len() as u64) <= MAX_BLOB_BYTES => {
+            let limit = entry.limit;
+            match tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            }).await {
+                Ok(Ok(bytes)) if (bytes.len() as u64) <= limit => {
                     let actual = hex::encode(Sha256::digest(&bytes));
                     if actual != hash_s {
                         return blob_error("404 Not Found", "blob changed");
