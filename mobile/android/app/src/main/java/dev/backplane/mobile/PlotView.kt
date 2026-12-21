@@ -836,6 +836,7 @@ class PlotRenderer : GLSurfaceView.Renderer {
     @Volatile var grad: FloatArray? = null
     // each layer's colour on the viewer's light ground (empty: the chunks' own)
     @Volatile var look = IntArray(0)
+    @Volatile var inkBackground: Int? = null
     // the layers the user turned off, a bit each
     @Volatile var off = 0
     fun shown(layer: Int) = layer !in 0..31 || (off shr layer) and 1 == 0
@@ -987,7 +988,12 @@ class PlotRenderer : GLSurfaceView.Renderer {
             val c1 = caps.size / 5
             val t1 = tris.size / 2
             for (k in i until j) if (k in fresh) { caps.addAll(chunks[k].caps); tris.addAll(chunks[k].tris) }
-            val rgb = if (!first.own && first.layer in look.indices) look[first.layer] else first.color
+            val canvas = inkBackground
+            val rgb = when {
+                !first.own && first.layer in look.indices -> look[first.layer]
+                first.own && canvas != null && first.layer in 3..23 -> BoardProfiles.readable(first.color, canvas)
+                else -> first.color
+            }
             out.add(Layer(first.layer, floatArrayOf(((rgb shr 16) and 255) / 255f, ((rgb shr 8) and 255) / 255f, (rgb and 255) / 255f, first.alpha),
                 c0 until c1, c1 until caps.size / 5, t0 until t1, t1 until tris.size / 2))
             i = j
@@ -1685,8 +1691,10 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
         if (!fitted) refit()
     }
 
-    fun show(f: PlotFrame, bg: Int, slab: Int, look: IntArray) {
-        if (f === shown && look.contentEquals(renderer.look)) return
+    fun show(f: PlotFrame, bg: Int, slab: Int, look: IntArray, adjustInk: Boolean = false) {
+        val inkBackground = if (adjustInk) bg else null
+        if (f === shown && look.contentEquals(renderer.look) && renderer.inkBackground == inkBackground) return
+        renderer.inkBackground = inkBackground
         shown = f
         chunks = f.chunks
         renderer.bg = floatArrayOf(((bg shr 16) and 255) / 255f, ((bg shr 8) and 255) / 255f, (bg and 255) / 255f)

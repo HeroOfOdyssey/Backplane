@@ -30,7 +30,7 @@ pub struct PlotView {
     pub bounds: Option<Bounds<Pixels>>,
     /// The Layers menu is open; the focus key as the person reads it, for its tooltip.
     pub layers_open: bool, pub layers_key: String,
-    pub style_ui: crate::viewers::board_style::Editor,
+    pub style_ui: [crate::viewers::board_style::Editor; 2],
     /// The layers the plot on show has, a bit each, for the hub (viewers::layers::present_bits).
     pub present: u32,
     /// CPU ms of the last canvas paints (bounded), for the e2e `plot_paint` metric.
@@ -1286,7 +1286,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         let exact = key.clone(); // this very camera: what the probe's light is kept for
         let mut order_sig: Vec<(usize, u32)> = order.iter().map(|&(i, f)| (i, f.to_bits())).collect();
         order_sig.push((usize::MAX, light as u32));
-        order_sig.push((usize::MAX - 1, crate::viewers::board_style::generation()));
+        order_sig.push((usize::MAX - 1, crate::viewers::board_style::generation(crate::viewers::ae_theme::frame_kind(&fkey) & 7 == 1)));
         let (flat, moved) = match this.update(cx, |app, _| {
             let pv = app.screens.pv(slot);
             let geo = pv.tess.as_ref()?;

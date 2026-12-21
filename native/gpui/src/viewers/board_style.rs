@@ -1,4 +1,4 @@
-//! Per-device 2D PCB colors. Keep the renderer's hot path independent of storage and editor state.
+//! Per-device 2D board and schematic colors. Keep the renderer's hot path independent of storage and editor state.
 use super::ae_theme;
 use crate::{i18n::t, input::TextInput, theme, Backplane};
 use gpui::{prelude::*, *};
@@ -12,8 +12,13 @@ static PRESETS: LazyLock<serde_json::Value> = LazyLock::new(|| {
     ))
     .unwrap()
 });
-fn preset(key: &str) -> Colors {
-    PRESETS[key]
+fn preset(key: &str, schematic: bool) -> Colors {
+    let source = if schematic {
+        &PRESETS["schematic"]
+    } else {
+        &*PRESETS
+    };
+    source[key]
         .as_str()
         .unwrap()
         .split_whitespace()
@@ -36,6 +41,10 @@ const COUNT: usize = BUILTINS.len();
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Library {
+    #[serde(skip)]
+    schematic: bool,
+    #[serde(default)]
+    preserve_ink: bool,
     selected: usize,
     custom: Vec<(String, Colors)>,
     #[serde(default, rename = "presetCount")]
@@ -54,12 +63,22 @@ impl Library {
         self.preset_count = Some(COUNT);
         Some(self)
     }
-    fn read() -> Self {
+    fn read(schematic: bool) -> Self {
         if cfg!(test) {
-            return Self::default();
+            return Self {
+                schematic,
+                ..Self::default()
+            };
         }
-        crate::launch::saved_path()
-            .and_then(|p| std::fs::read(p.with_file_name("board-colors.json")).ok())
+        let mut lib = crate::launch::saved_path()
+            .and_then(|p| {
+                std::fs::read(p.with_file_name(if schematic {
+                    "schematic-colors.json"
+                } else {
+                    "board-colors.json"
+                }))
+                .ok()
+            })
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .and_then(Self::restore)
             .filter(|s| {
@@ -67,12 +86,18 @@ impl Library {
                     !name.trim().is_empty() && colors.iter().all(|c| *c <= 0xffffff)
                 })
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        lib.schematic = schematic;
+        lib
     }
     fn colors(&self, index: usize, light: bool) -> Colors {
         match index {
+            2 if self.schematic => {
+                let p = ae_theme::palette(light);
+                std::array::from_fn(|i| p.sch.get(i).map_or(p.sch_bg, |x| x.0))
+            }
             2 => ae_theme::palette(light).board.map(|(rgb, _)| rgb),
-            i if i < COUNT => preset(BUILTINS[i]),
+            i if i < COUNT => preset(BUILTINS[i], self.schematic),
             _ => self.custom[index - COUNT].1,
         }
     }
@@ -90,15 +115,20 @@ impl Library {
         }
     }
     fn install(mut self) -> std::io::Result<()> {
+        let schematic = self.schematic;
         self.preset_count = Some(COUNT);
         let path = crate::launch::saved_path()
             .ok_or(std::io::ErrorKind::NotFound)?
-            .with_file_name("board-colors.json");
+            .with_file_name(if schematic {
+                "schematic-colors.json"
+            } else {
+                "board-colors.json"
+            });
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec(&self)?)?;
         std::fs::rename(tmp, path)?;
-        STATE.with_borrow_mut(|s| *s = State::new(self, s.generation.wrapping_add(1)));
+        state(schematic).with_borrow_mut(|s| *s = State::new(self, s.generation.wrapping_add(1)));
         Ok(())
     }
 }
@@ -119,10 +149,18 @@ impl State {
     }
 }
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::new(Library::read(), 0));
+    static STATE: RefCell<State> = RefCell::new(State::new(Library::read(false), 0));
+    static SHEET: RefCell<State> = RefCell::new(State::new(Library::read(true), 0));
 }
-pub fn color(layer: u32, fallback: u32) -> u32 {
-    STATE.with_borrow(|s| {
+fn state(schematic: bool) -> &'static std::thread::LocalKey<RefCell<State>> {
+    if schematic {
+        &SHEET
+    } else {
+        &STATE
+    }
+}
+pub fn color(schematic: bool, layer: u32, fallback: u32) -> u32 {
+    state(schematic).with_borrow(|s| {
         s.active
             .as_ref()
             .and_then(|c| c.get(layer as usize))
@@ -130,8 +168,30 @@ pub fn color(layer: u32, fallback: u32) -> u32 {
             .unwrap_or(fallback)
     })
 }
-pub fn generation() -> u32 {
-    STATE.with_borrow(|s| s.generation)
+pub fn schematic_ink(rgb: u32, bg: u32) -> u32 {
+    if SHEET.with_borrow(|s| s.library.preserve_ink) {
+        return rgb;
+    }
+    let brightness =
+        |c: u32| ((c >> 16) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) as f64 / 1000.;
+    let (ink, paper) = (brightness(rgb), brightness(bg));
+    if (ink - paper).abs() >= 110. {
+        return rgb;
+    }
+    let (end, target) = if paper < 128. {
+        (255., paper + 110.)
+    } else {
+        (0., paper - 110.)
+    };
+    let blend = (target - ink) / (end - ink);
+    let channel = |shift: u32| {
+        let v = ((rgb >> shift) & 255) as f64;
+        (v + (end - v) * blend).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+pub fn generation(schematic: bool) -> u32 {
+    state(schematic).with_borrow(|s| s.generation)
 }
 
 #[derive(Default)]
@@ -165,7 +225,7 @@ fn field(cx: &mut Context<Backplane>, text: String, hint: String) -> Entity<Text
     cx.observe(&input, |_, _, cx| cx.notify()).detach();
     input
 }
-fn preview(colors: Colors) -> Div {
+fn preview(colors: Colors, schematic: bool) -> Div {
     div()
         .flex()
         .items_center()
@@ -173,25 +233,33 @@ fn preview(colors: Colors) -> Div {
         .px_2()
         .py_1()
         .bg(rgb(colors[24]))
-        .children([12, 5, 16].map(|i| div().size(px(9.)).bg(rgb(colors[i]))))
+        .children(
+            (if schematic { [14, 6, 17] } else { [12, 5, 16] })
+                .map(|i| div().size(px(9.)).bg(rgb(colors[i]))),
+        )
 }
 impl Editor {
     fn commit(&mut self, lib: Library) {
+        let schematic = lib.schematic;
         if lib.install().is_ok() {
             *self = Editor {
                 expanded: true,
                 ..Default::default()
             };
         } else {
-            self.error = Some(t("board.colors.failed"));
+            self.error = Some(if schematic {
+                t("schematic.colors.failed")
+            } else {
+                t("board.colors.failed")
+            });
         }
     }
-    fn save(&mut self, cx: &App) {
+    fn save(&mut self, cx: &App, schematic: bool) {
         let Some(draft) = &self.draft else { return };
-        if draft.generation != generation() {
+        if draft.generation != generation(schematic) {
             return;
         }
-        let mut lib = STATE.with_borrow(|s| s.library.clone());
+        let mut lib = state(schematic).with_borrow(|s| s.library.clone());
         let name = draft.name.read(cx).content.trim().to_owned();
         if name.is_empty()
             || name.chars().count() > 40
@@ -207,7 +275,11 @@ impl Editor {
         let mut colors = [0; 25];
         for (i, input) in draft.fields.iter().enumerate() {
             let Some(c) = parse(&input.read(cx).content) else {
-                self.error = Some(format!("{} · {}", label(i), t("board.colors.invalid")));
+                self.error = Some(format!(
+                    "{} · {}",
+                    label(i, schematic),
+                    t("board.colors.invalid")
+                ));
                 return;
             };
             colors[i] = c;
@@ -221,7 +293,14 @@ impl Editor {
         self.commit(lib);
     }
 }
-fn label(i: usize) -> String {
+fn label(i: usize, schematic: bool) -> String {
+    if schematic && i < 24 {
+        return t("schematic.colors.layers")
+            .split('|')
+            .nth(i)
+            .unwrap_or_default()
+            .into();
+    }
     match i {
         24 => t("board.colors.canvas"),
         23 => t("board.colors.via"),
@@ -234,9 +313,19 @@ fn label(i: usize) -> String {
             .into(),
     }
 }
-const FIRST: [usize; 8] = [24, 12, 5, 13, 16, 3, 22, 23];
-pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor) -> Div {
-    let lib = STATE.with_borrow(|s| s.library.clone());
+pub fn panel(
+    cx: &mut Context<Backplane>,
+    slot: usize,
+    light: bool,
+    ui: &Editor,
+    schematic: bool,
+) -> Div {
+    let first = if schematic {
+        [24, 14, 17, 6, 2, 7, 5, 12]
+    } else {
+        [24, 12, 5, 13, 16, 3, 22, 23]
+    };
+    let lib = state(schematic).with_borrow(|s| s.library.clone());
     let current = lib.selected;
     let c = |n: &str| theme::color(light, n);
     let button = |id: String| {
@@ -263,19 +352,31 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
         .child(
             button("board-style".into())
                 .justify_between()
-                .child(t("board.colors.title"))
-                .child(preview({
-                    let mut colors = lib.colors(current, light);
-                    if let Some(d) = ui.draft.as_ref().filter(|d| d.generation == generation()) {
-                        for i in [12, 5, 16, 24] {
-                            colors[i] = parse(&d.fields[i].read(cx).content).unwrap_or(colors[i]);
+                .child(if schematic {
+                    t("schematic.colors.title")
+                } else {
+                    t("board.colors.title")
+                })
+                .child(preview(
+                    {
+                        let mut colors = lib.colors(current, light);
+                        if let Some(d) = ui
+                            .draft
+                            .as_ref()
+                            .filter(|d| d.generation == generation(schematic))
+                        {
+                            for i in first {
+                                colors[i] =
+                                    parse(&d.fields[i].read(cx).content).unwrap_or(colors[i]);
+                            }
                         }
-                    }
-                    colors
-                }))
+                        colors
+                    },
+                    schematic,
+                ))
                 .child(if ui.expanded { "−" } else { "+" })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    let ui = &mut app.screens.plots[slot].style_ui;
+                    let ui = &mut app.screens.plots[slot].style_ui[schematic as usize];
                     ui.expanded = !ui.expanded;
                     cx.notify();
                 })),
@@ -283,7 +384,11 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
     if !ui.expanded {
         return body;
     }
-    if let Some(d) = ui.draft.as_ref().filter(|d| d.generation == generation()) {
+    if let Some(d) = ui
+        .draft
+        .as_ref()
+        .filter(|d| d.generation == generation(schematic))
+    {
         let box_for = |input: &Entity<TextInput>| {
             div()
                 .h(px(26.))
@@ -294,9 +399,9 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 .child(input.clone())
         };
         body = body.child(box_for(&d.name));
-        for i in FIRST
+        for i in first
             .into_iter()
-            .chain((0..24).filter(|i| d.more && !FIRST.contains(i)))
+            .chain((0..24).filter(|i| d.more && !first.contains(i)))
         {
             let color = parse(&d.fields[i].read(cx).content).unwrap_or(0);
             body = body.child(
@@ -310,7 +415,9 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                             .size(px(22.))
                             .cursor_pointer()
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if let Some(d) = &mut app.screens.plots[slot].style_ui.draft {
+                                if let Some(d) =
+                                    &mut app.screens.plots[slot].style_ui[schematic as usize].draft
+                                {
                                     d.picker = (d.picker != Some(i)).then_some(i);
                                 }
                                 cx.notify();
@@ -319,7 +426,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                             .border_color(c("line"))
                             .bg(rgb(color)),
                     )
-                    .child(div().flex_1().child(label(i)))
+                    .child(div().flex_1().child(label(i, schematic)))
                     .child(box_for(&d.fields[i]).w(px(96.))),
             );
             if d.picker == Some(i) {
@@ -362,7 +469,8 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 .child(t("board.colors.other"))
                 .child(if d.more { "−" } else { "+" })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(d) = &mut app.screens.plots[slot].style_ui.draft {
+                    if let Some(d) = &mut app.screens.plots[slot].style_ui[schematic as usize].draft
+                    {
                         d.more = !d.more;
                     }
                     cx.notify();
@@ -382,7 +490,8 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                             t("common.save")
                         })
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.screens.plots[slot].style_ui.save(cx);
+                            app.screens.plots[slot].style_ui[schematic as usize]
+                                .save(cx, schematic);
                             cx.notify();
                         })),
                 )
@@ -390,7 +499,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                     button("board-cancel".into())
                         .child(t("common.cancel"))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.screens.plots[slot].style_ui = Editor {
+                            app.screens.plots[slot].style_ui[schematic as usize] = Editor {
                                 expanded: true,
                                 ..Default::default()
                             };
@@ -399,17 +508,30 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 ),
         );
     } else {
+        if schematic {
+            body = body.child(
+                button("schematic-contrast".into())
+                    .child(if lib.preserve_ink { "○" } else { "✓" })
+                    .child(div().flex_1().child(t("schematic.colors.contrast")))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let mut next = SHEET.with_borrow(|s| s.library.clone());
+                        next.preserve_ink = !next.preserve_ink;
+                        app.screens.plots[slot].style_ui[1].commit(next);
+                        cx.notify();
+                    })),
+            );
+        }
         for i in 0..COUNT + lib.custom.len() {
             body = body.child(
                 button(format!("board-profile-{i}"))
-                    .child(preview(lib.colors(i, light)))
+                    .child(preview(lib.colors(i, light), schematic))
                     .child(div().flex_1().truncate().child(lib.name(i)))
                     .when(i == current, |d| d.text_color(c("accent")).child("✓"))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        let mut lib = STATE.with_borrow(|s| s.library.clone());
+                        let mut lib = state(schematic).with_borrow(|s| s.library.clone());
                         if i < COUNT + lib.custom.len() {
                             lib.selected = i;
-                            app.screens.plots[slot].style_ui.commit(lib);
+                            app.screens.plots[slot].style_ui[schematic as usize].commit(lib);
                         }
                         cx.notify();
                     })),
@@ -420,16 +542,16 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 .text_color(c("accent"))
                 .child(t("board.colors.edit"))
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    let lib = STATE.with_borrow(|s| s.library.clone());
+                    let lib = state(schematic).with_borrow(|s| s.library.clone());
                     let name = if lib.selected >= COUNT {
                         lib.name(lib.selected)
                     } else {
                         String::new()
                     };
-                    app.screens.plots[slot].style_ui = Editor {
+                    app.screens.plots[slot].style_ui[schematic as usize] = Editor {
                         expanded: true,
                         draft: Some(Draft {
-                            generation: generation(),
+                            generation: generation(schematic),
                             name: field(cx, name, t("board.colors.name")),
                             fields: lib
                                 .colors(lib.selected, light)
@@ -446,7 +568,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
         );
         if current >= COUNT {
             let confirm = ui.deleting;
-            let rev = generation();
+            let rev = generation(schematic);
             body = body.child(
                 button("board-delete".into())
                     .text_color(c("warn"))
@@ -456,9 +578,9 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                         t("common.delete")
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        let ui = &mut app.screens.plots[slot].style_ui;
-                        if confirm && rev == generation() {
-                            let mut lib = STATE.with_borrow(|s| s.library.clone());
+                        let ui = &mut app.screens.plots[slot].style_ui[schematic as usize];
+                        if confirm && rev == generation(schematic) {
+                            let mut lib = state(schematic).with_borrow(|s| s.library.clone());
                             lib.custom.remove(current - COUNT);
                             lib.selected = 0;
                             ui.commit(lib);
@@ -478,6 +600,21 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
 #[cfg(test)]
 mod tests {
     use super::{parse, Library, State, COUNT};
+    #[test]
+    fn schematic_palette_and_authored_ink_are_independent() {
+        let lib = Library {
+            schematic: true,
+            ..Library::default()
+        };
+        assert_eq!(lib.colors(0, true)[14], 0x4ae8c4);
+        assert_eq!(
+            lib.colors(2, false)[24],
+            super::ae_theme::palette(false).sch_bg
+        );
+        assert_ne!(lib.colors(2, true)[14], lib.colors(2, false)[14]);
+        assert_eq!(super::schematic_ink(0xffffff, 0x091523), 0xffffff);
+        assert_ne!(super::schematic_ink(0x143956, 0x091523), 0x143956);
+    }
     #[test]
     fn profile_roundtrip_and_classic() {
         let mut library = Library::default();

@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import presets from "../../assets/kicad/colors/board-profiles.json";
+import tables from "../../assets/kicad/colors/board-profiles.json";
 import { decodeProfiles } from "../src/viewers/board-style";
 import { aeCanvasBgCss, aeChunkColor, aeLayerSwatchRgb, aePalette } from "../src/viewers/ae-theme";
+
+const { schematic, ...presets } = tables;
 
 test("mobile presets and layer ordering match the desktop and browser tables", async () => {
   for (const path of ["mobile/ios/Backplane/BoardProfiles.swift", "mobile/android/app/src/main/java/dev/backplane/mobile/BoardProfiles.kt"]) {
     const source = await Bun.file(new URL("../../" + path, import.meta.url)).text();
-    for (const table of Object.values(presets)) expect(source).toContain('"' + table + '"');
+    for (const table of [...Object.values(presets), ...Object.values(schematic)]) expect(source).toContain('"' + table + '"');
   }
   for (const [key, palette] of Object.entries(presets)) {
     if (key === "layers") continue;
@@ -30,8 +32,8 @@ test("Midnight applies to boards, including hole fill, with existing alpha and e
     expect(aeChunkColor(light, "0|pcb", 5, 0, 1, false)[0]).toBe(0x168cb8);
     expect(aeChunkColor(light, "0|pcb", 12, 123, 0.4, true)).toEqual([123, 0.4]);
     expect(aeChunkColor(light, "8|diff", 27, 123, 0.4, false)).toEqual([123, 0.4]);
-    expect(aeChunkColor(light, "1|sch", 12, 0, 1, false)[0]).toBe(p.sch[12][0]);
-    expect(aeCanvasBgCss(light, "1|sch")).toBe(p.schBgCss);
+    expect(aeChunkColor(light, "1|sch", 12, 0, 1, false)[0]).toBe(0xb69cff);
+    expect(aeCanvasBgCss(light, "1|sch")).toBe("#091523");
     expect(aeCanvasBgCss(light, "2|gerber")).toBe(p.boardBgCss);
     expect(aeCanvasBgCss(light, "5|nets")).toBe(p.boardBgCss);
   }
@@ -49,4 +51,19 @@ test("discard corrupt, incomplete or out-of-range saved profiles", () => {
   }
   colors[0] = 0x1000000;
   expect(decodeProfiles(JSON.stringify(data)).selected).toBe(0);
+});
+
+test("schematic profiles keep the wire and junction paired, adapt annotations and preserve marks", () => {
+  for (const palette of Object.values(schematic)) {
+    expect(palette).toMatch(/^[0-9A-F]{6}( [0-9A-F]{6}){24}$/);
+    const colors = palette.split(" ");
+    expect(colors[14]).toBe(colors[16]);
+    expect(colors[14]).not.toBe(colors[12]);
+    expect(colors[17]).not.toBe(colors[24]);
+  }
+  expect(aeLayerSwatchRgb(true, "1|sheet", 14, 0)).toBe(0x4ae8c4);
+  expect(aeChunkColor(false, "1|sheet", 5, 0x143956, 0.5, true)[0]).not.toBe(0x143956);
+  expect(aeChunkColor(false, "1|sheet", 5, 0xffffff, 0.5, true)).toEqual([0xffffff, 0.5]);
+  expect(aeChunkColor(false, "1|sheet", 1, 0x143956, 0.5, true)).toEqual([0x143956, 0.5]);
+  expect(aeChunkColor(false, "9|diff", 27, 0x143956, 0.5, true)).toEqual([0x143956, 0.5]);
 });

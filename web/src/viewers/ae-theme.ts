@@ -2,7 +2,7 @@
 // Exact RGB + alpha values derived from `assets/kicad/colors/american-embedded-{dark,light}.json`
 // and verified against the vendored JSONs by `bp_kicad_core::ae_theme::tests::cross_client_tables_match_vendored_jsons`.
 
-import { boardColor, hex } from "./board-style";
+import { boardColor, schematicColor, schematicInk, hex } from "./board-style";
 
 export interface AePalette {
   readonly boardBg: number;
@@ -180,13 +180,13 @@ export function frameKindOf(frameKey: string): number {
 export function aeCanvasBgCss(light: boolean, frameKey: string): string {
   const p = aePalette(light);
   const kind = frameKindOf(frameKey) & 7;
-  return kind === 0 ? hex(boardColor(24, p.boardBg)) : kind === 1 ? p.schBgCss : p.boardBgCss;
+  return kind === 0 ? hex(boardColor(24, p.boardBg)) : kind === 1 ? hex(schematicColor(24, p.schBg)) : p.boardBgCss;
 }
 
 export function aeProbeDimCss(light: boolean, frameKey: string): string {
   const p = aePalette(light);
   const kind = frameKindOf(frameKey) & 7;
-  const c = kind === 0 ? boardColor(24, p.boardBg) : kind === 1 ? p.schBg : p.boardBg;
+  const c = kind === 0 ? boardColor(24, p.boardBg) : kind === 1 ? schematicColor(24, p.schBg) : p.boardBg;
   const r = (c >>> 16) & 0xff;
   const g = (c >>> 8) & 0xff;
   const b = c & 0xff;
@@ -204,6 +204,9 @@ export function aeChunkColor(
   const kind = frameKindOf(frameKey);
   const isDiff = kind >= 8;
   const baseKind = kind & 7;
+  if (own && baseKind === 1 && layer >= 3 && layer < 24) {
+    return [schematicInk(chunkRgb, schematicColor(24, aePalette(light).schBg)), chunkAlpha];
+  }
   if (own || (isDiff && layer >= 26 && layer <= 28) || (isDiff && baseKind === 2)) {
     return [chunkRgb, chunkAlpha];
   }
@@ -215,12 +218,12 @@ export function aeChunkColor(
         ? (p.gerber[layer] ?? p.boardFallback)
         : (p.board[layer] ?? p.boardFallback);
   const effAlpha = isDiff ? entry[1] / 3 : entry[1] === 0 && chunkAlpha > 0 ? chunkAlpha : entry[1];
-  return [baseKind === 0 ? boardColor(layer, entry[0]) : entry[0], effAlpha];
+  return [baseKind === 0 ? boardColor(layer, entry[0]) : baseKind === 1 ? schematicColor(layer, entry[0]) : entry[0], effAlpha];
 }
 
 export function aeLayerSwatchRgb(light: boolean, frameKey: string, layer: number, fallback: number): number {
   const baseKind = frameKindOf(frameKey) & 7;
   const p = aePalette(light);
   const entry = baseKind === 1 ? p.sch[layer] : baseKind === 2 ? p.gerber[layer] : p.board[layer];
-  return baseKind === 0 ? boardColor(layer, entry?.[0] ?? fallback) : entry?.[0] ?? fallback;
+  return baseKind === 0 ? boardColor(layer, entry?.[0] ?? fallback) : baseKind === 1 ? schematicColor(layer, entry?.[0] ?? fallback) : entry?.[0] ?? fallback;
 }

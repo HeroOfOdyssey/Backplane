@@ -7287,3 +7287,7 @@ settings.row.local.handler = A local handler needs the same path on this compute
 settings.row.managed.app = Managed in the desktop or phone app.
 settings.row.fleet.scope = Backplane and agent CLIs, on this computer and paired machines.
 web.media.copy.unsupported = This browser cannot copy this file type.
+schematic.colors.title = Schematic colors
+schematic.colors.contrast = Improve contrast of file colors
+schematic.colors.layers = Page|Sheet fill|Symbol fill|Sheets|Graphics|Notes|Symbols|Pins|Pin names|Pin numbers|Fields|Other fields|Buses|Bus entries|Wires|No connect|Junctions|Labels|Global labels|Hierarchical labels|Sheet names|Sheet files|Sheet pins|Do not populate
+schematic.colors.failed = Couldn’t save schematic colors

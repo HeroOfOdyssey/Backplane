@@ -7110,6 +7110,10 @@ settings.row.local.handler	A local handler needs the same path on this computer.
 settings.row.managed.app	Managed in the desktop or phone app.	デスクトップまたはスマートフォンのアプリで管理します。	Se gestiona en la app de escritorio o del teléfono.
 settings.row.fleet.scope	Backplane and agent CLIs, on this computer and paired machines.	このコンピューターとペアリング済みマシンのBackplaneとエージェントCLI。	Backplane y las CLI de agentes, en este equipo y en los emparejados.
 web.media.copy.unsupported	This browser cannot copy this file type.	このブラウザではこの種類のファイルをコピーできません。	Este navegador no puede copiar este tipo de archivo.
+schematic.colors.title	Schematic colors	回路図の色	Colores del esquema
+schematic.colors.contrast	Improve contrast of file colors	ファイルで指定された色のコントラストを高める	Mejorar el contraste de los colores del archivo
+schematic.colors.layers	Page|Sheet fill|Symbol fill|Sheets|Graphics|Notes|Symbols|Pins|Pin names|Pin numbers|Fields|Other fields|Buses|Bus entries|Wires|No connect|Junctions|Labels|Global labels|Hierarchical labels|Sheet names|Sheet files|Sheet pins|Do not populate	ページ|シートの塗り|シンボルの塗り|シート|図形|注記|シンボル|ピン|ピン名|ピン番号|フィールド|その他のフィールド|バス|バスエントリー|配線|未接続|ジャンクション|ラベル|グローバルラベル|階層ラベル|シート名|シートファイル|シートピン|非実装	Página|Fondo de hoja|Fondo de símbolo|Hojas|Gráficos|Notas|Símbolos|Pines|Nombres de pin|Números de pin|Campos|Otros campos|Buses|Entradas de bus|Cables|Sin conexión|Uniones|Etiquetas|Etiquetas globales|Etiquetas jerárquicas|Nombres de hoja|Archivos de hoja|Pines de hoja|No montar
+schematic.colors.failed	Couldn’t save schematic colors	回路図の色を保存できませんでした	No se pudieron guardar los colores del esquema
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

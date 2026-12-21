@@ -74,6 +74,7 @@ final class PlotRenderer: NSObject, MTKViewDelegate {
     }
     // each layer's colour on the viewer's light ground (empty: the chunks' own)
     var look: [UInt32] = []
+    var inkBackground: UInt32?
     // the layers the user turned off, a bit each
     var hiddenLayers: UInt32 = 0
     func shown(_ layer: Int) -> Bool { layer < 0 || layer > 31 || (hiddenLayers >> UInt32(layer)) & 1 == 0 }
@@ -216,7 +217,10 @@ final class PlotRenderer: NSObject, MTKViewDelegate {
             for k in i..<j where !fresh.contains(k) { caps += chunks[k].caps; tris += chunks[k].tris }
             let c1 = caps.count / 5, t1 = tris.count / 2
             for k in i..<j where fresh.contains(k) { caps += chunks[k].caps; tris += chunks[k].tris }
-            let rgb = !first.own && first.layer >= 0 && first.layer < look.count ? look[first.layer] : first.color
+            var rgb = !first.own && look.indices.contains(first.layer) ? look[first.layer] : first.color
+            if first.own, (3..<24).contains(first.layer), let inkBackground {
+                rgb = BoardProfiles.readable(rgb, on: inkBackground)
+            }
             out.append(LayerDraw(layer: first.layer,
                 color: SIMD4(Float((rgb >> 16) & 255) / 255, Float((rgb >> 8) & 255) / 255, Float(rgb & 255) / 255, first.alpha),
                 caps: c0..<c1, freshCaps: c1..<(caps.count / 5), tris: t0..<t1, freshTris: t1..<(tris.count / 2)))
@@ -1552,7 +1556,12 @@ struct PlotCanvasView: UIViewRepresentable {
             c.setNeedsDisplay()
         }
         let changed = frame?.at != context.coordinator.shown || viewer.off != context.coordinator.hidden
-        if let f = frame, f.at != context.coordinator.shown || (viewer.look ?? []) != context.coordinator.look {
+        let schematic = viewer.open == "schematic" || viewer.open == "sch"
+        let inkBackground = schematic && BoardColors.sheet.profiles.preserveInk != true ? viewer.bg : nil
+        if let f = frame, f.at != context.coordinator.shown || (viewer.look ?? []) != context.coordinator.look ||
+            inkBackground != context.coordinator.inkBackground {
+            context.coordinator.inkBackground = inkBackground
+            c.renderer.inkBackground = inkBackground
             context.coordinator.shown = f.at
             context.coordinator.look = viewer.look ?? []
             c.show(f, bg: viewer.bg, slab: viewer.slab, look: viewer.look ?? [])
@@ -1604,6 +1613,7 @@ struct PlotCanvasView: UIViewRepresentable {
         var source = ""
         var shown: Date?
         var look: [UInt32] = []
+        var inkBackground: UInt32?
         var mesh: Date?
         var partsEpoch = -2
         var partsCount = -1

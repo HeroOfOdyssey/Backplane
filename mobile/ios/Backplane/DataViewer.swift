@@ -140,8 +140,10 @@ private let tabs = ["Board", "Schematic", "3D", "Gerbers", "Split", "Mech", "Fil
 @MainActor private func plainViewer(open: String, source: String, picked: String, off: UInt32, dim: UInt32, lift: Int, light: Bool = false) -> Viewer? {
     // strings are encoded, never pasted in: a quote in one (a pick's candidates were JSON) made the whole Viewer nil and the canvas vanished
     func q(_ s: String) -> String { (try? JSONSerialization.data(withJSONObject: [s])).flatMap { String(data: $0, encoding: .utf8) }.map { String($0.dropFirst().dropLast()) } ?? "\"\"" }
-    let colors = open == "board" ? BoardColors.shared.profiles.colors(light: light) : AeTheme.look(light: light, open: open)
-    let bg = open == "board" ? colors[24] : AeTheme.background(light: light, open: open)
+    let sheet = open == "schematic" || open == "sch"
+    let profiles: BoardColors? = sheet ? .sheet : open == "board" ? .shared : nil
+    let colors = profiles?.colors(light: light) ?? AeTheme.look(light: light, open: open)
+    let bg = profiles != nil ? colors[24] : AeTheme.background(light: light, open: open)
     let look = colors.map(String.init).joined(separator: ",")
     let j = """
     {"open":\(q(open)),"key":"","layers":\(q(source)),"choices":[],"bg":\(bg),"look":[\(look)],"fade":220,"margin":0.9,"zmin":0.5,"zmax":0.5,"tap":14,"top":[],"bottom":[],"slab":2060099,"fov":35,
@@ -1003,7 +1005,7 @@ struct DataPlotTab: View {
                 }
             }.background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.control))
         }.fixedSize(horizontal: false, vertical: true).padding(6)
-        if menu, let layers { DataLayerMenu(layers: layers, present: present, board: kind == "board") { a, v in act(a, v, bits) }.padding(.top, 54).padding(.leading, 6) }
+        if menu, let layers { DataLayerMenu(layers: layers, present: present, kind: kind) { a, v in act(a, v, bits) }.padding(.top, 54).padding(.leading, 6) }
         if let rows = refs { DataRefMenu(rows: rows) { c in refs = nil; open(c) }.padding(.top, 54).padding(.leading, 6) }
     }
     private func chip(_ label: String, id: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
@@ -1037,24 +1039,26 @@ struct DataPlotTab: View {
 struct DataLayerMenu: View {
     let layers: DLayers
     let present: Set<Int>
-    let board: Bool
+    let kind: String
     let act: (String, String) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var editingColors = false
     var body: some View {
-        let colors = board ? BoardColors.shared.profiles.colors(light: scheme == .light) : []
+        let schematic = kind == "schematic" || kind == "sch"
+        let colors = schematic ? BoardColors.sheet.colors(light: scheme == .light) :
+            kind == "board" ? BoardColors.shared.colors(light: scheme == .light) : []
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if board {
+                if !colors.isEmpty {
                     Button { editingColors = true } label: {
                         HStack {
-                            BoardSwatches(colors: colors)
-                            Text(Tr.k("board.colors.title")).font(.footnote)
+                            BoardSwatches(colors: colors, schematic: schematic)
+                            Text(Tr.k(schematic ? "schematic.colors.title" : "board.colors.title")).font(.footnote)
                             Image(systemName: "chevron.right").font(.caption)
                         }.frame(minHeight: 44)
                     }
                     .accessibilityIdentifier("data.layer.colors")
-                    .sheet(isPresented: $editingColors) { BoardColorsView() }
+                    .sheet(isPresented: $editingColors) { BoardColorsView(schematic: schematic) }
                 }
                 if layers.layerModes {
                     HStack(spacing: 4) {

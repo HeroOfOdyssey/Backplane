@@ -7287,3 +7287,7 @@ settings.row.local.handler = Un controlador local necesita la misma ruta en este
 settings.row.managed.app = Se gestiona en la app de escritorio o del teléfono.
 settings.row.fleet.scope = Backplane y las CLI de agentes, en este equipo y en los emparejados.
 web.media.copy.unsupported = Este navegador no puede copiar este tipo de archivo.
+schematic.colors.title = Colores del esquema
+schematic.colors.contrast = Mejorar el contraste de los colores del archivo
+schematic.colors.layers = Página|Fondo de hoja|Fondo de símbolo|Hojas|Gráficos|Notas|Símbolos|Pines|Nombres de pin|Números de pin|Campos|Otros campos|Buses|Entradas de bus|Cables|Sin conexión|Uniones|Etiquetas|Etiquetas globales|Etiquetas jerárquicas|Nombres de hoja|Archivos de hoja|Pines de hoja|No montar
+schematic.colors.failed = No se pudieron guardar los colores del esquema

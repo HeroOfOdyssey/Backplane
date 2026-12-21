@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BoardProfilesTest {
+    @Test fun schematicPresetsAndInk() {
+        val sheet = BoardProfiles(schematic = true, preserveInk = true)
+        for (i in 0 until BoardProfiles.builtins) assertEquals(25, sheet.colors(false, i).size)
+        assertEquals(0x4ae8c4, sheet.colors(true)[14])
+        assertEquals(AeTheme.background(true, "1|"), sheet.colors(true, 2)[24])
+        assertNotEquals(0x143956, BoardProfiles.readable(0x143956, 0x091523))
+        assertEquals(0xffffff, BoardProfiles.readable(0xffffff, 0x091523))
+        val saved = sheet.save("My sheet", sheet.colors(false), emptyList())!!
+        assertTrue(saved.schematic && saved.remove().schematic)
+        assertTrue(BoardProfiles.decode(saved.encode()).preserveInk)
+    }
+
     @Test fun presetsAndRecovery() {
         val p = BoardProfiles.decode(null)
         assertEquals(0x091523, p.colors(true)[24])

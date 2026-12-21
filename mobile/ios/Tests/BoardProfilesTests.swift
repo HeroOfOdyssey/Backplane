@@ -40,3 +40,17 @@ profiles.remove()
 precondition(profiles.selected == 0 && profiles.custom.isEmpty)
 defaults.set(Data("{}".utf8), forKey: "viewer.board.colors.v1")
 precondition(BoardProfiles.read(defaults) == BoardProfiles())
+
+var sheet = BoardProfiles.read(defaults, schematic: true)
+for i in names.indices {
+    precondition(sheet.colors(at: i, light: false, schematic: true).count == 25)
+}
+precondition(sheet.colors(light: true, schematic: true)[14] == 0x4ae8c4)
+precondition(sheet.colors(at: 2, light: true, schematic: true)[24] == AeTheme.lightSchBg)
+precondition(BoardProfiles.readable(0x143956, on: 0x091523) != 0x143956)
+precondition(BoardProfiles.readable(0xffffff, on: 0x091523) == 0xffffff)
+sheet.preserveInk = true
+precondition(sheet.save(name: "My sheet", colors: draft, presets: names))
+sheet.write(defaults, schematic: true)
+precondition(BoardProfiles.read(defaults, schematic: true) == sheet)
+precondition(BoardProfiles.read(defaults).custom.isEmpty)

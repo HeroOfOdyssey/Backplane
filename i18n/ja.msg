@@ -7310,3 +7310,7 @@ settings.row.local.handler = ローカルハンドラーには、このコンピ
 settings.row.managed.app = デスクトップまたはスマートフォンのアプリで管理します。
 settings.row.fleet.scope = このコンピューターとペアリング済みマシンのBackplaneとエージェントCLI。
 web.media.copy.unsupported = このブラウザではこの種類のファイルをコピーできません。
+schematic.colors.title = 回路図の色
+schematic.colors.contrast = ファイルで指定された色のコントラストを高める
+schematic.colors.layers = ページ|シートの塗り|シンボルの塗り|シート|図形|注記|シンボル|ピン|ピン名|ピン番号|フィールド|その他のフィールド|バス|バスエントリー|配線|未接続|ジャンクション|ラベル|グローバルラベル|階層ラベル|シート名|シートファイル|シートピン|非実装
+schematic.colors.failed = 回路図の色を保存できませんでした

@@ -679,7 +679,7 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
     if (BuildConfig.DEBUG) LaunchedEffect(onShow) { android.util.Log.i("bpview", "$kind: $onShow") }
     val vbg = viewerBackdrop()   // the 3D background: the setting, or the theme's (redraws when either changes)
     val aeLight = !appDark()
-    val profiles = if (kind == "board") rememberBoardProfiles() else null
+    val profiles = if (kind == "board" || kind == "schematic") rememberBoardProfiles(kind == "schematic") else null
     val boardLook = profiles?.colors(aeLight)
     var surfaceRef by remember(thread.id, kind, path) { mutableStateOf<PlotSurface?>(null) }
     val orbitHolder = remember(thread.id, kind, path) { mutableStateOf(Orbit().preset(ViewPreset.ISO)) }
@@ -710,7 +710,8 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
                         lit = Probe.light(info, listOf(frame.key))[frame.key].orEmpty()
                     } }
             }
-            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key))
+            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key),
+                profiles?.let { it.schematic && !it.preserveInk } == true)
             s.mark(picked) // closing the card deselects
             s.markAll(lit)
             s.cover(cover)
@@ -1948,12 +1949,19 @@ private fun SplitPane(label: String, source: String, frame: PlotFrame?, mesh: Me
     val tapNow by rememberUpdatedState(tap); val untapNow by rememberUpdatedState(untap); val frameNow by rememberUpdatedState(frame)
     val vbg = viewerBackdrop()   // the 3D background: the setting, or the theme's (redraws when either changes)
     val aeLight = !appDark()
-    val boardLook = if (!three && frame?.key?.startsWith("0|") == true) rememberBoardProfiles().colors(aeLight) else null
+    val profiles = when {
+        three || frame == null -> null
+        AeTheme.isSchematic(frame.key) -> rememberBoardProfiles(true)
+        frame.key.startsWith("0|") -> rememberBoardProfiles()
+        else -> null
+    }
+    val boardLook = profiles?.colors(aeLight)
     Box(modifier.border(BorderStroke(1.dp, dcs.outlineVariant)).background(dcs.background)) {
         AndroidView(factory = { PlotSurface(it) }, modifier = Modifier.fillMaxSize().testTag("split.$label"), update = { s ->
             s.bindSource(source); s.setThree(three)
             s.backdrop(vbg)
-            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key))
+            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key),
+                profiles?.let { it.schematic && !it.preserveInk } == true)
             if (three) { s.mesh(mesh); s.parts(parts) }
             s.onPick = { p ->
                 val f = frameNow

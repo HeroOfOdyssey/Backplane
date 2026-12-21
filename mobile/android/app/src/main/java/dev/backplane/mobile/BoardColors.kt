@@ -20,17 +20,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
-private const val KEY = "viewer.board.colors.v1"
+private fun profileKey(schematic: Boolean) = if (schematic) "viewer.schematic.colors.v1" else "viewer.board.colors.v1"
 
 @Composable
-internal fun rememberBoardProfiles(): BoardProfiles {
+internal fun rememberBoardProfiles(schematic: Boolean = false): BoardProfiles {
+    val storeKey = profileKey(schematic)
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("data.ui", Context.MODE_PRIVATE) }
-    fun load() = BoardProfiles.decode(prefs.getString(KEY, null))
-    var profiles by remember(prefs) { mutableStateOf(load()) }
-    DisposableEffect(prefs) {
+    fun load() = BoardProfiles.decode(prefs.getString(storeKey, null)).copy(schematic = schematic)
+    var profiles by remember(prefs, storeKey) { mutableStateOf(load()) }
+    DisposableEffect(prefs, storeKey) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY || key == null) profiles = load()
+            if (key == storeKey || key == null) profiles = load()
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -41,28 +42,27 @@ internal fun rememberBoardProfiles(): BoardProfiles {
 internal fun boardRgb(value: Int) = Color(0xff000000.toInt() or value)
 
 @Composable
-private fun Swatches(colors: IntArray) {
+private fun Swatches(colors: IntArray, schematic: Boolean) {
     Row(Modifier.background(boardRgb(colors[24])).border(1.dp, dcs.outlineVariant).padding(9.dp, 7.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (i in listOf(12, 5, 16)) Box(Modifier.size(10.dp).background(boardRgb(colors[i])))
+        for (i in if (schematic) listOf(14, 6, 17) else listOf(12, 5, 16)) Box(Modifier.size(10.dp).background(boardRgb(colors[i])))
     }
 }
 
 @Composable
 internal fun BoardColorMenu(profiles: BoardProfiles, light: Boolean) {
-    var open by remember { mutableStateOf(false) }
+    var open by remember(profiles.schematic) { mutableStateOf(false) }
     val context = LocalContext.current
     Row(Modifier.clickable { open = true }.testTag("layer.colors").heightIn(min = 44.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Swatches(profiles.colors(light))
-        DText(Msg.board_colors_title, dcs.primary, 13, bold = true)
+        Swatches(profiles.colors(light), profiles.schematic)
+        DText(if (profiles.schematic) Msg.schematic_colors_title else Msg.board_colors_title, dcs.primary, 13, bold = true)
     }
     if (open) BoardColorDialog(profiles, light, { open = false }) { library ->
-        context.getSharedPreferences("data.ui", Context.MODE_PRIVATE).edit().putString(KEY, library.encode()).apply()
+        context.getSharedPreferences("data.ui", Context.MODE_PRIVATE).edit().putString(profileKey(profiles.schematic), library.encode()).apply()
     }
 }
 
-private val first = listOf(24, 12, 5, 13, 16, 3, 22, 23)
 private fun hex(rgb: Int) = rgb.toString(16).uppercase().padStart(6, '0')
 
 @Composable
@@ -82,17 +82,24 @@ private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () 
     val values = draft
     val cancel = { if (values != null) draft = null else if (deleting) deleting = false else close() }
     AlertDialog(onDismissRequest = cancel, shape = dShapeCard,
-        title = { Text(if (deleting) Msg.board_colors_remove else Msg.board_colors_title) },
+        title = { Text(if (deleting) Msg.board_colors_remove else if (profiles.schematic) Msg.schematic_colors_title else Msg.board_colors_title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (deleting) {
                     Text(names[current])
                 } else if (values == null) {
+                    if (profiles.schematic) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(Msg.schematic_colors_contrast, Modifier.weight(1f))
+                            androidx.compose.material3.Switch(checked = !profiles.preserveInk,
+                                onCheckedChange = { commit(profiles.copy(preserveInk = !it)) })
+                        }
+                    }
                     names.forEachIndexed { i, label ->
                         Row(Modifier.fillMaxWidth().semantics { selected = i == current }
                             .clickable { commit(profiles.copy(selected = i)) }.heightIn(min = 44.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Swatches(profiles.colors(light, i))
+                            Swatches(profiles.colors(light, i), profiles.schematic)
                             Text(label, Modifier.weight(1f), color = if (current == i) dcs.primary else dcs.onSurface)
                             if (current == i) Text("✓", color = dcs.primary)
                         }
@@ -108,7 +115,7 @@ private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () 
                     OutlinedTextField(name, { name = it; invalid = false }, singleLine = true,
                         label = { Text(Msg.board_colors_name) }, isError = invalid)
                     if (invalid) Text(Msg.board_colors_name_error, color = dcs.error)
-                    LayerColors(values, { invalidHex = it }) { draft = it }
+                    LayerColors(values, profiles.schematic, { invalidHex = it }) { draft = it }
                 }
             }
         },
@@ -133,15 +140,17 @@ private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () 
 }
 
 @Composable
-private fun LayerColors(colors: IntArray, invalid: (Boolean) -> Unit, update: (IntArray) -> Unit) {
+private fun LayerColors(colors: IntArray, schematic: Boolean, invalid: (Boolean) -> Unit, update: (IntArray) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     var editing by remember { mutableIntStateOf(-1) }
+    val first = if (schematic) listOf(24, 14, 17, 6, 2, 7, 5, 12) else listOf(24, 12, 5, 13, 16, 3, 22, 23)
+    val labels = if (schematic) Msg.schematic_colors_layers.split('|') else BoardProfiles.layers
     val rows = if (expanded) first + ((0..23).toList() - first) else first
     for (i in rows) {
         val label = when (i) {
             24 -> Msg.board_colors_canvas
-            23 -> Msg.board_colors_via
-            else -> BoardProfiles.layers[i]
+            23 -> if (schematic) labels[i] else Msg.board_colors_via
+            else -> labels[i]
         }
         Row(Modifier.fillMaxWidth().clickable { invalid(false); editing = if (editing == i) -1 else i }.heightIn(min = 44.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

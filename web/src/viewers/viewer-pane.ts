@@ -1321,10 +1321,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     const allRows = (lastLayers.layerList || []).concat(lastLayers.layerMarks || []);
     const list = document.createElement("div");
     list.className = "bp-v-layers-list";
-    if (page === "board" && (frameKindOf(frameKey) & 7) === 0) {
+    const schematic = page === "schematic" && (frameKindOf(frameKey) & 7) === 1;
+    if (schematic || (page === "board" && (frameKindOf(frameKey) & 7) === 0)) {
       const old = layersPop.querySelector<HTMLDetailsElement>(".bp-board-colors");
-      const panel = old?.dataset.light === String(lightNow) ? old :
-        boardStylePanel(aePalette(lightNow).board.map(([rgb]) => rgb), renderLayersPopover, t);
+      const palette = aePalette(lightNow);
+      const classic = schematic ? [...palette.sch.map(([rgb]) => rgb), palette.schBg] : palette.board.map(([rgb]) => rgb);
+      const panel = old?.dataset.light === String(lightNow) && old.dataset.schematic === String(schematic) ? old :
+        boardStylePanel(classic, renderLayersPopover, t, schematic);
       panel.dataset.light = String(lightNow);
       list.append(panel);
     }
