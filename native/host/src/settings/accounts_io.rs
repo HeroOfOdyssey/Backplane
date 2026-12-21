@@ -1581,13 +1581,13 @@ impl Accounts {
         let (ids, busy) = {
             let g = self.inner.lock().unwrap();
             // an expired login is checked too, busy or not (a process of it can do nothing): a sign-in made elsewhere, or a provider that recovered, brings it back
-            let ids: Vec<String> = g.profiles.iter()
+            let ids: Vec<String> = g.profiles.iter().filter(|p| !crate::agents::proc::provider_disabled(&p.provider))
                 .filter(|p| (matches!(p.state.as_str(), "connected" | "unchecked") && g.busy.get(&p.id).copied().unwrap_or(0) == 0 || p.state == "expired") && !g.jobs.contains_key(&p.id))
                 .filter(|p| { let at = g.refresh_at.get(&p.id).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 })
                 .map(|p| p.id.clone())
                 .collect();
             // a profile with a turn running is not verified again (its sign-in is in use), but its usage is a read-only request and is kept current
-            let busy: Vec<String> = g.profiles.iter()
+            let busy: Vec<String> = g.profiles.iter().filter(|p| !crate::agents::proc::provider_disabled(&p.provider))
                 .filter(|p| p.provider == "claude" && p.kind != GATEWAY && p.state == "connected" && !g.jobs.contains_key(&p.id) && g.busy.get(&p.id).copied().unwrap_or(0) > 0)
                 .filter(|p| { let at = g.refresh_at.get(&format!("usage:{}", p.id)).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 })
                 .map(|p| p.id.clone())
@@ -1629,7 +1629,7 @@ impl Accounts {
             } else { false }
         };
         let say = |provider: &str, v: Value| { let mut g = self.inner.lock().unwrap(); if g.default_login.get(provider) != Some(&v) { g.default_login.insert(provider.into(), v); g.revision += 1; } };
-        if claim("default-claude") {
+        if !crate::agents::proc::provider_disabled("claude") && claim("default-claude") {
             if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
                 say("claude", json!({"state":"unknown","reason":"ANTHROPIC_API_KEY is set: Claude Code uses that key, not a sign-in"}));
             } else if (self.resolve)("claude").is_ok() {

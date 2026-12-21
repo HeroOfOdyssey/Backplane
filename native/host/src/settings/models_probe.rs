@@ -326,6 +326,7 @@ async fn detect_with(home: &Path, cli: &crate::agents::proc::Cli) -> Found {
     let pi = async { let p = at("pi")?; let v = version(&p, p_env).await; let o = run(&p, &["--list-models"], &[("PI_OFFLINE", "1")], p_env, Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, pi_rows(&o))) };
     let omp = async { let p = at("omp")?; let v = version(&p, p_env).await; let o = run(&p, &["models", "--json"], &[], p_env, Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, omp_list(&o))) };
     let ag = async {
+        if crate::agents::proc::provider_disabled("agy") { return agy::Info::default() }
         let root = agy::root(&home.to_string_lossy());
         let mut i = agy::probe_dir(Path::new(&root));
         // no pinned agent: turns run the person's agy CLI (providers/agy_cli.rs), so the picker lists it and the models it offers this sign-in
