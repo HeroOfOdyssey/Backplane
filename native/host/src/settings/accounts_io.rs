@@ -131,6 +131,8 @@ fn unset_env(k: &str) -> bool {
         || ["CLAUDE_CODE_OAUTH", "CLAUDE_CODE_API_KEY", "CLAUDE_CODE_AUTH", "CLAUDE_CODE_PROFILE", "CLAUDE_CODE_SESSION"].iter().any(|p| k.starts_with(p))
 }
 
+enum ClaudeReply { Api(Value), Cli(Value) }
+
 /// One usage reading of a Claude login.
 #[derive(Debug)]
 pub struct Usage { pub windows: Vec<Value>, pub extra: Option<Value>, pub source: &'static str }
@@ -646,7 +648,7 @@ impl Accounts {
     async fn claude_read_with(&self, p: Option<&Profile>, want: &str, read_limit: Duration, exit_grace: Duration) -> Result<Value, String> {
         let prog = (self.resolve)("claude").map_err(|_| "The Claude CLI was not found on this machine.".to_string())?;
         let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Agent, &prog);
-        c.args(claude_pre(p)); c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+        c.args(claude_pre(p)); c.args(super::models_probe::CLAUDE_PROBE);
         c.current_dir(&self.root); apply_env(&mut c, &self.environment(p).map_err(|_| "This account's private folder could not be verified.".to_string())?, p.is_some());
         c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = spawn(&mut c).await.map_err(|_| "The Claude CLI could not be started.".to_string())?;
@@ -698,12 +700,9 @@ impl Accounts {
     /// A test's usage request and CLI store (the real hub's are set in `open`).
     #[cfg(test)]
     pub fn set_usage(&self, get: super::claude_usage::Get, default_dir: Option<PathBuf>) { *self.usage.lock().unwrap() = Some((get, default_dir)) }
-    /// The usage endpoint asked with the login's own token (claude_usage.rs), or None when this login has no token the hub can read (no store file: a keychain
-    /// login, an API key) and the CLI is asked instead. An expired token is refreshed by the CLI itself first: one start of it in that store, whose startup
-    /// refreshes it under the CLI's own lock; a 401 gets the same once, in case the token was replaced under the read.
-    async fn usage_direct(&self, p: Option<&Profile>) -> Option<Result<Value, String>> { self.oauth_read(p, false).await }
-    /// `usage_direct`, or the models list (`models`) asked the same way.
-    async fn oauth_read(&self, p: Option<&Profile>, models: bool) -> Option<Result<Value, String>> {
+    /// Prefer the API when we can read the login. If the token needs refreshing, the CLI
+    /// that refreshes it also supplies the fallback usage reading, under the same store lock.
+    async fn oauth_read(&self, p: Option<&Profile>, models: bool) -> Option<Result<ClaudeReply, String>> {
         use super::claude_usage as cu;
         // a gateway has no claude.ai login: no usage and no Anthropic models list are asked with its key
         if p.map_or(false, |p| p.kind == GATEWAY) { return None }
@@ -712,32 +711,39 @@ impl Accounts {
         // a sync token is the provider's to refresh (it is never): asked as it is
         if let Some(p) = p.filter(|p| p.kind == SYNC) {
             let tok = self.token(&p.id)?;
-            return Some(match get(tok).await { Ok((200, body)) if body.is_object() => Ok(body), Ok((200, _)) => Err("Claude's usage service answered with something else than usage.".into()), Ok((code, _)) => Err(cu::refusal(code)), Err(e) => Err(e) })
+            return Some(match get(tok).await { Ok((200, body)) if body.is_object() => Ok(ClaudeReply::Api(body)), Ok((200, _)) => Err("Claude's usage service answered with something else than usage.".into()), Ok((code, _)) => Err(cu::refusal(code)), Err(e) => Err(e) })
         }
         let dir = match p { Some(p) => self.directory(p).ok()?, None => default_dir? };
         let lock = self.usage_locks.lock().unwrap().entry(p.map_or(String::new(), |p| p.id.clone())).or_default().clone();
         let _one = lock.lock().await;
         let mut login = cu::read_login(&dir)?;
-        if !login.fresh(now_ms()) {
-            let _ = self.claude_read_with(p, "models", Duration::from_secs(30), CLAUDE_REFRESH_GRACE).await;
-            login = cu::read_login(&dir)?;
-            if !login.fresh(now_ms()) { return None }
+        let refreshing = !login.fresh(now_ms());
+        if refreshing {
+            let want = if models { "models" } else { "usage" };
+            let reply = self.claude_read_with(p, want, Duration::from_secs(30), CLAUDE_REFRESH_GRACE).await;
+            let Some(fresh) = cu::read_login(&dir).filter(|l| l.fresh(now_ms())) else {
+                return Some(reply.map(ClaudeReply::Cli))
+            };
+            login = fresh;
         }
         let mut r = get(login.token.clone()).await;
-        if matches!(r, Ok((401, _))) {
+        if !refreshing && matches!(r, Ok((401, _))) {
             let _ = self.claude_read_with(p, "models", Duration::from_secs(30), CLAUDE_REFRESH_GRACE).await;
             if let Some(again) = cu::read_login(&dir).filter(|l| l.token != login.token && l.fresh(now_ms())) { r = get(again.token).await }
         }
-        Some(match r { Ok((200, body)) if body.is_object() => Ok(body), Ok((200, _)) => Err("Claude's usage service answered with something else than usage.".into()), Ok((code, _)) => Err(cu::refusal(code)), Err(e) => Err(e) })
+        Some(match r { Ok((200, body)) if body.is_object() => Ok(ClaudeReply::Api(body)), Ok((200, _)) => Err("Claude's usage service answered with something else than usage.".into()), Ok((code, _)) => Err(cu::refusal(code)), Err(e) => Err(e) })
     }
     /// The windows Claude reports for a profile (or the default login), its extra usage, and where they were read; or why there are none.
     async fn claude_usage(&self, p: Option<&Profile>) -> Result<Usage, String> {
         use super::claude_usage as cu;
-        if let Some(r) = self.usage_direct(p).await {
-            let body = r?; let w = cu::windows(&body);
-            return if w.is_empty() { Err(NO_WINDOWS.into()) } else { Ok(Usage { windows: w, extra: cu::extra(&body), source: "claude-oauth-usage" }) }
-        }
-        let r = self.claude_read(p, "usage").await?;
+        let r = match self.oauth_read(p, false).await.transpose()? {
+            Some(ClaudeReply::Api(body)) => {
+                let w = cu::windows(&body);
+                return if w.is_empty() { Err(NO_WINDOWS.into()) } else { Ok(Usage { windows: w, extra: cu::extra(&body), source: "claude-oauth-usage" }) }
+            }
+            Some(ClaudeReply::Cli(reply)) => reply,
+            None => self.claude_read(p, "usage").await?,
+        };
         if r["rate_limits_available"] != true { return Err(NO_LIMITS.into()) }
         let w = Self::claude_windows(&r);
         if w.is_empty() { Err(NO_WINDOWS.into()) } else { Ok(Usage { windows: w, extra: cu::extra(&r["rate_limits"]), source: "claude-cli-usage" }) }
@@ -766,7 +772,7 @@ impl Accounts {
     async fn claude_models(&self, p: &Profile) -> Vec<Value> {
         let Some(r) = self.claude_control(Some(p), "models").await else { return vec![] };
         // the CLI's list lags a model the account already has: the API's list (the login's own token, read-only) adds the newest of each family
-        let api = match self.oauth_read(Some(p), true).await { Some(Ok(b)) => b, _ => Value::Null };
+        let api = match self.oauth_read(Some(p), true).await { Some(Ok(ClaudeReply::Api(b))) => b, _ => Value::Null };
         super::models_probe::claude_extend(r["models"].as_array().cloned().unwrap_or_default(), &api).into_iter().take(40).filter(|x| x["value"].is_string()).map(|x| json!({"id":label(x["value"].as_str().unwrap_or("")),"label":label(x["displayName"].as_str().or(x["value"].as_str()).unwrap_or("")),
             "efforts":x["supportedEffortLevels"].as_array().map(|a| a.iter().take(12).map(|y| json!(label(y.as_str().unwrap_or("")))).collect::<Vec<_>>()).unwrap_or_default()})).collect()
     }
@@ -838,7 +844,6 @@ impl Accounts {
                     Ok(u) => { fact = Fact::Proven; allowance = Some(u.allowance(now_s(), "")) }
                     Err(reason) => {
                         if fb_auth(&reason) { fact = Fact::Refused } else if reason == NO_WINDOWS || reason == NO_LIMITS { fact = Fact::Proven }
-                        self.inner.lock().unwrap().refresh_at.insert(format!("usage:{}", p.id), now_s().saturating_sub(240));
                         if allowance.as_ref().map_or(true, |a| a["state"] != "ok") { allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now_s(),"source":"claude-cli-usage","reason":reason,"windows":[]})) }
                     }
                 }
@@ -871,8 +876,6 @@ impl Accounts {
                 match read {
                     Ok(u) => { allowance = Some(u.allowance(now_s(), "")) }
                     Err(reason) => {
-                        // a failed read is tried again in a minute, not five; the last good reading stays, else the reason is what the account shows
-                        self.inner.lock().unwrap().refresh_at.insert(format!("usage:{}", p.id), now_s().saturating_sub(240));
                         if allowance.as_ref().map_or(true, |a| a["state"] != "ok") { allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now_s(),"source":"claude-cli-usage","reason":reason,"windows":[]})) }
                     }
                 }
@@ -1506,7 +1509,6 @@ impl Accounts {
         self.with_profile(profile, |slot, g| { slot.allowance = Some(json!({"provider":"claude","state":"ok","at":n,"source":"claude-stream","auth":"claude.ai","windows":windows})); g.revision += 1; });
         self.snapshot()
     }
-    fn refresh_at_retry(&self, g: &mut Inner) { g.refresh_at.insert("default-claude".into(), now_s().saturating_sub(240)); }
     /// The 5-minute recheck of connected profiles (accounts.js `refresh`); a test hub and a copy never run it.
     pub async fn refresh(self: &Arc<Self>) {
         let now = now_s();
@@ -1555,7 +1557,7 @@ impl Accounts {
                     { let mut g = self.inner.lock().unwrap(); if g.default_identity != ident { g.default_allowance = None } g.default_identity = ident; }
                     match self.claude_usage(None).await {
                         Ok(u) => { let n = now_s(); let mut g = self.inner.lock().unwrap(); g.default_allowance = Some(u.allowance(n, &label(data["email"].as_str().unwrap_or("")))); g.revision += 1; }
-                        Err(reason) => { let mut g = self.inner.lock().unwrap(); self.refresh_at_retry(&mut g); if g.default_allowance.as_ref().map_or(true, |a| a["state"] != "ok") { g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]})); g.revision += 1; } }
+                        Err(reason) => { let mut g = self.inner.lock().unwrap(); if g.default_allowance.as_ref().map_or(true, |a| a["state"] != "ok") { g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]})); g.revision += 1; } }
                     }
                 }
                 r => {
@@ -1824,6 +1826,9 @@ elif a[:2] == ["auth", "login"]:
     else:
         print("That code wasn't accepted.", flush=True); sys.exit(1)
 elif "-p" in a:
+    assert "--strict-mcp-config" in a
+    if d:
+        with open(os.path.join(d, "probe-count"), "a") as probes: probes.write("1")
     gw = os.environ.get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") == "1"
     if gw and d:
         # what a gateway account's child was given (the gateway tests read it back; a real CLI would send the key to the base URL)
@@ -1946,7 +1951,9 @@ for l in sys.stdin:
         let ua = a.claude_usage(Some(&a.profile(&wa).unwrap())).await.unwrap();
         assert_eq!((ua.source, ua.windows[0]["scope"].clone(), ua.windows[0]["used_percent"].clone()), ("claude-oauth-usage", json!("seven_day"), json!(64.0)));
         assert_eq!(ua.extra.as_ref().unwrap()["limit"], "$50.00");
-        let ub = a.claude_usage(Some(&a.profile(&wb).unwrap())).await.unwrap(); assert_eq!(ub.windows[0]["used_percent"], 81.5);
+        let _ = std::fs::remove_file(db.join("probe-count"));
+        let ub = a.claude_usage(Some(&a.profile(&wb).unwrap())).await.unwrap();
+        assert!(!db.join("probe-count").exists(), "no CLI for a fresh login"); assert_eq!(ub.windows[0]["used_percent"], 81.5);
         let ud = a.claude_usage(None).await.unwrap(); assert_eq!((ud.windows[1]["scope"].clone(), ud.windows[1]["used_percent"].clone()), (json!("seven_day"), json!(63.0)));
         assert_eq!(*seen.lock().unwrap(), ["tok-A", "tok-B", "tok-D"], "each read went with its own login's token");
         // a status check keeps the reading on that account only
@@ -1955,12 +1962,30 @@ for l in sys.stdin:
         assert!(pb["allowance"].is_null(), "the other account is not touched: {pb}");
         // an expired token is not sent: the CLI is started in that store (its startup refreshes it), and with no fresh token its own reading is used
         seen.lock().unwrap().clear(); creds(&db, "tok-B", now_ms().saturating_sub(1000));
+        let _ = std::fs::remove_file(db.join("probe-count"));
         let ub = a.claude_usage(Some(&a.profile(&wb).unwrap())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(db.join("probe-count")).unwrap(), "1", "one CLI for both refresh and fallback usage");
         assert_eq!((ub.source, ub.windows[0]["used_percent"].clone()), ("claude-cli-usage", json!(42.5))); assert!(seen.lock().unwrap().is_empty(), "no request with an expired token");
         // a token the service refuses is a dead login, in the words the failover reads
         creds(&db, "tok-dead", later);
         let e = a.claude_usage(Some(&a.profile(&wb).unwrap())).await.unwrap_err(); assert!(super::super::fallback::auth_text(&e), "{e}"); assert!(!e.contains("tok-dead"));
         let _ = std::fs::remove_dir_all(&h);
+    }
+    #[tokio::test(flavor = "multi_thread")] async fn failed_default_usage_waits_for_the_normal_refresh_interval() {
+        let _l = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, sd) = dirs("usage-interval");
+        let a = mgr(&h, &sd);
+        let script = CLAUDE.replace("elif d and os.path.exists(login()):", r#"elif not d:
+        print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "test@example.net"}))
+    elif d and os.path.exists(login()):"#).replace(r#""rate_limits_available": True"#, r#""rate_limits_available": False"#);
+        std::fs::write(sd.join("claude"), script).unwrap();
+        let now = now_s();
+        a.read_defaults(now).await;
+        assert_eq!(a.inner.lock().unwrap().default_allowance.as_ref().unwrap()["state"], "unavailable");
+        a.read_defaults(now + 299).await;
+        assert_eq!(last_of(&a.inner, "default-claude"), now);
+        a.read_defaults(now + 300).await;
+        assert_eq!(last_of(&a.inner, "default-claude"), now + 300);
     }
     #[tokio::test(flavor = "multi_thread")] async fn a_usage_read_that_fails_says_why() {
         let _l = ENV.lock().unwrap_or_else(|e| e.into_inner());

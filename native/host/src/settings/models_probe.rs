@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+/// A control request must never start the user's MCP servers. Real turns use their own tool configuration.
+pub(super) const CLAUDE_PROBE: &[&str] = &["-p", "--strict-mcp-config", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+
 /// 0.14's Models.every(): the full detection's period.
 const EVERY: Duration = Duration::from_secs(900);
 
@@ -290,7 +293,7 @@ pub async fn detect(home: &Path) -> Found {
     let cli = crate::agents::proc::Cli::from_env();
     let at = |n: &str| cli.resolve(n).ok();
     let claude = async { let p = at("claude")?; let v = version(&p).await;
-        let out = ask(&p, &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], &[r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#],
+        let out = ask(&p, CLAUDE_PROBE, &[r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#],
             |l| l.contains("\"control_response\""), Duration::from_secs(30), Duration::from_secs(15)).await;
         let api = match super::claude_usage::default_dir() { Some(d) => super::claude_usage::api_models(&d, &super::claude_usage::curl_models()).await, None => Value::Null };
         Some((v, claude_extend(claude_listed(&out), &api))) };
