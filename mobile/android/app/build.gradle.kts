@@ -87,6 +87,18 @@ android {
     }
 }
 
+// Bundle the same receiver used by the other clients. The playback WebView loads it locally.
+val streamAssets = layout.buildDirectory.dir("generated/streamAssets")
+val copyStreamPlayback = tasks.register<Copy>("copyStreamPlayback") {
+    from(rootProject.projectDir.resolve("../../web/src/stream-playback.js"))
+    into(streamAssets)
+}
+android.sourceSets["main"].assets.srcDir(streamAssets)
+tasks.named("preBuild") { dependsOn(copyStreamPlayback) }
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(copyStreamPlayback)
+}
+
 // The app's copy comes from i18n/en.msg and ja.msg (Msg.kt, scripts/i18n-android.py): every build checks that Msg.kt is current and that no
 // bare English reaches the screen (scripts/check-android-i18n.py), so a stale catalog or a hard-coded label fails here, in CI and on a desktop alike.
 val i18nCheck = tasks.register<Exec>("i18nCheck") {

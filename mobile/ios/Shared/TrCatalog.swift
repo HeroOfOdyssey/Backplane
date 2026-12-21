@@ -6677,6 +6677,30 @@ cloud.onboard.setup.failed	Cloud Hub setup failed	Cloud Hubセットアップに
 cloud.onboard.setup.incomplete	Cloud Hub setup did not finish.	Cloud Hubセットアップが完了しませんでした。	La configuración de Cloud Hub no se completó.
 cloud.onboard.use.local	Use local instead	ローカルを使用	Usar local en su lugar
 cloud.onboard.move.uberbot	Move Uberbot to Cloud Hub	UberbotをCloud Hubへ移動	Mover Uberbot a Cloud Hub
+native.stream.quality	Stream quality	配信品質	Calidad de transmisión
+native.stream.automatic	Automatic	自動	Automática
+native.stream.datasaver	Data saver	データ節約	Ahorro de datos
+native.stream.balanced	Balanced	バランス	Equilibrada
+native.stream.responsive	Responsive	応答優先	Respuesta rápida
+native.stream.highquality	High quality	高画質	Alta calidad
+native.stream.custom	Custom	カスタム	Personalizada
+native.stream.override	Use separate settings for this app	このアプリ専用の設定を使う	Usar ajustes propios para esta aplicación
+native.stream.adaptivefps	Adaptive frame rate	フレームレートを自動調整	Frecuencia adaptativa
+native.stream.pausehidden	Pause when hidden	非表示時に一時停止	Pausar cuando esté oculto
+native.stream.sharpenidle	Sharpen when idle	操作停止時に高画質にする	Mejorar la nitidez en reposo
+native.stream.maxbitrate	Max bitrate (kbps)	最大ビットレート (kbps)	Tasa de bits máxima (kbps)
+native.stream.maxwidth	Max width (px)	最大幅 (px)	Ancho máximo (px)
+native.stream.maxheight	Max height (px)	最大高さ (px)	Alto máximo (px)
+native.stream.maxfps	Max frame rate	最大フレームレート	Frecuencia máxima
+native.stream.imagequality	Image quality (%)	画質 (%)	Calidad de imagen (%)
+native.stream.idlecheck	Idle check (ms)	操作停止時の更新間隔 (ms)	Intervalo en reposo (ms)
+native.stream.modenative	On this computer	この端末で開く	En este equipo
+native.stream.modestream	Stream from hub	ハブから配信	Transmitir desde el hub
+native.stream.turnserver	TURN server	TURN サーバー	Servidor TURN
+native.stream.turnusername	TURN username	TURN ユーザー名	Usuario de TURN
+native.stream.turnpassword	TURN password	TURN パスワード	Contraseña de TURN
+native.stream.rightclick	Right click	右クリック	Clic derecho
+native.stream.input	Send keys	キーを送信	Enviar teclas
 gpui.acct.hub.providers	Providers on this hub	このハブのプロバイダー	Proveedores de este hub
 gpui.acct.hub.locked	Disabled by administrator	管理者により無効化されています	Desactivado por el administrador
 """#

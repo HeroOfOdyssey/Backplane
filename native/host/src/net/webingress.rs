@@ -1318,7 +1318,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
             } else {
                 crate::api::HttpReply::text("404 Not Found", "Unavailable")
             };
-            // Only carry the content disposition (and ETag for immutable /blob/ assets) from the underlying resource.
+            // Allowlist resource-specific headers in addition to the standard media headers.
             let is_blob = req.route().starts_with("/blob/");
             let cache = if is_blob && matches!(result.status, "200 OK" | "304 Not Modified") {
                 "Cache-Control: private, max-age=31536000, immutable\r\n"
@@ -1331,10 +1331,12 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
             );
             let is_svg = is_svg_content_type(&result.ctype);
             let is_ring = req.route().starts_with("/ring/audio/");
+            let is_screen = req.route().starts_with("/bots/") && req.route().ends_with("/screen.jpg");
             for line in result.extra.lines() {
                 let trimmed = line.trim_end();
                 if (!is_svg && starts_with_ignore_ascii_case(trimmed, "content-disposition:"))
-                    || (is_blob && starts_with_ignore_ascii_case(trimmed, "etag:"))
+                    || ((is_blob || is_screen) && starts_with_ignore_ascii_case(trimmed, "etag:"))
+                    || (is_screen && starts_with_ignore_ascii_case(trimmed, "x-backplane-frame-id:"))
                     || (is_ring
                         && (starts_with_ignore_ascii_case(trimmed, "accept-ranges:")
                             || starts_with_ignore_ascii_case(trimmed, "content-range:")))

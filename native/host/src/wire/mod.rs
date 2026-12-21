@@ -59,7 +59,9 @@ pub fn response_for(status: &str, ctype: &str, extra: &str, body: &[u8]) -> Vec<
     let names: Vec<String> = extra.lines().filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase())).collect();
     let mut head = format!("HTTP/1.1 {status}\r\n");
     if !names.contains(&"content-type".to_string()) { head.push_str(&format!("Content-Type: {ctype}\r\n")); }
-    if !status.starts_with("304 ") && status != "304" { head.push_str(&format!("Content-Length: {}\r\n", body.len())); }
+    if !matches!(status.split_ascii_whitespace().next(), Some("204" | "304")) {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     if !names.contains(&"cache-control".to_string()) { head.push_str("Cache-Control: no-cache\r\n"); }
     head.push_str("Connection: close\r\n");
     for l in extra.split("\r\n").filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("content-length")) { head.push_str(l); head.push_str("\r\n"); }

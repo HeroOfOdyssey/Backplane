@@ -8,7 +8,7 @@ pub struct TabView { pub id: String, pub title: String, pub url: String, pub act
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act { Back, Forward, Reload, NewTab, Select(String), Close(String), FocusBar, TakeOver, HandBack }
 pub struct NavIn<'a> { pub light: bool, /** what the field shows: the address being typed while it has the focus, else the page's */ pub value: String,
-    pub focused: bool, pub taken: bool, pub have: bool, pub loading: bool, pub can_back: bool, pub can_forward: bool, pub bar_focus: &'a FocusHandle }
+    pub focused: bool, pub taken: bool, pub have: bool, pub loading: bool, pub can_back: bool, pub can_forward: bool, pub bar_focus: &'a FocusHandle, pub streaming: bool }
 
 /// The label of a tab: its title, else the address without its scheme, else "New tab".
 pub fn tab_label(title: &str, url: &str) -> String {
@@ -75,7 +75,8 @@ pub fn render<T: 'static>(tools: &Entity<super::browser_tools::BrowserTools>, ow
                 toggle_tabs(&state, count, cx);
             }
         });
-    let field = div().w_full().min_w_0().flex().items_center().gap_px().child(address(&i, cx, on, key)).when(count > 0, |d| d.child(toggle)).child(tools.update(cx, |t,cx|t.buttons(i.light,cx))).into_any_element();
+    let quality = i.streaming.then(|| super::stream_controls::quality_menu(super::stream_controls::StreamApp::Browser, i.light, window, cx));
+    let field = div().w_full().min_w_0().flex().items_center().gap_px().child(address(&i, cx, on, key)).when(count > 0, |d| d.child(toggle)).child(tools.update(cx, |t,cx|t.buttons(i.light,cx))).children(quality).into_any_element();
     let teaching = tools.read(cx).teaching();
     let header = if let Some(owner) = owner.and_then(|o| o.upgrade()) {
         owner.update(cx, |app, cx| {

@@ -134,6 +134,23 @@ async fn signed(from: &Node, to: &Node, link: &str, body: Value) -> botnet::Resp
     assert_eq!(r.code, 403, "{}", r.body);
 }
 #[tokio::test]
+async fn editor_stream_relay_accepts_only_the_owners_signed_link() {
+    let (owner, _) = side("editor-relay-owner", false, false).await;
+    let (linked, _) = side("editor-relay-linked", false, false).await;
+    crate::editor_stream::start(&linked.hub);
+    let id = link(&owner, &linked, true).await;
+    let reply = ask(&linked, 91, "editor.stream.caps", json!({"link": id})).await;
+    assert_eq!(reply["id"], 91);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["available"].is_boolean());
+
+    let request = json!({"id":0, "m":"editor.stream.caps", "p":{"client":4, "instance":"00000000000000000000000000000001", "args":{}}});
+    let (guest, _) = side("editor-relay-guest", false, false).await;
+    let guest_link = link(&owner, &guest, false).await;
+    let refused = signed(&guest, &owner, &guest_link, request).await;
+    assert_eq!(refused.code, 403, "{}", refused.body);
+}
+#[tokio::test]
 async fn proxy_gateway_errors_mark_the_home_away_until_the_hub_answers() {
     use std::sync::atomic::{AtomicU16, Ordering};
     let code = Arc::new(AtomicU16::new(502));
@@ -608,6 +625,29 @@ async fn two_hub_bot_tools_consent_grandfathering_and_structured_refusal_code() 
     let req_enc = crate::auth::Req::new("GET", &encoded_path, vec![]);
     let res_enc = b.hub.http_for(&encoded_path).unwrap().call(&b.hub, &req_enc).await;
     assert_eq!((res_enc.status, res_enc.body.as_slice()), ("200 OK", &b"REMOTE-JPEG-FRAME"[..]));
+
+    // Frame options are applied by the owning hub. A matching ETag can then
+    // skip the JPEG on both legs of the link.
+    use crate::term::driver::frame_jpeg::{decode, encode, FrameOptions};
+    let source = image::DynamicImage::new_rgb8(160, 90);
+    std::fs::write(a.home.join("shots/t9.jpg"), encode(source, FrameOptions::default()).unwrap()).unwrap();
+    let profile = format!("{encoded_path}?quality=45&max_width=80&max_height=80");
+    let http = b.hub.http_for(&encoded_path).unwrap();
+    let res = http.call(&b.hub, &crate::auth::Req::new("GET", &profile, vec![])).await;
+    assert_eq!(res.status, "200 OK");
+    let frame = decode(&res.body).unwrap();
+    assert_eq!((frame.width(), frame.height()), (80, 45));
+    let etag = res.extra.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap();
+    let id = res.extra.lines().find_map(|l| l.strip_prefix("X-Backplane-Frame-Id: ")).unwrap();
+    let headers = vec![("If-None-Match".into(), etag.into())];
+    let res = http.call(&b.hub, &crate::auth::Req::new("GET", &profile, headers.clone())).await;
+    assert_eq!(res.status, "304 Not Modified");
+    assert!(res.body.is_empty());
+    let sharper = format!("{encoded_path}?quality=90&max_width=160&max_height=90");
+    let res = http.call(&b.hub, &crate::auth::Req::new("GET", &sharper, headers)).await;
+    assert_eq!(res.status, "200 OK");
+    assert_eq!(decode(&res.body).unwrap().width(), 160);
+    assert_eq!(res.extra.lines().find_map(|l| l.strip_prefix("X-Backplane-Frame-Id: ")), Some(id));
 
     // 2. Remote user on `b` navigates (takes over), drags a CAPTCHA slider, and hands back over `/far/rpc`.
     let r_open = ask(&b, 10, "bots.browser", json!({"bot": far_id, "op": "open"})).await;

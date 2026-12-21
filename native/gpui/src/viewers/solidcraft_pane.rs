@@ -2694,6 +2694,7 @@ impl Backplane {
 
     /// Ensure the SolidCraft pane is attached and tracking the current Mech/CAD target.
     pub(crate) fn solidcraft_sync(&mut self, cx: &mut Context<Self>) {
+        if self.editor_stream_selected(super::stream_controls::StreamApp::SolidCraft) { return; }
         let thread = &self.data["thread"];
         let viewer = &thread["viewer"];
         let is_mech = crate::screens::viewer::is_open(thread)
@@ -2825,7 +2826,7 @@ impl Backplane {
         thread: &Value,
         cx: &App,
     ) -> Option<Entity<SolidCraftPane>> {
-        if !can_embed(
+        if self.editor_stream_selected(super::stream_controls::StreamApp::SolidCraft) || !can_embed(
             self.screens.attacher.target.as_ref().map(|t| t.addr.as_str()),
             thread,
         ) {

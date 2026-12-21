@@ -471,6 +471,18 @@ struct DataViewerView: View {
                     }
                 }
             }
+            let editorFile = tab == "Schematic" ? (schPath.isEmpty ? files?.sch ?? "" : schPath)
+                : (pcbPath.isEmpty ? files?.pcb ?? "" : pcbPath)
+            if ["Board", "Schematic", "3D"].contains(tab),
+               ["kicad_pcb", "kicad_sch"].contains(ext(editorFile)),
+               client.has("editorStream") {
+                HStack {
+                    Spacer()
+                    RemoteEditorMenu(client: client, target: RemoteEditorTarget(thread: thread, file: editorFile,
+                        kind: tab == "Schematic" ? "schematic" : tab == "3D" ? "3d" : "board"), alternate: nil)
+                        .padding(.horizontal, 12)
+                }
+            }
             let shownTarget = target?.tab == tab ? target?.path : nil
             let panelsOf = PlanFloorplannerLogic.resolveMgmtProject(
                 targetPath: shownTarget,
@@ -1099,17 +1111,9 @@ struct DataMechTab: View {
                             } }.padding(.vertical, 8).padding(.leading, 12)
                         }
                         if let active, cadExt.contains(ext(active)) {
-                            Button {
+                            RemoteEditorMenu(client: client, target: RemoteEditorTarget(thread: thread, file: active, kind: "mech")) {
                                 solidCraftTarget = DSolidCraftTarget(id: active)
-                            } label: {
-                                Text(Tr.k("solidcraft.web.open"))
-                                    .dui(13, weight: .semibold)
-                                    .foregroundStyle(BackplaneDesign.accent)
-                                    .padding(.horizontal, 12).frame(minHeight: 36)
-                                    .background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control))
-                                    .overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(BackplaneDesign.accent, lineWidth: 1))
                             }
-                            .buttonStyle(.plain)
                             .padding(.trailing, 12)
                             .accessibilityIdentifier("data.mech.solidcraft")
                         }

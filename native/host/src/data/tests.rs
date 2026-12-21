@@ -3060,3 +3060,48 @@ fn schematic_watch_forwards_sheet_hierarchy() {
     assert!(ext::wants_value(&json!({"t":"plot"}), false));
     assert!(!ext::wants_value(&json!({"t":"unrelated"}), true));
 }
+
+#[tokio::test]
+async fn editor_stream_crosses_data_socket_with_the_providers_reply_shape() {
+    let (hub, port) = up("editor-stream").await;
+    struct StreamFake;
+    impl RpcHandler for StreamFake {
+        fn methods(&self) -> &'static [&'static str] {
+            &["editor.stream.caps", "editor.stream.frame"]
+        }
+
+        fn call<'a>(
+            &'a self, _hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value,
+        ) -> Fut<'a, Vec<Value>> {
+            Box::pin(async move {
+                let fields = match method {
+                    "editor.stream.caps" => json!({"available": true, "session": who.client.to_string()}),
+                    "editor.stream.frame" if p["session"] == who.client.to_string() => json!({"unchanged": true}),
+                    _ => return vec![json!({"t": "reply", "id": id, "ok": false, "error": "Wrong connection"})],
+                };
+                let mut reply = fields;
+                reply["t"] = json!("reply");
+                reply["id"] = id.clone();
+                reply["ok"] = json!(true);
+                vec![reply]
+            })
+        }
+    }
+    hub.register_rpc(Arc::new(StreamFake));
+    let mut client = open(port, "&enc=json").await;
+    let hello = next(&mut client).await;
+    assert_eq!(hello["t"], "hello");
+    assert!(hello["features"].as_array().unwrap().contains(&json!("editorStream")));
+    let caps = ask(&mut client, 1, "editor.stream.caps", json!({})).await;
+    assert_eq!(caps["ok"], true);
+    assert_eq!(caps["result"]["available"], true);
+    assert!(caps["result"].get("ok").is_none());
+
+    let mut other = open(port, "&enc=json").await;
+    let params = json!({"session": caps["result"]["session"], "client": 1});
+    let frame = ask(&mut client, 2, "editor.stream.frame", params.clone()).await;
+    assert_eq!(frame["result"], json!({"unchanged": true}));
+    let refused = ask(&mut other, 3, "editor.stream.frame", params).await;
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["error"], "Wrong connection");
+}

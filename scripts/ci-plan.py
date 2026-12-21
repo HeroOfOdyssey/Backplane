@@ -33,13 +33,13 @@ REPO = "BackplaneWorks/Backplane"
 EVERYTHING = [".github/workflows/ci.yml", ".github/workflows/ci-hub.yml", ".github/actions/**", "scripts/ci-plan.py"]
 
 STACKS = {
-    "host": ["native/host/**", "skills/**", "assets/**"],
-    "gpui": ["native/gpui/**", "native/guard/src/appkeep.rs", "assets/**", "i18n/**"],
-    "browser": ["native/gpui/**", "test/cef/**", "scripts/check-linux-archive.sh", "test/ci/check_linux_archive_test.sh"],
+    "host": ["native/media/**", "native/host/**", "skills/**", "assets/**"],
+    "gpui": ["native/media/**", "native/gpui/**", "native/guard/src/appkeep.rs", "assets/**", "i18n/**"],
+    "browser": ["native/media/**", "native/gpui/**", "test/cef/**", "scripts/check-linux-archive.sh", "test/ci/check_linux_archive_test.sh"],
     "guard": ["native/guard/**", "native/host/src/update/**", "native/host/vendor/ed25519-compact/**"],
-    "android": ["mobile/android/**", "test/mobile/**", "i18n/**", "scripts/i18n-android.py", "scripts/check-android-i18n.py", "scripts/i18n-check.py"],
-    "windows": ["native/host/**", "native/gpui/**", "skills/**", "assets/**", "test/windows/**"],
-    "ios": ["mobile/ios/**", "scripts/mobile/ios-unit-tests.sh", "i18n/**", "scripts/i18n-check.py", "scripts/i18n-ios.py", "scripts/check-ios-i18n.py",
+    "android": ["web/src/stream-playback.js", "mobile/android/**", "test/mobile/**", "i18n/**", "scripts/i18n-android.py", "scripts/check-android-i18n.py", "scripts/i18n-check.py"],
+    "windows": ["native/media/**", "native/host/**", "native/gpui/**", "skills/**", "assets/**", "test/windows/**"],
+    "ios": ["web/src/stream-playback.js", "mobile/ios/**", "scripts/mobile/ios-unit-tests.sh", "i18n/**", "scripts/i18n-check.py", "scripts/i18n-ios.py", "scripts/check-ios-i18n.py",
             "test/mobile/**", "test/fixtures/voice-edits.json"],
 }
 

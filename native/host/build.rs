@@ -38,6 +38,15 @@ fn build_worker() {
 
 fn main() {
     build_worker();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let capture = "src/editor_stream/macos_capture.m";
+        println!("cargo:rerun-if-changed={capture}");
+        cc::Build::new().file(capture).flag("-fobjc-arc").compile("backplane_editor_capture");
+        for framework in ["Foundation", "ApplicationServices"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/fold_inputs.rs");
     let mut out = String::new();

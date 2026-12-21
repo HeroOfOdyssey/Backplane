@@ -408,6 +408,14 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                 DataClient.lightRefs = emptyList()
             }
         }
+        val kicadFile = when (tab) {
+            "Board" -> targetPath ?: board?.pcb ?: files?.pcb
+            "Schematic" -> targetPath ?: sheetPick.ifEmpty { board?.sch ?: files?.sch.orEmpty() }
+            else -> null
+        }
+        if (kicadFile != null && ext(kicadFile) in setOf("kicad_pcb", "kicad_sch", "kicad_pro")) {
+            EditorStreamButton(thread.project, kicadFile, "kicad", if (tab == "Schematic") "schematic" else "board")
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 // the management panels (BOM, Checks, Lifecycle, Fab) beside the drawing: tabs under it, a panel over its lower part (DataMgmt.kt)
@@ -853,6 +861,7 @@ private fun MechTab(thread: DThread, open: String?) {
                         )
                     }
                     part?.takeIf { ext(it) in cadExt }?.let {
+                        EditorStreamButton(thread.project, it, "solidcraft")
                         val installed = scStatus?.installed == true
                         val busy = installing || (scStatus?.installing == true)
                         DBtn(

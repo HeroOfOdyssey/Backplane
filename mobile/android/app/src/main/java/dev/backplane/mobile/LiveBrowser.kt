@@ -1,6 +1,7 @@
 package dev.backplane.mobile
 
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
@@ -16,6 +17,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -50,7 +52,10 @@ internal class BrowserPane(private val thread: String) {
     var switching by mutableStateOf(false)
     val driving get() = ready && drive == "takeover"
     private val shots = Channel<Unit>(Channel.CONFLATED)
-    fun refresh() { shots.trySend(Unit) }
+    private val policy = BrowserStreamPolicy()
+    val motion = StreamMotion()
+    fun refresh() { policy.change(SystemClock.elapsedRealtime()); shots.trySend(Unit) }
+    fun wake() { shots.trySend(Unit) }
 
     private fun tabs(raw: String) {
         val rows = runCatching { JSONObject(raw).optJSONArray("tabs") }.getOrNull()
@@ -64,7 +69,7 @@ internal class BrowserPane(private val thread: String) {
     }
 
     private val generation = DataClient.browserGeneration
-    suspend fun watch(show: Boolean) {
+    suspend fun watch(show: Boolean, preferences: () -> BrowserStreamPrefs) {
         if (DataClient.conn != DataClient.Conn.ONLINE) return
         var sub = 0
         try {
@@ -89,14 +94,60 @@ internal class BrowserPane(private val thread: String) {
             DataClient.browserPanes.add(this)
             ready = true; unavailable = false
             if (!show) awaitCancellation()
-            refresh()
+            var lastFetch: Long? = null
+            var etag: String? = null
+            var source: String? = null
+            var previousBytes: ByteArray? = null
+            var failures = 0
             while (currentCoroutineContext().isActive && generation == DataClient.browserGeneration) {
-                withTimeoutOrNull(1400) { shots.receive() }
-                // Only one fetch and decode at a time. Any newer shot waits in the conflated channel.
-                val bytes = DataClient.screenBytes(owner)
-                val image = bytes?.let { withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-                unavailable = image == null
-                if (image != null) frame = image
+                if (motion.live) {
+                    etag = null
+                    source = null
+                    withTimeoutOrNull(700) { shots.receive() }
+                    continue
+                }
+                val now = SystemClock.elapsedRealtime()
+                val plan = policy.plan(preferences(), DataClient.foreground, now)
+                if (plan == null) {
+                    shots.receive()
+                    continue
+                }
+                val wait = lastFetch?.let { plan.intervalMs - (now - it) } ?: 0
+                if (wait > 0) {
+                    withTimeoutOrNull(wait) { shots.receive() }
+                    continue
+                }
+                // Only one request is in flight. Content identity excludes JPEG quality and size.
+                lastFetch = now
+                val response = DataClient.browserScreen(owner, plan, etag)
+                val done = SystemClock.elapsedRealtime()
+                if (response == null) {
+                    policy.failed()
+                    failures++
+                    unavailable = frame == null || failures >= 3
+                    continue
+                }
+                val bytes = response.bytes
+                val bytesChanged = bytes != null && previousBytes?.contentEquals(bytes) != true
+                val changed = response.source?.let { it != source } ?: bytesChanged
+                if (source != null && changed) motion.activity()
+                policy.received(done, done - now, bytes?.size ?: 0, changed)
+                if (bytesChanged) {
+                    val image = withContext(Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    }
+                    if (image == null) {
+                        unavailable = frame == null
+                        etag = null
+                        continue
+                    }
+                    frame = image
+                    previousBytes = bytes
+                }
+                etag = response.etag
+                if (response.source != null) source = response.source
+                failures = 0
+                unavailable = false
             }
         } finally {
             ready = false
@@ -119,6 +170,9 @@ internal class BrowserPane(private val thread: String) {
             queue.removeLast()
         }
         if (op == "mouse" && args.optString("type") == "move" && last?.second?.optString("type") == "move") queue.removeLast()
+        policy.input(SystemClock.elapsedRealtime())
+        motion.activity()
+        shots.trySend(Unit)
         queue.addLast(op to args)
         if (sending) return
         sending = true; error = ""
@@ -142,10 +196,18 @@ internal class BrowserPane(private val thread: String) {
 }
 
 @Composable
-private fun rememberPane(thread: String, show: Boolean, retry: Int = 0): BrowserPane {
-    val visible = !show || DataClient.foreground
-    val pane = remember(thread, DataClient.usingKey, DataClient.conn, visible, retry) { BrowserPane(thread) }
-    LaunchedEffect(pane) { if (visible) pane.watch(show) }
+private fun rememberPane(
+    thread: String,
+    show: Boolean,
+    retry: Int = 0,
+    preferences: BrowserStreamPrefs = BrowserStreamPrefs(),
+): BrowserPane {
+    val visible = DataClient.foreground
+    val currentPrefs by rememberUpdatedState(preferences)
+    val paused = show && !visible && preferences.limits.pauseHidden
+    val pane = remember(thread, DataClient.usingKey, DataClient.conn, paused, retry) { BrowserPane(thread) }
+    LaunchedEffect(pane) { if (!paused) pane.watch(show) { currentPrefs } }
+    LaunchedEffect(pane, visible, preferences) { if (!paused && show) pane.refresh() }
     return pane
 }
 
@@ -171,8 +233,16 @@ internal fun BrowserEntry(thread: DThread, open: () -> Unit) {
 @Composable
 internal fun BrowserTab(thread: DThread, back: () -> Unit, standalone: Boolean = false) {
     var retry by remember { mutableIntStateOf(0) }
-    val page = rememberPane(thread.id, true, retry)
+    val context = LocalContext.current
+    val app = BrowserStreamSettings.BROWSER
+    var preferences by remember { mutableStateOf(BrowserStreamSettings.load(context, app)) }
+    var separate by remember { mutableStateOf(BrowserStreamSettings.override(context, app)) }
+    var turn by remember { mutableStateOf(BrowserStreamSettings.turn(context)) }
+    val page = rememberPane(thread.id, true, retry, preferences)
     val online = DataClient.conn == DataClient.Conn.ONLINE
+    val videoAvailable = DataClient.has("editorStream") && DataClient.foreground && online && page.ready && page.frame != null
+    LaunchedEffect(page, videoAvailable) { page.motion.run(videoAvailable) }
+    LaunchedEffect(page, page.motion.live) { page.wake() }
     val control = online && page.driving && !page.switching
     var address by remember(page) { mutableStateOf("") }
     var editing by remember(page) { mutableStateOf(false) }
@@ -232,6 +302,18 @@ internal fun BrowserTab(thread: DThread, back: () -> Unit, standalone: Boolean =
                             autoCorrectEnabled = false, imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onGo = { go() }))
                 } else SelectionContainer { DText(streamed(page.url.ifBlank { Msg.bots_tab_browser }), size = 14, lines = 1) }
             }
+            if (!editing) BrowserStreamMenu(preferences, turn, separate, {
+                separate = !separate
+                BrowserStreamSettings.setOverride(context, app, separate)
+                preferences = BrowserStreamSettings.load(context, app)
+            }, {
+                turn = it
+                page.motion.stop()
+                BrowserStreamSettings.storeTurn(context, it)
+            }) {
+                preferences = it
+                BrowserStreamSettings.save(context, app, it)
+            }
             when {
                 editing && control -> DBtn(Msg.common_go, true, address.isNotBlank(), Modifier.testTag("browser.go")) { go() }
                 page.drive == "teach" -> DText(Msg.gpui_browser_recording)
@@ -251,7 +333,13 @@ internal fun BrowserTab(thread: DThread, back: () -> Unit, standalone: Boolean =
                     if (online) TextButton({ retry++ }) { Text(Msg.tools_retry) }
                 }
                 frame == null -> CircularProgressIndicator()
-                else -> BrowserSurface(page, frame, control)
+                else -> {
+                    if (videoAvailable && page.motion.requested) {
+                        StreamPlayback(StreamTarget.browser(page.owner), preferences.limits, turn, page.motion::update, page.motion::activity,
+                            Modifier.fillMaxSize())
+                    }
+                    BrowserSurface(page, frame, control, showImage = !page.motion.live)
+                }
             }
         }
         HorizontalDivider()
@@ -321,7 +409,7 @@ private fun BrowserKeyboard(page: BrowserPane, hide: () -> Unit) {
 }
 
 @Composable
-private fun BrowserSurface(page: BrowserPane, image: ImageBitmap, control: Boolean) {
+private fun BrowserSurface(page: BrowserPane, image: ImageBitmap, control: Boolean, showImage: Boolean) {
     var feedback by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(feedback) { if (feedback != null) { delay(230); feedback = null } }
     // The gesture target has exactly the image bounds. Letterbox taps never hit an edge pixel.
@@ -401,7 +489,7 @@ private fun BrowserSurface(page: BrowserPane, image: ImageBitmap, control: Boole
                 }
             }
         }) {
-        Image(image, Msg.android_browser_page, Modifier.fillMaxSize())
+        Image(image, Msg.android_browser_page, Modifier.fillMaxSize().alpha(if (showImage) 1f else 0f))
         feedback?.let { pt ->
             Box(Modifier.offset { IntOffset(pt.x.roundToInt() - 16.dp.roundToPx(), pt.y.roundToInt() - 16.dp.roundToPx()) }
                 .size(32.dp).background(dcs.primary.copy(alpha = 0.35f), CircleShape).border(2.dp, dcs.surface, CircleShape))

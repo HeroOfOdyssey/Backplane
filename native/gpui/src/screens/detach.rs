@@ -305,6 +305,7 @@ impl Backplane {
         self.solid_upkeep(window, cx);
         let thread = &self.data["thread"];
         let pane_up = super::viewer::is_open(thread) && !super::projects::page_foreign(&self.data, self.project_page.as_deref(), &self.selected);
+        self.editor_stream_visibility(pane_up && window.is_window_active(), cx);
         // the pages, lit as the rail lights them
         let can_embed = crate::viewers::kicad_pane::local(self.screens.attacher.target.as_ref().map(|t| t.addr.as_str()), thread);
         let pane_frame = can_embed.then(|| self.kicad_for(thread, cx).map(|p| p.read(cx).tab())).flatten();

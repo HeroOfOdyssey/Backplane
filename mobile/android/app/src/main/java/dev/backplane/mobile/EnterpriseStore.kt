@@ -63,12 +63,12 @@ object EnterpriseStore {
         app = ctx.applicationContext
     }
 
-    private fun getOrCreateKey(): SecretKey? = runCatching {
+    private fun getOrCreateKey(alias: String): SecretKey? = runCatching {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+        (ks.getKey(alias, null) as? SecretKey) ?: run {
             val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
             val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -80,8 +80,8 @@ object EnterpriseStore {
         }
     }.getOrNull()
 
-    private fun encrypt(plain: String): String? = runCatching {
-        val key = getOrCreateKey() ?: return null
+    internal fun encrypt(plain: String, alias: String = KEY_ALIAS): String? = runCatching {
+        val key = getOrCreateKey(alias) ?: return null
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -92,10 +92,10 @@ object EnterpriseStore {
         Base64.encodeToString(out, Base64.NO_WRAP)
     }.getOrNull()
 
-    private fun decrypt(encoded: String): String? = runCatching {
+    internal fun decrypt(encoded: String, alias: String = KEY_ALIAS): String? = runCatching {
         val raw = Base64.decode(encoded, Base64.NO_WRAP)
         if (raw.size <= GCM_IV_BYTES) return null
-        val key = getOrCreateKey() ?: return null
+        val key = getOrCreateKey(alias) ?: return null
         val cipher = Cipher.getInstance(TRANSFORMATION)
         val spec = GCMParameterSpec(GCM_TAG_BITS, raw, 0, GCM_IV_BYTES)
         cipher.init(Cipher.DECRYPT_MODE, key, spec)

@@ -170,6 +170,7 @@ impl Agents {
             "cancel" => return json!({"cancelled":self.lock_leave(name, holder).await}),
             _ => {
                 let mut l = self.lock_get(name).await; let lost = !l.has(holder);
+                if lost && a["tryOnly"] == true && !l.idle() { return l.answer(holder) }
                 if lost { l = self.lock_enter(name, Party { id: holder.into(), kind: "client".into(), thread: String::new(), note: s(a, "note").into(), since: now, lease: now + CLIENT_LEASE }, now).await; self.commit_events(vec![change(name, &l, now)]).await }
                 else if op != "status" { for p in l.holder.iter_mut().chain(l.waiters.iter_mut()).filter(|p| p.id == holder) { p.lease = now + CLIENT_LEASE } self.commit_events(vec![change(name, &l, now)]).await }
                 let mut v = l.answer(holder); if lost && op != "acquire" { v["requeued"] = json!(true) } v } } };

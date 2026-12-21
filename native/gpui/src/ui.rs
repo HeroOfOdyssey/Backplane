@@ -1315,6 +1315,7 @@ impl Backplane {
         let protected = privacy.why.is_some() && (docked || matches!(open.as_str(), "pdf" | "image")
             || (open == "browser" && cfg!(feature = "cef")));
         if protected && privacy.revealed.is_none() {
+            self.editor_stream_visibility(false, cx);
             let c = |n: &str| crate::theme::color(light, n);
             return div().size_full().flex().flex_col()
                 .child(div().flex().justify_end().child(crate::screens::viewer::viewer_close(cx, light, Some(&open))))
@@ -1333,6 +1334,7 @@ impl Backplane {
         let update = if self.screens.kicad.is_some() { crate::screens::kicad_update::view(self, cx) } else { None };
         self.screens.plots[0].loading.begin_frame(self.data["thread"]["id"].as_str().unwrap_or(""));
         let review_panel = crate::screens::mgmt::review_panel(self, cx);
+        let (editor_stream, editor_menu) = self.editor_stream_view(if docked { "" } else { &open }, light, window, cx);
         let el = if docked {
             crate::screens::tiles::page(self, cx, light, review_panel)
         } else {
@@ -1341,7 +1343,7 @@ impl Backplane {
             let solidcraft = self.solidcraft_for(thread, cx);
             let solid = self.screens.active_solid().cloned();
             let (pv, split) = self.screens.plots.views();
-            crate::screens::viewer::page(cx, &reg, &mut self.screens.parsed, light, &self.screens.files, &self.screens.images, self.screens.attacher.target.as_ref(), thread, &self.screens.plot, pv, split, solid.as_ref(), self.screens.browser.as_ref().map(|(_, b)| b), editor.as_ref(), solidcraft.as_ref(), update, review_panel, &self.screens.mgmt.checks, &self.screens.tile_menu)
+            crate::screens::viewer::page(cx, &reg, &mut self.screens.parsed, light, &self.screens.files, &self.screens.images, self.screens.attacher.target.as_ref(), thread, &self.screens.plot, pv, split, solid.as_ref(), self.screens.browser.as_ref().map(|(_, b)| b), editor.as_ref(), solidcraft.as_ref(), editor_stream.as_ref(), editor_menu, update, review_panel, &self.screens.mgmt.checks, &self.screens.tile_menu)
         };
         let el = if protected {
             div().size_full().flex().flex_col().child(div().id("streamer-hide-viewer").cursor_pointer()
@@ -1574,6 +1576,7 @@ impl Render for Backplane {
         // (a project's page over another project's thread: that thread's panes are not the page's, so none is drawn beside it)
         // the viewer in its own window (screens/detach.rs): none here, the thread takes the room
         let pane_up = crate::screens::viewer::is_open(thread) && !crate::screens::projects::page_foreign(&self.data, self.project_page.as_deref(), &self.selected) && !self.screens.detach.out();
+        if !self.screens.detach.out() { self.editor_stream_visibility(pane_up && window.is_window_active(), cx); }
         let (win_w, viewer_open) = (f32::from(window.viewport_size().width), pane_up);
         if crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, false, viewer_open).0 { self.screens.side_force = false; } // room again: "anyway" is over
         let (side_shown, thread_least, pane_least, share) = crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, self.screens.side_force, viewer_open);

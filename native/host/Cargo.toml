@@ -61,6 +61,7 @@ e2e-trust = []
 dev-profile = ["dep:bp-prof"]
 
 [dependencies]
+bp-media = { path = "../media" }
 bp-md = { path = "crates/bp-md" }
 bp-bundled = { path = "crates/bp-bundled" }
 bp-plat = { path = "crates/bp-plat" }
@@ -77,6 +78,7 @@ sha2 = "0.10"
 ed25519-compact = { path = "vendor/ed25519-compact", default-features = false }
 aes-gcm = "0.10"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "io-util", "sync", "time", "process", "macros", "fs"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
