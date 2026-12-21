@@ -498,6 +498,17 @@ pub fn scrub_for(env: &[(String, String)]) -> Vec<String> {
     std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| unset_env(k)).collect()
 }
 
+fn codex_login_state(read: Result<Value, ()>) -> Value {
+    match read {
+        Ok(a) if a["account"]["type"] == "chatgpt" => login_of(&a["account"]["email"], &a["account"]["planType"], a["workspaceRouting"]["chatgptAccountId"].as_str(), None),
+        // A custom provider can run without an OpenAI account. No identity is not proof of a sign-out.
+        Ok(a) if a["account"].is_null() && a["requiresOpenaiAuth"] == false => json!({"state":"unknown","reason":"Codex did not say who is signed in"}),
+        Ok(a) if a["account"].is_null() => json!({"state":"signed-out"}),
+        Ok(_) => json!({"state":"unknown","reason":"Codex is signed in with an API key: it does not say whose"}),
+        Err(_) => json!({"state":"unknown","reason":"Codex did not say who is signed in"}),
+    }
+}
+
 impl Accounts {
     pub fn open(home: &Path, resolve: Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>) -> Accounts {
         let canon = crate::plat::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
@@ -1691,12 +1702,7 @@ impl Accounts {
                 }
                 else if let Some(a) = g.default_codex_allowance.as_mut() { if a["state"] == "ok" { a["state"] = json!("stale"); g.revision += 1 } }
             }
-            say("codex", match read {
-                Ok(a) if a["account"]["type"] == "chatgpt" => login_of(&a["account"]["email"], &a["account"]["planType"], a["workspaceRouting"]["chatgptAccountId"].as_str(), None),
-                Ok(a) if a["account"].is_null() => json!({"state":"signed-out"}),
-                Ok(_) => json!({"state":"unknown","reason":"Codex is signed in with an API key: it does not say whose"}),
-                Err(_) => json!({"state":"unknown","reason":"Codex did not say who is signed in"}),
-            });
+            say("codex", codex_login_state(read));
         }
     }
 }
@@ -1855,6 +1861,12 @@ mod tests {
         assert_eq!((p["state"].as_str().unwrap(), p["message"].as_str().unwrap()), ("expired", EXPIRED_SHORT), "a restart still knows");
         assert!(p["expiredAt"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&home);
+    }
+    #[test] fn custom_codex_provider_without_openai_auth_is_not_a_sign_out() {
+        let login = |required| codex_login_state(Ok(json!({"account":null,"requiresOpenaiAuth":required})));
+        assert_eq!(login(false)["state"], "unknown");
+        assert_eq!(login(true)["state"], "signed-out");
+        assert_eq!(codex_login_state(Ok(json!({"account":null})))["state"], "signed-out");
     }
     static ENV: Mutex<()> = Mutex::new(());
     const CLAUDE: &str = r#"#!/usr/bin/env python3
