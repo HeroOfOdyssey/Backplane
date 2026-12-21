@@ -1113,9 +1113,9 @@ pub fn lit_chunks(chunks: &[std::sync::Arc<Chunk>], order: &[(usize, f32)], lit:
     let (mut out, mut edges, mut dots) = (vec![], vec![], vec![]);
     for &(ci, _) in order {
         let (Some(c), Some(want)) = (chunks.get(ci), by.get(&ci)) else { continue };
-        if c.own { continue }
+        if c.own && !c.authored { continue }
         let r = c.r.max(least / 2.);
-        let mut l = Chunk { layer: c.layer, color: c.color, alpha: c.alpha, r, ..Default::default() };
+        let mut l = Chunk { layer: c.layer, color: c.color, alpha: c.alpha, own: c.own, authored: c.authored, r, ..Default::default() };
         for p in c.pieces.iter().filter(|p| want.contains(&p.info)) {
             let pts = &c.pts[p.at as usize..p.at as usize + p.n as usize * 2];
             match p.kind {
@@ -1160,7 +1160,7 @@ fn paint_marks(window: &mut Window, chunks: &[std::sync::Arc<super::plot::Chunk>
     let mut pb = PathBuilder::stroke(px(2.0)); let mut any = false;
     let mut marks: std::collections::BTreeMap<u32, [f32; 4]> = Default::default();
     for (ci, want) in by {
-        let Some(c) = chunks.get(ci).filter(|c| c.own) else { continue };
+        let Some(c) = chunks.get(ci).filter(|c| c.own && !c.authored) else { continue };
         for p in c.pieces.iter().filter(|p| want.contains(&p.info)) {
             let m = marks.entry(p.info).or_insert([f32::MAX, f32::MAX, f32::MIN, f32::MIN]); *m = [m[0].min(p.bbox[0]), m[1].min(p.bbox[1]), m[2].max(p.bbox[2]), m[3].max(p.bbox[3])];
         }

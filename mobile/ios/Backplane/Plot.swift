@@ -145,7 +145,7 @@ final class PlotChunk: @unchecked Sendable {
     static func decode(_ o: [String: Any]) -> PlotChunk {
         let mode = o["m"] as? Int ?? 1
         let c = PlotChunk(layer: o["l"] as? Int ?? 0, color: UInt32(o["c"] as? Int ?? 0), alpha: Float(o["a"] as? Int ?? 255) / 255,
-                          own: mode == 0 && (o["w"] as? Int ?? 0) != 0)
+                          own: (o["own"] as? Int) == 1 || (mode == 0 && (o["w"] as? Int ?? 0) != 0))
         let r = Float(o["w"] as? Int ?? 0) / 2
         var v = Varints(o["d"] as? Data ?? Data())
         var px: Int32 = 0, py: Int32 = 0

@@ -273,7 +273,7 @@ pub fn look(kind: u32, layer: u32) -> (u32, u32) {
 fn rank_of(layer: u32, mode: u32, width: u32, kh: u32) -> u32 { (layer << 27) | (mode << 25) | (width.min(2097151) << 4) | (kh & 15) }
 fn fnv(s: &str, mut h: u32) -> u32 { for c in s.chars() { h = (h ^ c as u32).wrapping_mul(16777619) } h }
 
-pub struct Piece { rank: u32, kh: u32, n: u32, ints: Vec<u32>, info: Info }
+pub struct Piece { rank: u32, ink: u32, kh: u32, n: u32, ints: Vec<u32>, info: Info }
 fn ints(ps: &[Pt], closed: bool) -> (u32, Vec<u32>) {
     let n = ps.len() + (closed && !ps.is_empty()) as usize;
     let mut v = Vec::with_capacity(n * 2);
@@ -302,7 +302,7 @@ fn piece_bucket(p: Prim, layer: u32, bucket: u32, kh: u32, info: Info) -> Piece 
         Prim::Poly { ps, w, fill: false } => (1, um(w), ints(&ps, true)),
         Prim::Tint { ps, color, alpha } => (0, board::tint_code(color, alpha), ints(&ps, false)),
     };
-    Piece { rank: rank_of(layer, mode, width, bucket), kh, n, ints: xs, info }
+    Piece { ink: 0, rank: rank_of(layer, mode, width, bucket), kh, n, ints: xs, info }
 }
 
 /// Box: signed extents
@@ -358,9 +358,10 @@ fn hands(d: u32, fs: Vec<u32>, out: &mut Vec<u32>) { if d == 0 { out.extend(fs) 
 fn form_order(n: usize) -> Vec<u32> { let mut o = Vec::with_capacity(n); hands(8, (0..n as u32).collect(), &mut o); o }
 
 /// Piece.psort: items dealt into 2^d hands, each hand's pieces (backwards, as Piece.of makes them) sorted, hands merged, the first hand first among equals
-fn psort(d: u32, its: Vec<u32>, ps: &[Option<Piece>]) -> Vec<(u64, u32)> {
+type OrderedPiece = ((u32, u32, u32), u32); // (rank, authored ink, key hash), index
+fn psort(d: u32, its: Vec<u32>, ps: &[Option<Piece>]) -> Vec<OrderedPiece> {
     if d == 0 {
-        let mut v: Vec<(u64, u32)> = its.iter().rev().filter_map(|i| ps[*i as usize].as_ref().map(|p| (((p.rank as u64) << 32) | p.kh as u64, *i))).collect();
+        let mut v: Vec<OrderedPiece> = its.iter().rev().filter_map(|i| ps[*i as usize].as_ref().map(|p| ((p.rank, p.ink, p.kh), *i))).collect();
         v.sort_by_key(|e| e.0);
         return v
     }
@@ -399,8 +400,8 @@ fn chunk_look(kind: u32, rank: u32) -> (u32, u32) {
     look(kind, layer)
 }
 /// Chunk.of: one run of equal rank. Its sig is the running hash of the bytes, on through the info table last char first, xor the rank.
-fn chunk(run: &[(u64, u32)], ps: &[Option<Piece>], kind: u32) -> (Chunk, String) {
-    let rank = (run[0].0 >> 32) as u32;
+fn chunk(run: &[OrderedPiece], ps: &[Option<Piece>], kind: u32) -> (Chunk, String) {
+    let ((rank, ink, _), _) = run[0];
     let (layer, mode, width) = (rank >> 27, (rank >> 25) & 3, (rank >> 4) & 2097151);
     let mut e = Enc { d: Vec::new(), px: 0, py: 0, h: board::FNV, tab: HashMap::new(), info: String::new() };
     for (_, i) in run {
@@ -409,18 +410,26 @@ fn chunk(run: &[(u64, u32)], ps: &[Option<Piece>], kind: u32) -> (Chunk, String)
         if mode != 2 { e.num(p.n) }
         e.pts(&p.ints);
     }
-    let (color, alpha) = chunk_look(kind, rank);
+    let (color, alpha) = if ink == 0 { chunk_look(kind, rank) } else {
+        (super::plot::AUTHORED | (ink & 0xffffff), ink >> 24)
+    };
     let mut h = e.h;
     for c in e.info.chars().rev() { h = (h ^ c as u32).wrapping_mul(16777619) }
-    (Chunk { sig: h ^ rank, layer, color, alpha, mode, width, d: e.d, info: String::new() }, e.info)
+    (Chunk { sig: h ^ rank ^ ink, layer, color, alpha, mode, width, d: e.d, info: String::new() }, e.info)
 }
 
 /// Plot.of: the chunks of some pieces in item order (None: a hidden layer's), their extent, and the board's rectangle; beside it the info file (Infos.file).
 fn plot_of(ps: Vec<Option<Piece>>, kind: u32, edge: Bx) -> (Plot, String) {
     let sorted = psort(5, (0..ps.len() as u32).collect(), &ps);
-    let mut runs: Vec<&[(u64, u32)]> = vec![];
+    let mut runs: Vec<&[OrderedPiece]> = vec![];
     let (mut a, mut bx) = (0, Bx::empty());
-    for i in 1..=sorted.len() { if i == sorted.len() || sorted[i].0 >> 32 != sorted[a].0 >> 32 { runs.push(&sorted[a..i]); a = i } }
+    let group = |((rank, ink, _), _): OrderedPiece| (rank, ink);
+    for i in 1..=sorted.len() {
+        if i == sorted.len() || group(sorted[i]) != group(sorted[a]) {
+            runs.push(&sorted[a..i]);
+            a = i;
+        }
+    }
     for p in ps.iter().flatten() { for q in p.ints.chunks_exact(2) { bx.pt(q[0], q[1]) } }
     let done = par_map(runs.len(), &|i| chunk(runs[i], &ps, kind));
     let mut infos = String::new();
@@ -458,7 +467,9 @@ impl Shown {
             }
             return Some(piece_bucket(it.prim, it.layer, slot, kh, shared(it.info)));
         }
-        Some(piece_bucket(it.prim, it.layer, kh, kh, shared(it.info)))
+        let mut piece = piece_bucket(it.prim, it.layer, kh, kh, shared(it.info));
+        piece.ink = it.ink;
+        Some(piece)
     }
 }
 /// a board's items, form by form, in any thread (Pcb2.one)
@@ -676,13 +687,33 @@ mod tests {
         let (b, _) = board_plot(&[&b"(gr_line (start 0 0) (end 1 1) (layer \"F.CrtYd\") (width 0.1) (uuid \"a\"))"[..], &b"(gr_line (start 0 0) (end 1 1) (layer \"F.Cu\") (width 0.1) (uuid \"b\"))"[..]]);
         assert_eq!(b.cs.len(), 1); assert_eq!(b.cs[0].layer, 12);
         for kind in [0u32, 1, 8, 9] { for layer in 0..32u32 {
-            let it = Item { key: "k".into(), sig: 0, layer, prim: Prim::Seg { a: Pt { x: 0.0, y: 0.0 }, b: Pt { x: 1.0, y: 1.0 }, w: 0.1 }, info: "i".into() };
+            let it = Item { ink: 0, key: "k".into(), sig: 0, layer, prim: Prim::Seg { a: Pt { x: 0.0, y: 0.0 }, b: Pt { x: 1.0, y: 1.0 }, w: 0.1 }, info: "i".into() };
             let mut e = Bx::empty();
             assert_eq!(Shown::new(kind).take(it, &mut e).is_none(), look(kind, layer).1 == 0, "{kind} {layer}");
         } }
     }
     // law plot_courtyard_hidden
     #[test] fn plot_courtyard_hidden() { assert_eq!(look(0, 17).1, 0) }
+    #[test]
+    fn schematic_authored_colors_survive_chunking() {
+        let input = br#"(kicad_sch (version 20250114)
+            (text "A" (at 10 10 0) (effects (font (size 1 1) (color 20 57 86 1))))
+            (text "B" (at 20 10 0) (effects (font (size 1 1) (color 0 117 105 0.5))))
+            (text "C" (at 30 10 0) (effects (font (size 1 1) (color 0 0 0 0))))
+            (rectangle (start 1 1) (end 5 6) (stroke (width 0.2) (color 161 73 25 1)) (fill (type none)))
+            (wire (pts (xy 2 2) (xy 4 4)) (stroke (width 0.2) (color 0 0 0 1)))
+        )"#;
+        let Read::Plot(plot, _) = of_bytes_at(1, input, true, "") else { panic!("expected schematic") };
+        let has = |l, rgb, a| plot.cs.iter().any(|c| c.layer == l && c.color & 0xffffff == rgb && c.alpha == a);
+        assert!(has(5, 0x143956, 255), "first note keeps its font color");
+        assert!(has(5, 0x007569, 128), "same width and layer, different ink");
+        let (color, alpha) = schematic::look(5);
+        assert!(has(5, color, alpha), "transparent black means use the theme");
+        assert!(has(4, 0xa14919, 255));
+        assert!(has(14, 0, 255), "opaque black is an explicit color");
+        assert!(plot.cs.iter().any(|c| c.layer == 4 && c.mode != 0 && c.width == 200));
+    }
+
     // law plot_tint_own_colour: a coloured box goes in its own colour
     #[test] fn plot_tint_own_colour() { assert_eq!(chunk_look(1, rank_of(1, 0, board::tint_code(12386304, 16), 0)), (12386304, 16)) }
     // law tint_code_again: a tint once packed packs again the same

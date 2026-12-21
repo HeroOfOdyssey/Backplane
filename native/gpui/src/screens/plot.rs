@@ -12,11 +12,11 @@ pub(crate) const MAX_CHUNK_CACHE: usize = 512;
 const CHUNK_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
-struct Header { layer: u32, color: u32, alpha: f32, mode: i64, width: i64 }
+struct Header { authored: bool, layer: u32, color: u32, alpha: f32, mode: i64, width: i64 }
 impl Header {
     fn read(o: &C) -> Self {
         let g = |k: &str, d: i64| o.get(k).and_then(C::int).unwrap_or(d);
-        Self { layer: g("l", 0) as u32, color: g("c", 0) as u32,
+        Self { authored: g("own", 0) == 1, layer: g("l", 0) as u32, color: g("c", 0) as u32,
             alpha: g("a", 255) as f32 / 255., mode: g("m", 1), width: g("w", 0) }
     }
 }
@@ -205,7 +205,7 @@ impl Varints<'_> {
 
 /// One chunk, decoded once: strokes as capsules (ax ay bx by r) and fills as fan triangles (6 floats each), micrometres.
 #[derive(Debug, Default, PartialEq)]
-pub struct Chunk { pub layer: u32, pub color: u32, pub alpha: f32, pub own: bool, pub caps: Vec<f32>, pub tris: Vec<f32>, pub polys: Vec<Vec<f32>>,
+pub struct Chunk { pub authored: bool, pub layer: u32, pub color: u32, pub alpha: f32, pub own: bool, pub caps: Vec<f32>, pub tris: Vec<f32>, pub polys: Vec<Vec<f32>>,
     /// Precomputed per-polygon bounding boxes (micrometres, aligned with `polys`) and chunk-wide AABB (`has_bbox` = true when populated),
     /// enabling O(1) viewport culling at deep zoom without scanning every polygon vertex.
     pub poly_bboxes: Vec<[f32; 4]>, pub bbox: [f32; 4], pub has_bbox: bool,
@@ -223,7 +223,7 @@ impl Chunk {
     fn expand(h: Header, data: &[u8]) -> Chunk {
         let mode = h.mode;
         let mut c = Chunk { layer: h.layer, color: h.color, alpha: h.alpha,
-            own: mode == 0 && h.width != 0, ..Default::default() };
+            authored: h.authored, own: h.authored || (mode == 0 && h.width != 0), ..Default::default() };
         let r = h.width as f32 / 2.; c.r = r;
         let mut v = Varints { b: data, i: 0, ok: true };
         let (mut px, mut py) = (0i32, 0i32);
