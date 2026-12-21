@@ -6717,6 +6717,11 @@ board.colors.remove	Delete profile?	プロファイルを削除しますか？	�
 board.colors.invalid	Use six hex digits	16進数6桁で入力してください	Usa seis dígitos hexadecimales
 board.colors.failed	Couldn’t save board colors	基板の色を保存できませんでした	No se pudieron guardar los colores
 board.colors.via	Vias	ビア	Vías
+board.colors.synthwave	Synthwave	シンセウェーブ	Synthwave
+board.colors.toxic	Toxic	トキシック	Tóxico
+board.colors.flare	Solar Flare	太陽フレア	Llamarada solar
+board.colors.riso	Risograph	リソグラフ	Risografía
+board.colors.blueprint	Blueprint	青写真	Cianotipo
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

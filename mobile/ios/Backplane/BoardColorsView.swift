@@ -34,7 +34,11 @@ struct BoardColorsView: View {
     @State private var invalid = false
     @State private var deleting = false
     private let store = BoardColors.shared
-    private var presets: [String] { [Tr.k("board.colors.midnight"), Tr.k("board.colors.porcelain"), Tr.k("board.colors.classic")] }
+    private var presets: [String] { [
+        Tr.k("board.colors.midnight"), Tr.k("board.colors.porcelain"), Tr.k("board.colors.classic"),
+        Tr.k("board.colors.synthwave"), Tr.k("board.colors.toxic"), Tr.k("board.colors.flare"),
+        Tr.k("board.colors.riso"), Tr.k("board.colors.blueprint")
+    ] }
     private var names: [String] { presets + store.profiles.custom.map(\.name) }
     private let first = [24, 12, 5, 13, 16, 3, 22, 23]
 
@@ -81,10 +85,10 @@ struct BoardColorsView: View {
         Section {
             Button(Tr.k("board.colors.edit")) {
                 invalid = false
-                name = current >= 3 ? names[current] : ""
+                name = current >= BoardProfiles.builtins ? names[current] : ""
                 draft = store.profiles.colors(light: scheme == .light)
             }
-            if current >= 3 {
+            if current >= BoardProfiles.builtins {
                 Button(Tr.k("common.delete"), role: .destructive) { deleting = true }
                     .confirmationDialog(Tr.k("board.colors.remove"), isPresented: $deleting, titleVisibility: .visible) {
                         Button(Tr.k("common.delete"), role: .destructive) { store.profiles.remove() }

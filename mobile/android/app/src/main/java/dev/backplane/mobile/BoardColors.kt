@@ -67,7 +67,11 @@ private fun hex(rgb: Int) = rgb.toString(16).uppercase().padStart(6, '0')
 
 @Composable
 private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () -> Unit, commit: (BoardProfiles) -> Unit) {
-    val presets = listOf(Msg.board_colors_midnight, Msg.board_colors_porcelain, Msg.board_colors_classic)
+    val presets = listOf(
+        Msg.board_colors_midnight, Msg.board_colors_porcelain, Msg.board_colors_classic,
+        Msg.board_colors_synthwave, Msg.board_colors_toxic, Msg.board_colors_flare,
+        Msg.board_colors_riso, Msg.board_colors_blueprint
+    )
     val names = presets + profiles.custom.map { it.name }
     val current = profiles.selected
     var draft by remember(profiles) { mutableStateOf<IntArray?>(null) }
@@ -94,12 +98,12 @@ private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () 
                         }
                     }
                     TextButton(onClick = {
-                        name = if (current >= 3) names[current] else ""
+                        name = if (current >= BoardProfiles.builtins) names[current] else ""
                         invalid = false
                         invalidHex = false
                         draft = profiles.colors(light).copyOf()
                     }) { Text(Msg.board_colors_edit) }
-                    if (current >= 3) TextButton(onClick = { deleting = true }) { Text(Msg.common_delete, color = dcs.error) }
+                    if (current >= BoardProfiles.builtins) TextButton(onClick = { deleting = true }) { Text(Msg.common_delete, color = dcs.error) }
                 } else {
                     OutlinedTextField(name, { name = it; invalid = false }, singleLine = true,
                         label = { Text(Msg.board_colors_name) }, isError = invalid)
@@ -121,7 +125,7 @@ private fun BoardColorDialog(profiles: BoardProfiles, light: Boolean, close: () 
             }) { Text(when {
                 deleting -> Msg.common_delete
                 values == null -> Msg.common_close
-                current >= 3 && name.trim() == names[current] -> Msg.board_colors_update
+                current >= BoardProfiles.builtins && name.trim() == names[current] -> Msg.board_colors_update
                 else -> Msg.common_save
             }) }
         },

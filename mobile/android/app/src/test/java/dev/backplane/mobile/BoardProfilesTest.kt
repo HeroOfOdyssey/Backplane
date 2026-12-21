@@ -15,14 +15,24 @@ class BoardProfilesTest {
     }
 
     @Test fun saveAndSwitch() {
-        val names = listOf("Midnight", "Porcelain", "Classic")
+        val names = listOf("Midnight", "Porcelain", "Classic", "Synthwave", "Toxic", "Solar Flare", "Risograph", "Blueprint")
+        assertEquals(names.size, BoardProfiles.builtins)
+        for (i in 3 until names.size) {
+            val p = BoardProfiles(i)
+            val restored = BoardProfiles.decode(p.encode())
+            assertEquals(i, restored.selected)
+            assertEquals(25, restored.colors(false).size)
+            assertArrayEquals(p.colors(true), restored.colors(false))
+        }
         val draft = BoardProfiles().colors(false).copyOf()
         assertNull(BoardProfiles().save("classic", draft, names))
         assertNull(BoardProfiles().save("Bad", intArrayOf(42), names))
         draft[24] = 0x123456
         val saved = BoardProfiles().save(" Mine ", draft, names)!!
         val reopened = BoardProfiles.decode(saved.encode())
-        assertEquals(3, reopened.selected)
+        assertEquals(names.size, reopened.selected)
+        val old = org.json.JSONObject(saved.encode()).apply { remove("presetCount"); put("selected", 3) }
+        assertArrayEquals(draft, BoardProfiles.decode(old.toString()).colors(false))
         assertArrayEquals(draft, reopened.colors(true))
         draft[12] = 0xabcdef
         val updated = reopened.save("Mine", draft, names)!!

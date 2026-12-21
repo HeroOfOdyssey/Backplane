@@ -5,19 +5,29 @@ interface Library { selected: number; custom: Profile[] }
 
 const key = "backplane.board-colors.v1";
 const parse = (table: string) => table.split(" ").map(v => parseInt(v, 16));
-const midnight = { colors: parse(presets.midnight) };
-const porcelain = { colors: parse(presets.porcelain) };
+// Classic follows the current app theme. Saved selections use this same order.
+const builtins = [
+  parse(presets.midnight), parse(presets.porcelain), undefined,
+  parse(presets.synthwave), parse(presets.toxic), parse(presets.flare),
+  parse(presets.riso), parse(presets.blueprint),
+];
+const count = builtins.length;
 export const hex = (v: number) => "#" + v.toString(16).padStart(6, "0");
 export const changed = new EventTarget();
 
 export function decodeProfiles(raw: string | null): Library {
   try {
-    const lib: Library = JSON.parse(raw ?? "{}");
-    if (Array.isArray(lib.custom) && Number.isInteger(lib.selected) &&
-        lib.selected >= 0 && lib.selected < lib.custom.length + 3 &&
+    const lib: Library & { presetCount?: number } = JSON.parse(raw ?? "{}");
+    const oldCount = lib.presetCount ?? 3;
+    if (Number.isInteger(oldCount) && oldCount >= 3 && oldCount <= count &&
+        Array.isArray(lib.custom) && Number.isInteger(lib.selected) &&
+        lib.selected >= 0 && lib.selected < lib.custom.length + oldCount &&
         lib.custom.every(p => typeof p.name === "string" && p.name.trim() &&
           Array.isArray(p.colors) && p.colors.length === 25 &&
-          p.colors.every(c => Number.isInteger(c) && c >= 0 && c <= 0xffffff))) return lib;
+          p.colors.every(c => Number.isInteger(c) && c >= 0 && c <= 0xffffff))) {
+      const selected = lib.selected < oldCount ? lib.selected : lib.selected + count - oldCount;
+      return { selected, custom: lib.custom };
+    }
   } catch { /* corrupt or unavailable storage */ }
   return { selected: 0, custom: [] };
 }
@@ -28,7 +38,7 @@ function read(): Library {
 }
 let library = read();
 function active() {
-  return [midnight, porcelain, undefined, ...library.custom][library.selected]?.colors;
+  return library.selected < count ? builtins[library.selected] : library.custom[library.selected - count].colors;
 }
 let colors = active();
 export function boardColor(layer: number, fallback: number): number {
@@ -79,7 +89,7 @@ export function boardStylePanel(classic: number[], refresh: () => void, t: (key:
   root.append(title, body, error);
 
   function persist(lib: Library) {
-    try { localStorage.setItem(key, JSON.stringify(lib)); }
+    try { localStorage.setItem(key, JSON.stringify({ ...lib, presetCount: count })); }
     catch { error.textContent = t("board.colors.failed", "Couldn’t save board colors"); return; }
     apply(lib);
     render();
@@ -88,12 +98,17 @@ export function boardStylePanel(classic: number[], refresh: () => void, t: (key:
   function render() {
     const snapshot = library;
     const { custom, selected } = snapshot;
-    const choices = [
-      {name: t("board.colors.midnight", "Midnight"), colors: midnight.colors},
-      {name: t("board.colors.porcelain", "Porcelain"), colors: porcelain.colors},
-      {name: t("board.colors.classic", "Classic"), colors: classic},
-      ...custom,
+    const names = [
+      t("board.colors.midnight", "Midnight"),
+      t("board.colors.porcelain", "Porcelain"),
+      t("board.colors.classic", "Classic"),
+      t("board.colors.synthwave", "Synthwave"),
+      t("board.colors.toxic", "Toxic"),
+      t("board.colors.flare", "Solar Flare"),
+      t("board.colors.riso", "Risograph"),
+      t("board.colors.blueprint", "Blueprint"),
     ];
+    const choices = builtins.map((colors, i) => ({name: names[i], colors: colors ?? classic})).concat(custom);
     const current = choices[selected];
     title.replaceChildren(heading, preview(current.colors));
     body.replaceChildren();
@@ -107,9 +122,9 @@ export function boardStylePanel(classic: number[], refresh: () => void, t: (key:
       body.append(b);
     });
     body.append(button(t("board.colors.edit", "Customize"), edit));
-    if (selected >= 3) body.append(button(t("common.delete", "Delete"), () => {
+    if (selected >= count) body.append(button(t("common.delete", "Delete"), () => {
       if (library !== snapshot) { render(); return; }
-      if (window.confirm(t("board.colors.remove", "Delete profile?"))) persist({ selected: 0, custom: custom.filter((_, i) => i !== selected - 3) });
+      if (window.confirm(t("board.colors.remove", "Delete profile?"))) persist({ selected: 0, custom: custom.filter((_, i) => i !== selected - count) });
     }));
 
     function edit() {
@@ -117,7 +132,7 @@ export function boardStylePanel(classic: number[], refresh: () => void, t: (key:
       const name = document.createElement("input");
       name.placeholder = t("board.colors.name", "Profile name");
       name.setAttribute("aria-label", name.placeholder);
-      if (selected >= 3) name.value = current.name;
+      if (selected >= count) name.value = current.name;
       body.replaceChildren(name);
       const more = document.createElement("details");
       const summary = document.createElement("summary");
@@ -142,18 +157,18 @@ export function boardStylePanel(classic: number[], refresh: () => void, t: (key:
         if (library !== snapshot) { render(); return; }
         const label = name.value.trim();
         if (!label || Array.from(label).length > 40 || choices.some((p, i) =>
-          p.name.toLowerCase() === label.toLowerCase() && (i < 3 || i !== selected || label !== current.name))) {
+          p.name.toLowerCase() === label.toLowerCase() && (i < count || i !== selected || label !== current.name))) {
           error.textContent = t("board.colors.name.error", "Choose a unique name of 1–40 characters");
           name.focus();
           return;
         }
-        const index = selected >= 3 && label === current.name ? selected : choices.length;
+        const index = selected >= count && label === current.name ? selected : choices.length;
         const updated = custom.slice();
-        updated[index - 3] = {name:label, colors:draft};
+        updated[index - count] = {name:label, colors:draft};
         persist({ selected:index, custom:updated });
       });
       const updateSave = () => {
-        save.textContent = selected >= 3 && name.value.trim() === current.name ? t("board.colors.update", "Update profile") : t("common.save", "Save");
+        save.textContent = selected >= count && name.value.trim() === current.name ? t("board.colors.update", "Update profile") : t("common.save", "Save");
       };
       name.oninput = updateSave;
       updateSave();

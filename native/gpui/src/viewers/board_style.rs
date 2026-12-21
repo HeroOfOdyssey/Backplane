@@ -22,12 +22,38 @@ fn preset(key: &str) -> Colors {
         .try_into()
         .unwrap()
 }
+const BUILTINS: [&str; 8] = [
+    "midnight",
+    "porcelain",
+    "classic",
+    "synthwave",
+    "toxic",
+    "flare",
+    "riso",
+    "blueprint",
+];
+const COUNT: usize = BUILTINS.len();
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Library {
     selected: usize,
     custom: Vec<(String, Colors)>,
+    #[serde(default, rename = "presetCount")]
+    preset_count: Option<usize>,
 }
 impl Library {
+    // Older libraries put the first user profile immediately after Classic.
+    fn restore(mut self) -> Option<Self> {
+        let count = self.preset_count.unwrap_or(3);
+        if !(3..=COUNT).contains(&count) || self.selected >= count + self.custom.len() {
+            return None;
+        }
+        if self.selected >= count {
+            self.selected += COUNT - count;
+        }
+        self.preset_count = Some(COUNT);
+        Some(self)
+    }
     fn read() -> Self {
         if cfg!(test) {
             return Self::default();
@@ -35,20 +61,19 @@ impl Library {
         crate::launch::saved_path()
             .and_then(|p| std::fs::read(p.with_file_name("board-colors.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .and_then(Self::restore)
             .filter(|s| {
-                s.selected < 3 + s.custom.len()
-                    && s.custom.iter().all(|(name, colors)| {
-                        !name.trim().is_empty() && colors.iter().all(|c| *c <= 0xffffff)
-                    })
+                s.custom.iter().all(|(name, colors)| {
+                    !name.trim().is_empty() && colors.iter().all(|c| *c <= 0xffffff)
+                })
             })
             .unwrap_or_default()
     }
     fn colors(&self, index: usize, light: bool) -> Colors {
         match index {
-            0 => preset("midnight"),
-            1 => preset("porcelain"),
             2 => ae_theme::palette(light).board.map(|(rgb, _)| rgb),
-            _ => self.custom[index - 3].1,
+            i if i < COUNT => preset(BUILTINS[i]),
+            _ => self.custom[index - COUNT].1,
         }
     }
     fn name(&self, index: usize) -> String {
@@ -56,10 +81,16 @@ impl Library {
             0 => t("board.colors.midnight"),
             1 => t("board.colors.porcelain"),
             2 => t("board.colors.classic"),
-            _ => self.custom[index - 3].0.clone(),
+            3 => t("board.colors.synthwave"),
+            4 => t("board.colors.toxic"),
+            5 => t("board.colors.flare"),
+            6 => t("board.colors.riso"),
+            7 => t("board.colors.blueprint"),
+            _ => self.custom[index - COUNT].0.clone(),
         }
     }
-    fn install(self) -> std::io::Result<()> {
+    fn install(mut self) -> std::io::Result<()> {
+        self.preset_count = Some(COUNT);
         let path = crate::launch::saved_path()
             .ok_or(std::io::ErrorKind::NotFound)?
             .with_file_name("board-colors.json");
@@ -164,10 +195,10 @@ impl Editor {
         let name = draft.name.read(cx).content.trim().to_owned();
         if name.is_empty()
             || name.chars().count() > 40
-            || (0..3 + lib.custom.len()).any(|i| {
+            || (0..COUNT + lib.custom.len()).any(|i| {
                 let existing = lib.name(i);
                 existing.to_lowercase() == name.to_lowercase()
-                    && (i < 3 || i != lib.selected || name != existing)
+                    && (i < COUNT || i != lib.selected || name != existing)
             })
         {
             self.error = Some(t("board.colors.name.error"));
@@ -181,10 +212,10 @@ impl Editor {
             };
             colors[i] = c;
         }
-        if lib.selected >= 3 && name == lib.name(lib.selected) {
-            lib.custom[lib.selected - 3].1 = colors;
+        if lib.selected >= COUNT && name == lib.name(lib.selected) {
+            lib.custom[lib.selected - COUNT].1 = colors;
         } else {
-            lib.selected = 3 + lib.custom.len();
+            lib.selected = COUNT + lib.custom.len();
             lib.custom.push((name, colors));
         }
         self.commit(lib);
@@ -337,7 +368,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                     cx.notify();
                 })),
         );
-        let update = current >= 3 && d.name.read(cx).content.trim() == lib.name(current);
+        let update = current >= COUNT && d.name.read(cx).content.trim() == lib.name(current);
         body = body.child(
             div()
                 .flex()
@@ -368,7 +399,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 ),
         );
     } else {
-        for i in 0..3 + lib.custom.len() {
+        for i in 0..COUNT + lib.custom.len() {
             body = body.child(
                 button(format!("board-profile-{i}"))
                     .child(preview(lib.colors(i, light)))
@@ -376,7 +407,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                     .when(i == current, |d| d.text_color(c("accent")).child("✓"))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let mut lib = STATE.with_borrow(|s| s.library.clone());
-                        if i < 3 + lib.custom.len() {
+                        if i < COUNT + lib.custom.len() {
                             lib.selected = i;
                             app.screens.plots[slot].style_ui.commit(lib);
                         }
@@ -390,7 +421,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                 .child(t("board.colors.edit"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let lib = STATE.with_borrow(|s| s.library.clone());
-                    let name = if lib.selected >= 3 {
+                    let name = if lib.selected >= COUNT {
                         lib.name(lib.selected)
                     } else {
                         String::new()
@@ -413,7 +444,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                     cx.notify();
                 })),
         );
-        if current >= 3 {
+        if current >= COUNT {
             let confirm = ui.deleting;
             let rev = generation();
             body = body.child(
@@ -428,7 +459,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
                         let ui = &mut app.screens.plots[slot].style_ui;
                         if confirm && rev == generation() {
                             let mut lib = STATE.with_borrow(|s| s.library.clone());
-                            lib.custom.remove(current - 3);
+                            lib.custom.remove(current - COUNT);
                             lib.selected = 0;
                             ui.commit(lib);
                         } else {
@@ -446,7 +477,7 @@ pub fn panel(cx: &mut Context<Backplane>, slot: usize, light: bool, ui: &Editor)
 }
 #[cfg(test)]
 mod tests {
-    use super::{parse, Library, State};
+    use super::{parse, Library, State, COUNT};
     #[test]
     fn profile_roundtrip_and_classic() {
         let mut library = Library::default();
@@ -455,6 +486,14 @@ mod tests {
         assert_ne!(library.colors(2, false)[12], library.colors(2, true)[12]);
         library.custom.push(("Test".into(), [0x123456; 25]));
         library.selected = 3;
+        library = library.restore().unwrap();
+        assert_eq!(library.selected, COUNT);
+        for i in 3..COUNT {
+            let colors = library.colors(i, false);
+            assert_ne!(colors[5], colors[12]);
+            assert_ne!(colors[24], colors[16]);
+            assert_eq!(colors, library.colors(i, true));
+        }
         let copy: Library = serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
         assert_eq!(State::new(copy, 0).active.unwrap()[24], 0x123456);
         assert_eq!(parse(" #fffFFF "), Some(0xffffff));
