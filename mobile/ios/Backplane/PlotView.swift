@@ -2,9 +2,8 @@ import MetalKit
 import simd
 import SwiftUI
 
-// The board viewer: a plot on the GPU. A plot is uploaded once; panning,
-// zooming and orbiting only move a transform, so every frame costs the
-// same however big the board. Frames are drawn on demand: while a finger
+// The board viewer uploads the plot once. Gestures change the transform.
+// Frames are drawn on demand while a finger
 // moves, a fade runs or a fling coasts, and never otherwise.
 
 private struct Uniforms {
@@ -92,9 +91,10 @@ final class PlotRenderer: NSObject, MTKViewDelegate {
     var scale: Float = 0.01
     var off = SIMD2<Float>(0, 0)
     var fade: Float = 1
+    var moving2D = false
+    private var frames2D = PlotFrameGate.ready
     // 3D
     var three = false
-    var moving2D = false
     var orbit = Orbit()
     var thermal = SIMD4<Float>(0, 25, 0, 0)
     var thick: Float = 1600
@@ -389,9 +389,12 @@ final class PlotRenderer: NSObject, MTKViewDelegate {
             e.setRenderPipelineState(pipe(fillV, "fill_f", cov: true, write: false, three: three, samples: covSamples))
             e.setDepthStencilState(three ? depthStencilWrite : stencilWrite)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: r.count)
-            e.setRenderPipelineState(pipe(fillV, "fill_f", cov: true, three: three, samples: covSamples))
+            // The stencil already identifies exactly which samples belong to
+            // this group. Cover and clear them once, retaining its fade. Only
+            // the depth-tested 3D pass needs the original triangle positions.
+            e.setRenderPipelineState(pipe(three ? fillV : "quad_v", "fill_f", cov: true, three: three, samples: covSamples))
             e.setDepthStencilState(three ? depthStencilCover : stencilCover)
-            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: r.count)
+            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: three ? r.count : 3)
         }
         e.setRenderPipelineState(pipe(capV, "cap_f", cov: true, three: three, samples: covSamples))
         e.setDepthStencilState(three ? depthRead : plain)
@@ -424,9 +427,23 @@ final class PlotRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable, let cb = queue.makeCommandBuffer() else { return }
         let w = Int(view.drawableSize.width), h = Int(view.drawableSize.height)
         guard w > 0, h > 0 else { return }
+        // Never wait for a drawable behind our own stale pan or fling poses.
+        // The completion callback requests the latest state on the main actor.
+        guard three || frames2D.begin() else { return }
+        guard let drawable = view.currentDrawable, let cb = queue.makeCommandBuffer() else {
+            if !three { _ = frames2D.finish() }
+            return
+        }
+        if !three {
+            cb.addCompletedHandler { [weak self, weak view] _ in
+                DispatchQueue.main.async { [weak self, weak view] in
+                    guard let self, self.frames2D.finish(), let view, view.window != nil else { return }
+                    view.setNeedsDisplay()
+                }
+            }
+        }
         targets(w, h)
         let k = Float(view.contentScaleFactor)
         // Compute 2D camera centre in Double so (p - camCenter) * scale stays float32-exact at 200x zoom
@@ -1118,6 +1135,7 @@ final class PlotCanvas: MTKView {
 
     @objc private func settled2D() {
         settle2D = nil
+        if link != nil && simd_length(fling) > 8 { moving2D(); return }
         renderer.moving2D = false
         setNeedsDisplay()
     }
@@ -1214,7 +1232,7 @@ final class PlotCanvas: MTKView {
             }
             return
         }
-        if g.state == .changed { moving2D() }
+        if g.state == .began || g.state == .changed || g.state == .ended { moving2D() }
         renderer.off += SIMD2(Float(t.x), Float(t.y))
         if g.state == .began { fling = .zero }
         if g.state == .ended && !UIAccessibility.isReduceMotionEnabled {

@@ -5,6 +5,56 @@ import Foundation
 var failed = 0, passed = 0
 func check(_ ok: Bool, _ name: String, _ got: Any = "") { if ok { passed += 1 } else { failed += 1; print("FAIL \(name): got \(got)") } }
 
+do {
+    var gate = PlotFrameGate.ready
+    check(gate.begin(), "first frame submits immediately")
+    check(!gate.begin(), "coalesce motion while one frame is executing")
+    check(!gate.begin(), "coalesce the settled redraw too")
+    check(gate.finish(), "completion requests one redraw of the latest state")
+    check(gate.begin(), "the final frame can draw")
+    check(!gate.finish(), "idle completion requests no more frames")
+}
+
+// A slit joins the outer boundary to a hole. Test both directions, including
+// points on internal triangle edges, using the same signed triangles as Metal.
+do {
+    let ring: [SIMD2<Float>] = [
+        SIMD2(0, 0), SIMD2(12, 0), SIMD2(12, 12), SIMD2(0, 12), SIMD2(0, 0),
+        SIMD2(3, 3), SIMD2(3, 9), SIMD2(9, 9), SIMD2(9, 3), SIMD2(3, 3), SIMD2(0, 0)
+    ]
+    for contour in [ring, Array(ring.reversed())] {
+        let c = PlotChunk(layer: 0, color: 0, alpha: 1)
+        PlotChunk.fill(contour.flatMap { [$0.x, $0.y] }, into: &c.tris)
+        let piece = PlotChunk.Piece(info: 0, caps: 0..<0, tris: 0..<(c.tris.count / 6), box: SIMD4(0, 0, 12, 12))
+        var correct = true
+        for y in 0..<12 {
+            for x in 0..<12 {
+                let inside = c.distance(piece, Float(x) + 0.5, Float(y) + 0.5) == 0
+                if inside != (x < 3 || x >= 9 || y < 3 || y >= 9) { correct = false }
+            }
+        }
+        check(correct, "winding retains holes and cancels internal chords")
+    }
+}
+
+// Total unsigned triangle area measures overdraw independently of the GPU.
+// The old fan covers 24,709 square units on this 643-unit serrated polygon.
+do {
+    var polygon: [Float] = [0, 0, 128, 0, 128, 8]
+    for x in (0..<128).reversed() { polygon += [Float(x), x % 2 == 0 ? 2 : 8] }
+    var t: [Float] = []
+    PlotChunk.fill(polygon, into: &t)
+    var signed: Float = 0, drawn: Float = 0
+    for i in stride(from: 0, to: t.count, by: 6) {
+        let dx = t[i + 2] - t[i], dy = t[i + 3] - t[i + 1]
+        let area = (dx * (t[i + 5] - t[i + 1]) - dy * (t[i + 4] - t[i])) / 2
+        signed += area
+        drawn += abs(area)
+    }
+    check(t.count == (polygon.count / 2 - 2) * 6 && signed == 643, "retain triangle count and fill area", signed)
+    check(drawn < 3 * signed, "limit overdraw on a jagged zone", drawn)
+}
+
 // A pad beats its surrounding copper. Equal areas retain the first hit.
 do {
     func dot(_ layer: Int, _ radius: Float) -> PlotChunk {
