@@ -136,11 +136,12 @@ extension DataClient {
 private let tabs = ["Board", "Schematic", "3D", "Gerbers", "Split", "Mech", "Files", "Diff", "Review", "Browser"]
 
 /// The Viewer the Metal view wants, with the defaults the hub's own view would send; only what the data app decides (layers, the picked piece) varies.
-private func plainViewer(open: String, source: String, picked: String, off: UInt32, dim: UInt32, lift: Int, light: Bool = false) -> Viewer? {
+@MainActor private func plainViewer(open: String, source: String, picked: String, off: UInt32, dim: UInt32, lift: Int, light: Bool = false) -> Viewer? {
     // strings are encoded, never pasted in: a quote in one (a pick's candidates were JSON) made the whole Viewer nil and the canvas vanished
     func q(_ s: String) -> String { (try? JSONSerialization.data(withJSONObject: [s])).flatMap { String(data: $0, encoding: .utf8) }.map { String($0.dropFirst().dropLast()) } ?? "\"\"" }
-    let bg = AeTheme.background(light: light, open: open)
-    let look = AeTheme.look(light: light, open: open).map(String.init).joined(separator: ",")
+    let colors = open == "board" ? BoardColors.shared.profiles.colors(light: light) : AeTheme.look(light: light, open: open)
+    let bg = open == "board" ? colors[24] : AeTheme.background(light: light, open: open)
+    let look = colors.map(String.init).joined(separator: ",")
     let j = """
     {"open":\(q(open)),"key":"","layers":\(q(source)),"choices":[],"bg":\(bg),"look":[\(look)],"fade":220,"margin":0.9,"zmin":0.5,"zmax":0.5,"tap":14,"top":[],"bottom":[],"slab":2060099,"fov":35,
      "picked":\(q(picked)),"off":\(off),"dim":\(dim),"lift":\(lift)}
@@ -984,7 +985,7 @@ struct DataPlotTab: View {
                 }
             }.background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.control))
         }.fixedSize(horizontal: false, vertical: true).padding(6)
-        if menu, let layers { DataLayerMenu(layers: layers, present: present) { a, v in act(a, v, bits) }.padding(.top, 54).padding(.leading, 6) }
+        if menu, let layers { DataLayerMenu(layers: layers, present: present, board: kind == "board") { a, v in act(a, v, bits) }.padding(.top, 54).padding(.leading, 6) }
         if let rows = refs { DataRefMenu(rows: rows) { c in refs = nil; open(c) }.padding(.top, 54).padding(.leading, 6) }
     }
     private func chip(_ label: String, id: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
@@ -1018,10 +1019,25 @@ struct DataPlotTab: View {
 struct DataLayerMenu: View {
     let layers: DLayers
     let present: Set<Int>
+    let board: Bool
     let act: (String, String) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var editingColors = false
     var body: some View {
+        let colors = board ? BoardColors.shared.profiles.colors(light: scheme == .light) : []
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if board {
+                    Button { editingColors = true } label: {
+                        HStack {
+                            BoardSwatches(colors: colors)
+                            Text(Tr.k("board.colors.title")).font(.footnote)
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("data.layer.colors")
+                    .sheet(isPresented: $editingColors) { BoardColorsView() }
+                }
                 if layers.layerModes {
                     HStack(spacing: 4) {
                         ForEach(Array([Tr.k("viewer.layers.all"), Tr.k("viewer.layers.dim"), Tr.k("viewer.layers.only")].enumerated()), id: \.offset) { i, label in
@@ -1032,7 +1048,8 @@ struct DataLayerMenu: View {
                 }
                 ForEach((layers.layerList + layers.layerMarks).filter { present.contains($0.layer) }, id: \.layer) { l in
                     HStack(spacing: 10) {
-                        Button { act("toggle", String(l.layer)) } label: { Rectangle().fill(l.on ? BackplaneDesign.accent : Color.clear).frame(width: 18, height: 18).overlay(Rectangle().stroke(.secondary.opacity(0.5))).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel(l.name).accessibilityAddTraits(l.on ? .isSelected : [])
+                        let swatch = colors.indices.contains(l.layer) ? BoardColors.color(colors[l.layer]) : BackplaneDesign.accent
+                        Button { act("toggle", String(l.layer)) } label: { Rectangle().fill(l.on ? swatch : Color.clear).frame(width: 18, height: 18).overlay(Rectangle().stroke(.secondary.opacity(0.5))).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel(l.name).accessibilityAddTraits(l.on ? .isSelected : [])
                             .accessibilityIdentifier("data.layer.box.\(l.layer)")
                         Button { act("pick", String(l.layer)) } label: { Text(l.name).font(.system(.footnote, design: .monospaced)).foregroundStyle(l.active ? BackplaneDesign.accent : .primary).frame(minHeight: 44).contentShape(Rectangle()) }
                             .accessibilityIdentifier("data.layer.name.\(l.layer)")

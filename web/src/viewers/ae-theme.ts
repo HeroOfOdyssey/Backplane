@@ -2,6 +2,8 @@
 // Exact RGB + alpha values derived from `assets/kicad/colors/american-embedded-{dark,light}.json`
 // and verified against the vendored JSONs by `bp_kicad_core::ae_theme::tests::cross_client_tables_match_vendored_jsons`.
 
+import { boardColor, hex } from "./board-style";
+
 export interface AePalette {
   readonly boardBg: number;
   readonly boardBgCss: string;
@@ -177,12 +179,14 @@ export function frameKindOf(frameKey: string): number {
 
 export function aeCanvasBgCss(light: boolean, frameKey: string): string {
   const p = aePalette(light);
-  return (frameKindOf(frameKey) & 7) === 1 ? p.schBgCss : p.boardBgCss;
+  const kind = frameKindOf(frameKey) & 7;
+  return kind === 0 ? hex(boardColor(24, p.boardBg)) : kind === 1 ? p.schBgCss : p.boardBgCss;
 }
 
 export function aeProbeDimCss(light: boolean, frameKey: string): string {
   const p = aePalette(light);
-  const c = (frameKindOf(frameKey) & 7) === 1 ? p.schBg : p.boardBg;
+  const kind = frameKindOf(frameKey) & 7;
+  const c = kind === 0 ? boardColor(24, p.boardBg) : kind === 1 ? p.schBg : p.boardBg;
   const r = (c >>> 16) & 0xff;
   const g = (c >>> 8) & 0xff;
   const b = c & 0xff;
@@ -211,12 +215,12 @@ export function aeChunkColor(
         ? (p.gerber[layer] ?? p.boardFallback)
         : (p.board[layer] ?? p.boardFallback);
   const effAlpha = isDiff ? entry[1] / 3 : entry[1] === 0 && chunkAlpha > 0 ? chunkAlpha : entry[1];
-  return [entry[0], effAlpha];
+  return [baseKind === 0 ? boardColor(layer, entry[0]) : entry[0], effAlpha];
 }
 
 export function aeLayerSwatchRgb(light: boolean, frameKey: string, layer: number, fallback: number): number {
   const baseKind = frameKindOf(frameKey) & 7;
   const p = aePalette(light);
   const entry = baseKind === 1 ? p.sch[layer] : baseKind === 2 ? p.gerber[layer] : p.board[layer];
-  return entry ? entry[0] : fallback;
+  return baseKind === 0 ? boardColor(layer, entry?.[0] ?? fallback) : entry?.[0] ?? fallback;
 }

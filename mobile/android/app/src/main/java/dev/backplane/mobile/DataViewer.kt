@@ -668,6 +668,8 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
     if (BuildConfig.DEBUG) LaunchedEffect(onShow) { android.util.Log.i("bpview", "$kind: $onShow") }
     val vbg = viewerBackdrop()   // the 3D background: the setting, or the theme's (redraws when either changes)
     val aeLight = !appDark()
+    val profiles = if (kind == "board") rememberBoardProfiles() else null
+    val boardLook = profiles?.colors(aeLight)
     var surfaceRef by remember(thread.id, kind, path) { mutableStateOf<PlotSurface?>(null) }
     val orbitHolder = remember(thread.id, kind, path) { mutableStateOf(Orbit().preset(ViewPreset.ISO)) }
     var activePreset by remember(thread.id, kind, path) { mutableStateOf<ViewPreset?>(ViewPreset.ISO) }
@@ -697,7 +699,7 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
                         lit = Probe.light(info, listOf(frame.key))[frame.key].orEmpty()
                     } }
             }
-            if (frame != null && frame.none.isEmpty()) s.show(frame, AeTheme.background(aeLight, frame.key), 0x1f6f43, AeTheme.look(aeLight, frame.key))
+            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key))
             s.mark(picked) // closing the card deselects
             s.markAll(lit)
             s.cover(cover)
@@ -727,7 +729,7 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
                     else ViewChip(Msg.android_compare_close, true, "viewer.compare.close") { comparing = ""; scope.launch { runCatching { DataClient.watch(thread.id, kind, path) }.onFailure { error = it.message ?: "" } } }
                 }
             }
-            if (menu) LayerMenu(l, layersPresent, act, Modifier.align(Alignment.TopStart).padding(top = 44.dp, start = 8.dp))
+            if (menu) LayerMenu(l, layersPresent, act, Modifier.align(Alignment.TopStart).padding(top = 44.dp, start = 8.dp), profiles, aeLight)
             refs?.let { rows -> RefMenu(rows, { c -> refs = null; scope.launch { runCatching { DataClient.compare(thread.id, kind, c, l.bits, path); comparing = c }.onFailure { error = it.message ?: "" } } }, Modifier.align(Alignment.TopStart).padding(top = 44.dp, start = 8.dp)) }
         }
         if (info.isNotEmpty()) ProbeCard(info, lit.size, Modifier.align(Alignment.BottomCenter)) { info = ""; picked = ""; lit = emptyList() }
@@ -762,8 +764,9 @@ private fun ViewChip(label: String, on: Boolean, tag: String, onClick: () -> Uni
 
 /** KiCad's high contrast, as the hub lists it: how the others show (a board), a box per layer (show or hide it), its name (make it the active one, again: all back), a comparison's marks last, Reset layers. */
 @Composable
-private fun LayerMenu(l: DataClient.Layers, present: List<Int>, act: (String, String) -> Unit, modifier: Modifier) {
+private fun LayerMenu(l: DataClient.Layers, present: List<Int>, act: (String, String) -> Unit, modifier: Modifier, profiles: BoardProfiles?, light: Boolean) {
     Column(modifier.heightIn(max = 420.dp).clip(dShapeCard).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeCard).verticalScroll(rememberScrollState()).background(dcs.surfaceVariant).padding(8.dp).testTag("layer.menu"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (profiles != null) BoardColorMenu(profiles, light)
         if (l.modes) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             listOf(Msg.viewer_layers_all, Msg.viewer_layers_dim, Msg.viewer_layers_only).forEachIndexed { i, label ->
                 DText(label, if (l.mode == i) dcs.primary else dcs.onSurface, 12, Modifier.clip(dShape).border(BorderStroke(1.dp, if (l.mode == i) dcs.primary else dcs.outlineVariant), dShape).clickable { act("mode", i.toString()) }.padding(horizontal = 8.dp, vertical = 3.dp).testTag("layer.mode.$i"), bold = true, lines = 1)
@@ -771,7 +774,8 @@ private fun LayerMenu(l: DataClient.Layers, present: List<Int>, act: (String, St
         }
         l.rows.filter { it.layer in present }.forEach { r ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(14.dp).border(BorderStroke(1.dp, dcs.outlineVariant)).background(if (r.on) dcs.primary else dcs.surfaceVariant).clickable { act("toggle", r.layer.toString()) }.testTag("layer.box.${r.layer}"))
+                val swatch = profiles?.colors(light)?.getOrNull(r.layer)?.let(::boardRgb) ?: dcs.primary
+                Box(Modifier.size(14.dp).border(BorderStroke(1.dp, dcs.outlineVariant)).background(if (r.on) swatch else dcs.surfaceVariant).clickable { act("toggle", r.layer.toString()) }.testTag("layer.box.${r.layer}"))
                 Spacer(Modifier.width(10.dp))
                 DMono(Tr.t(r.name), if (r.active) dcs.primary else dcs.onSurface, 12, Modifier.clickable { act("pick", r.layer.toString()) }.testTag("layer.name.${r.layer}"))
             }
@@ -1917,11 +1921,12 @@ private fun SplitPane(label: String, source: String, frame: PlotFrame?, mesh: Me
     val tapNow by rememberUpdatedState(tap); val untapNow by rememberUpdatedState(untap); val frameNow by rememberUpdatedState(frame)
     val vbg = viewerBackdrop()   // the 3D background: the setting, or the theme's (redraws when either changes)
     val aeLight = !appDark()
+    val boardLook = if (!three && frame?.key?.startsWith("0|") == true) rememberBoardProfiles().colors(aeLight) else null
     Box(modifier.border(BorderStroke(1.dp, dcs.outlineVariant)).background(dcs.background)) {
         AndroidView(factory = { PlotSurface(it) }, modifier = Modifier.fillMaxSize().testTag("split.$label"), update = { s ->
             s.bindSource(source); s.setThree(three)
             s.backdrop(vbg)
-            if (frame != null && frame.none.isEmpty()) s.show(frame, AeTheme.background(aeLight, frame.key), 0x1f6f43, AeTheme.look(aeLight, frame.key))
+            if (frame != null && frame.none.isEmpty()) s.show(frame, boardLook?.get(24) ?: AeTheme.background(aeLight, frame.key), 0x1f6f43, boardLook ?: AeTheme.look(aeLight, frame.key))
             if (three) { s.mesh(mesh); s.parts(parts) }
             s.onPick = { p ->
                 val f = frameNow

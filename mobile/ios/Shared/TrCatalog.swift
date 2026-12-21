@@ -6677,6 +6677,25 @@ cloud.onboard.setup.failed	Cloud Hub setup failed	Cloud Hubセットアップに
 cloud.onboard.setup.incomplete	Cloud Hub setup did not finish.	Cloud Hubセットアップが完了しませんでした。	La configuración de Cloud Hub no se completó.
 cloud.onboard.use.local	Use local instead	ローカルを使用	Usar local en su lugar
 cloud.onboard.move.uberbot	Move Uberbot to Cloud Hub	UberbotをCloud Hubへ移動	Mover Uberbot a Cloud Hub
+board.colors.title	Board colors	基板の色	Colores de placa
+board.colors.midnight	Midnight	ミッドナイト	Medianoche
+board.colors.porcelain	Porcelain	ポーセリン	Porcelana
+board.colors.classic	Classic	クラシック	Clásico
+board.colors.canvas	Canvas	キャンバス	Lienzo
+board.colors.edit	Customize	カスタマイズ	Personalizar
+board.colors.name	Profile name	プロファイル名	Nombre del perfil
+board.colors.name.error	Choose a unique name of 1–40 characters	重複しない名前を1〜40文字で入力してください	Elige un nombre único de 1 a 40 caracteres
+board.colors.other	More layers	その他のレイヤー	Más capas
+board.colors.update	Update profile	プロファイルを更新	Actualizar perfil
+board.colors.remove	Delete profile?	プロファイルを削除しますか？	¿Eliminar perfil?
+board.colors.invalid	Use six hex digits	16進数6桁で入力してください	Usa seis dígitos hexadecimales
+board.colors.failed	Couldn’t save board colors	基板の色を保存できませんでした	No se pudieron guardar los colores
+board.colors.via	Vias	ビア	Vías
+board.colors.synthwave	Synthwave	シンセウェーブ	Synthwave
+board.colors.toxic	Toxic	トキシック	Tóxico
+board.colors.flare	Solar Flare	太陽フレア	Llamarada solar
+board.colors.riso	Risograph	リソグラフ	Risografía
+board.colors.blueprint	Blueprint	青写真	Cianotipo
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

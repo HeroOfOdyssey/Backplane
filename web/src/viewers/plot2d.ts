@@ -5,6 +5,7 @@ import {Redline, type PostMarkup} from "./redline";
 
 import type { Plot2DFrame, PlotChunk } from "./cbor";
 import { aeCanvasBgCss, aeChunkColor, aeProbeDimCss } from "./ae-theme";
+import { changed as boardStyleChanged } from "./board-style";
 
 export interface LayerMasks {
   off: number;
@@ -180,7 +181,10 @@ export class Plot2DViewer {
   private resizeObs: ResizeObserver;
   private cbs: Plot2DCallbacks;
 
+  private redrawColors = () => this.scheduleDraw();
+
   constructor(container: HTMLElement, cbs: Plot2DCallbacks = {}) {
+    boardStyleChanged.addEventListener("change", this.redrawColors);
     this.cbs = cbs;
     this.canvas = document.createElement("canvas");
     this.canvas.className = "bp-viewer-canvas";
@@ -813,6 +817,7 @@ export class Plot2DViewer {
   };
 
   destroy(): void {
+    boardStyleChanged.removeEventListener("change", this.redrawColors);
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.resizeObs.disconnect();
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);

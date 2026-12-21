@@ -10,7 +10,8 @@ import { decodeCbor, decodePlot2DFrame, isPlotFrame, type CborValue, type PlotCh
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
-import { aeLayerSwatchRgb } from "./ae-theme";
+import { aeLayerSwatchRgb, aePalette, frameKindOf } from "./ae-theme";
+import { boardStylePanel } from "./board-style";
 import { Solid3DViewer } from "./solid3d";
 import { canPopOut } from "../viewer-popout-model";
 import { isSolidCraftCad, SolidCraftWebEmbed, type SolidCraftWebStatus } from "./solidcraft-web";
@@ -1244,6 +1245,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     const allRows = (lastLayers.layerList || []).concat(lastLayers.layerMarks || []);
     const list = document.createElement("div");
     list.className = "bp-v-layers-list";
+    if (page === "board" && (frameKindOf(frameKey) & 7) === 0) {
+      const old = layersPop.querySelector<HTMLDetailsElement>(".bp-board-colors");
+      const panel = old?.dataset.light === String(lightNow) ? old :
+        boardStylePanel(aePalette(lightNow).board.map(([rgb]) => rgb), renderLayersPopover, t);
+      panel.dataset.light = String(lightNow);
+      list.append(panel);
+    }
     for (const row of allRows) {
       const rawCol = presentColors.get(row.layer);
       if (rawCol === undefined) continue;
@@ -1894,6 +1902,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   });
   const unsubLocale = onLocaleChange(() => {
     if (page) renderHeader();
+    layersPop.querySelector(".bp-board-colors")?.remove();
+    if (layersOpen) renderLayersPopover();
   });
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === "Escape" && page && !infoEl.hidden) {

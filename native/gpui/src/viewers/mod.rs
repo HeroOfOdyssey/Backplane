@@ -2,6 +2,7 @@
 //! redrawn only on input) and the Browser tab (the hub's JPEG frames, polled only while the page exists). Each page is a gpui entity
 //! (`Entity<SolidPage>`, `Entity<BrowserPage>`): screens::viewer hosts them with `.child(entity.clone())` next to `plot_page`.
 pub mod ae_theme;
+pub mod board_style;
 pub mod boards;
 pub mod browser;
 pub mod browser_tools;
