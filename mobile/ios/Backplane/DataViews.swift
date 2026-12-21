@@ -2130,10 +2130,17 @@ struct DataThreadView: View {
         }
     }
 
+    private func showDesignViewer() {
+        // Release the keyboard before the navigation stack captures the thread's layout.
+        findFocus = false
+        ComposerHandle.view?.resignFirstResponder()
+        openViewer = true
+    }
+
     private var threadMenu: some View {
         Menu {
             if client.has("viewers") {
-                Button(Tr.t("Viewer"), systemImage: "square.grid.2x2") { openViewer = true }.accessibilityIdentifier("data.thread.viewer")
+                Button(Tr.t("Viewer"), systemImage: "square.grid.2x2") { showDesignViewer() }.accessibilityIdentifier("data.thread.viewer")
             }
             if client.has("termChat") {
                 let chatKey = ChatTerm.key(thread: id)
@@ -2184,7 +2191,7 @@ struct DataThreadView: View {
             // Keep the viewer beside the menu even when the hub's Buy action arrives later.
             if client.has("viewers") && !client.streamer {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { openViewer = true } label: {
+                    Button { showDesignViewer() } label: {
                         Image(systemName: "square.grid.2x2").frame(width: 44, height: 44)
                     }.accessibilityLabel(Tr.t("Viewer")).accessibilityIdentifier("data.thread.design")
                 }.dflat()
