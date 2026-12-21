@@ -1124,6 +1124,8 @@ final class PlotCanvas: MTKView {
     private var settle2D: Timer?
     private func moving2D() {
         renderer.moving2D = true
+        // Request the fast display cadence while touch events drive redraws.
+        run()
         if let settle2D {
             settle2D.fireDate = Date(timeIntervalSinceNow: 0.10)
         } else {
@@ -1391,6 +1393,7 @@ final class PlotCanvas: MTKView {
         let now = CACurrentMediaTime()
         let dt = Float(min(max(now - lastTick, 0), 0.1))
         lastTick = now
+        let hadAnimation = fadeFrom != nil || orbitTransition != nil
         var busy = false
         if let t0 = fadeFrom {
             let f = Float(min(1, Date().timeIntervalSince(t0) * 1000 / fadeMs))
@@ -1421,8 +1424,9 @@ final class PlotCanvas: MTKView {
         } else {
             orbitVel = .zero
         }
-        setNeedsDisplay()
-        if !busy {
+        let tracking = !three && renderer.moving2D
+        if busy || hadAnimation || !tracking { setNeedsDisplay() }
+        if !busy && !tracking {
             link?.invalidate()
             link = nil
         }
