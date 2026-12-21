@@ -96,7 +96,7 @@ pub fn escape(this: &mut Backplane, cx: &mut Context<Backplane>) -> bool {
     this.screens.plots[slot].layers_open = false; cx.notify(); true
 }
 /// The open Layers panel: absolute over the canvas (the button row keeps its height, so the canvas never jumps), its own scroll past `max_h`.
-pub fn panel_el(cx: &mut Context<Backplane>, slot: usize, light: bool, s: &Strip, open: bool, show_net_toggle: bool, net_color: bool, cap: f32, scroll: &ScrollHandle) -> Option<AnyElement> {
+pub fn panel_el(cx: &mut Context<Backplane>, slot: usize, light: bool, s: &Strip, open: bool, show_net_toggle: bool, net_color: bool, cap: f32, scroll: &ScrollHandle, style: &super::board_style::Editor) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     if !open || s.rows.is_empty() { return None; }
     // a cap of 0: as tall as the pane lets it be before it scrolls
@@ -118,6 +118,9 @@ pub fn panel_el(cx: &mut Context<Backplane>, slot: usize, light: bool, s: &Strip
             (if on { d.bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")) } else { d.border_color(c("line")).hover(|s| s.bg(c("raise"))) }).child(trs(label))
                 /* i18n-ok: an action value */ .on_click(cx.listener(move |this, _, _, cx| { let _ = this.tx.try_send(Command::Action("view-layer-mode".into(), format!("{i} {present}"))); cx.notify(); }))
         })).children(nets_pill));
+    }
+    if show_net_toggle && !net_color {
+        panel = panel.child(super::board_style::panel(cx, slot, light, style));
     }
     for r in &s.rows {
         let (l, on, active, name) = (r.layer, r.on, r.active, r.name.clone());

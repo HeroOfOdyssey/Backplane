@@ -6703,6 +6703,20 @@ native.stream.rightclick	Right click	右クリック	Clic derecho
 native.stream.input	Send keys	キーを送信	Enviar teclas
 gpui.acct.hub.providers	Providers on this hub	このハブのプロバイダー	Proveedores de este hub
 gpui.acct.hub.locked	Disabled by administrator	管理者により無効化されています	Desactivado por el administrador
+board.colors.title	Board colors	基板の色	Colores de placa
+board.colors.midnight	Midnight	ミッドナイト	Medianoche
+board.colors.porcelain	Porcelain	ポーセリン	Porcelana
+board.colors.classic	Classic	クラシック	Clásico
+board.colors.canvas	Canvas	キャンバス	Lienzo
+board.colors.edit	Customize	カスタマイズ	Personalizar
+board.colors.name	Profile name	プロファイル名	Nombre del perfil
+board.colors.name.error	Choose a unique name of 1–40 characters	重複しない名前を1〜40文字で入力してください	Elige un nombre único de 1 a 40 caracteres
+board.colors.other	More layers	その他のレイヤー	Más capas
+board.colors.update	Update profile	プロファイルを更新	Actualizar perfil
+board.colors.remove	Delete profile?	プロファイルを削除しますか？	¿Eliminar perfil?
+board.colors.invalid	Use six hex digits	16進数6桁で入力してください	Usa seis dígitos hexadecimales
+board.colors.failed	Couldn’t save board colors	基板の色を保存できませんでした	No se pudieron guardar los colores
+board.colors.via	Vias	ビア	Vías
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

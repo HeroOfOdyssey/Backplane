@@ -179,15 +179,14 @@ pub fn frame_kind(frame_key: &str) -> u32 {
 pub fn canvas_bg(light: bool, frame_key: &str) -> Rgba {
     let p = palette(light);
     let kind = frame_kind(frame_key) & 7;
-    rgb(if kind == 1 { p.sch_bg } else { p.board_bg })
+    rgb(match kind { 0 => super::board_style::color(24, p.board_bg), 1 => p.sch_bg, _ => p.board_bg })
 }
 
 /// Resolve the rendered color for a chunk in `frame_key` under `light` polarity.
 ///
 /// - Custom tint chunks (`own == true`) and diff markers (layers 26..=28 on diff frames) keep
 ///   their chunk-specific color.
-/// - Standard board, schematic, and gerber layers resolve directly from the American Embedded
-///   Light or Dark palette so Dark <-> Light switching is instant with zero re-plot round-trip.
+/// - Profiles replace PCB RGB values only. Visibility, dimming and layer opacity stay intact.
 pub fn chunk_color(
     light: bool,
     frame_key: &str,
@@ -220,7 +219,7 @@ pub fn chunk_color(
         } else {
             a
         };
-        (c, eff_a)
+        (if base_kind == 0 { super::board_style::color(layer,c) } else { c }, eff_a)
     };
     let mut r = rgb(hex);
     r.a = (alpha * factor).clamp(0.0, 1.0);
@@ -232,6 +231,7 @@ pub fn layer_swatch_rgb(light: bool, frame_key: &str, layer: u32, fallback: u32)
     let base_kind = frame_kind(frame_key) & 7;
     let p = palette(light);
     match base_kind {
+        0 => super::board_style::color(layer, p.board.get(layer as usize).map(|x| x.0).unwrap_or(fallback)),
         1 => p.sch.get(layer as usize).map(|x| x.0).unwrap_or(fallback),
         2 => p.gerber.get(layer as usize).map(|x| x.0).unwrap_or(fallback),
         _ => p.board.get(layer as usize).map(|x| x.0).unwrap_or(fallback),
@@ -257,10 +257,14 @@ mod tests {
     }
 
     #[test]
-    fn chunk_color_switches_polarity_and_preserves_own_tints() {
+    fn board_profile_preserves_own_tints() {
         let dark_fcu = chunk_color(false, "0|/p/a.kicad_pcb", 12, 0x000000, 0.75, false, 1.0);
         let light_fcu = chunk_color(true, "0|/p/a.kicad_pcb", 12, 0x000000, 0.75, false, 1.0);
-        assert_ne!(dark_fcu, light_fcu);
+        assert_eq!(dark_fcu, light_fcu);
+        assert_eq!(layer_swatch_rgb(true, "0|pcb", 12, 0), 0xff8952);
+        assert_eq!(canvas_bg(false, "0|pcb"), rgb(0x091523));
+        assert_eq!(canvas_bg(false, "1|sch"), rgb(palette(false).sch_bg));
+        assert_eq!(canvas_bg(true, "2|gerbers"), rgb(palette(true).board_bg));
         let own_dark = chunk_color(false, "0|/p/a.kicad_pcb", 12, 0x123456, 0.5, true, 1.0);
         let own_light = chunk_color(true, "0|/p/a.kicad_pcb", 12, 0x123456, 0.5, true, 1.0);
         assert_eq!(own_dark, own_light);

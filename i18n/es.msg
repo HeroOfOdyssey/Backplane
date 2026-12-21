@@ -6871,3 +6871,18 @@ native.stream.input = Enviar teclas
 
 gpui.acct.hub.providers = Proveedores de este hub
 gpui.acct.hub.locked = Desactivado por el administrador
+
+board.colors.title = Colores de placa
+board.colors.midnight = Medianoche
+board.colors.porcelain = Porcelana
+board.colors.classic = Clásico
+board.colors.canvas = Lienzo
+board.colors.edit = Personalizar
+board.colors.name = Nombre del perfil
+board.colors.name.error = Elige un nombre único de 1 a 40 caracteres
+board.colors.other = Más capas
+board.colors.update = Actualizar perfil
+board.colors.remove = ¿Eliminar perfil?
+board.colors.invalid = Usa seis dígitos hexadecimales
+board.colors.failed = No se pudieron guardar los colores
+board.colors.via = Vías

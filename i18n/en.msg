@@ -6871,3 +6871,18 @@ native.stream.input = Send keys
 
 gpui.acct.hub.providers = Providers on this hub
 gpui.acct.hub.locked = Disabled by administrator
+
+board.colors.title = Board colors
+board.colors.midnight = Midnight
+board.colors.porcelain = Porcelain
+board.colors.classic = Classic
+board.colors.canvas = Canvas
+board.colors.edit = Customize
+board.colors.name = Profile name
+board.colors.name.error = Choose a unique name of 1–40 characters
+board.colors.other = More layers
+board.colors.update = Update profile
+board.colors.remove = Delete profile?
+board.colors.invalid = Use six hex digits
+board.colors.failed = Couldn’t save board colors
+board.colors.via = Vias

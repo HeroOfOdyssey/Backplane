@@ -6894,3 +6894,18 @@ native.stream.input = キーを送信
 
 gpui.acct.hub.providers = このハブのプロバイダー
 gpui.acct.hub.locked = 管理者により無効化されています
+
+board.colors.title = 基板の色
+board.colors.midnight = ミッドナイト
+board.colors.porcelain = ポーセリン
+board.colors.classic = クラシック
+board.colors.canvas = キャンバス
+board.colors.edit = カスタマイズ
+board.colors.name = プロファイル名
+board.colors.name.error = 重複しない名前を1〜40文字で入力してください
+board.colors.other = その他のレイヤー
+board.colors.update = プロファイルを更新
+board.colors.remove = プロファイルを削除しますか？
+board.colors.invalid = 16進数6桁で入力してください
+board.colors.failed = 基板の色を保存できませんでした
+board.colors.via = ビア

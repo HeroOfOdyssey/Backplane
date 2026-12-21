@@ -1234,7 +1234,7 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         col=col.child(super::redline::toolbar(cx,slot,pv,light,&frame.key,crate::viewers::layers::masks(viewer)));
     }
     let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, gerbers, frame, view, crate::viewers::layers::masks(viewer)));
-    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, show_net_toggle, net_color, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
+    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, show_net_toggle, net_color, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll, &pv.style_ui) { area = area.child(p); } }
     if slot == 0 && crate::viewers::layers::is_net_color(&frame.key) { area = area.child(crate::viewers::layers::net_legend_el()); }
     // the card of the piece last tapped (Insp.card): what it is, then key = value rows; a tap on nothing, or Close, puts it away
     // a probed part placed on another sheet of the design: where it is, and a press to open that sheet (0.14's probe-away)

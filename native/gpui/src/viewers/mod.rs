@@ -2,6 +2,7 @@
 //! redrawn only on input) and the Browser tab (WebRTC during motion with adaptive JPEG snapshots). Each page is a gpui entity
 //! (`Entity<SolidPage>`, `Entity<BrowserPage>`): screens::viewer hosts them with `.child(entity.clone())` next to `plot_page`.
 pub mod ae_theme;
+pub mod board_style;
 pub mod boards;
 pub mod browser;
 pub(crate) mod editor_stream;
