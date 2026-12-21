@@ -786,6 +786,11 @@ final class PlotCanvas: MTKView {
 
     required init(coder: NSCoder) { fatalError() }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil && isFirstResponder { resignFirstResponder() }
+        super.willMove(toWindow: newWindow)
+    }
+
     // every physical pixel (the default scale can be below the panel's)
     override func didMoveToWindow() {
         super.didMoveToWindow()
