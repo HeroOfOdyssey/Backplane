@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(policy("account.act", &json!({"provider":"google","action":"add","redirect":"http://127.0.0.1:1/oauth/google"})), Policy::Activity);
         assert_eq!(policy("account.act", &json!({"profile":"google:new","provider":"google","action":"code","code":"http://127.0.0.1:1/oauth/google?code=c&state=s"})), Policy::Activity);
         // what ends access, hands a Google account to a bot, or mints a credential that travels stays native
-        for action in ["remove", "bot:b1", "disconnect", "select", ""] {
+        for action in ["remove", "bot:b1", "disconnect", "select", "setProviderEnabled", ""] {
             assert_eq!(policy("account.act", &json!({"profile":"p1","action":action})), Policy::Denied, "{action:?}");
         }
         assert_eq!(policy("account.act", &json!({"provider":"claude-sync","action":"add"})), Policy::Denied);

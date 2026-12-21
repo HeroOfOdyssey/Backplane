@@ -234,6 +234,10 @@ async fn accounts(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Result<Va
             let action = s(p, "action");
             let attempt = |snap: &Value| snap["attempts"].as_array().and_then(|a| a.iter().filter(|x| x["profile"] == id.as_str()).last()).and_then(|x| x["id"].as_str()).unwrap_or("").to_string();
             let snap = match action {
+                "setProviderEnabled" => {
+                    let r = rpc(hub, c, "accounts", json!({"op":action,"provider":s(p,"provider"),"enabled":p["enabled"]})).await?;
+                    return Ok(ph::page(&list(r), &zone, now))
+                }
                 "add" => {
                     let group = s(p, "provider"); if !ph::GROUPS.contains(&group) { return Err(err("provider: claude, claude-sync or codex")) }
                     // claude-sync: a Claude sync token (its sign-in is `claude setup-token`, settings/accounts_sync.rs)
@@ -266,6 +270,7 @@ async fn accounts(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Result<Va
 pub fn for_browser(mut v: Value) -> Value {
     use super::webpolicy::{policy, Policy};
     let may = |p: Value| policy("account.act", &p) != Policy::Denied;
+    if let Some(obj) = v.as_object_mut() { obj.remove("providerSwitches"); }
     if let Some(a) = v.get_mut("account") {
         if let Some(acts) = a.get_mut("actions").and_then(Value::as_array_mut) { acts.retain(|x| may(json!({"action": s(x, "action")}))) }
         a["remove"] = json!(""); a["web"] = json!(true);

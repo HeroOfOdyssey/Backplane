@@ -1010,6 +1010,11 @@ pub struct LaunchPlan { pub program: PathBuf, pub env: Vec<(String, String)>, pu
 impl Accounts {
     /// Current snapshot revision counter (cheap lock-only read so watch loops avoid re-serializing unchanged snapshots).
     pub fn revision(&self) -> u64 { self.inner.lock().unwrap().revision }
+    pub fn provider_changed(&self, provider: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.refresh_at.remove(&format!("default-{provider}"));
+        g.revision += 1;
+    }
     pub fn snapshot(&self) -> Value {
         let g = self.inner.lock().unwrap();
         let profiles: Vec<Value> = g.profiles.iter().map(|p| { let mut o = p.public(); if g.default_login.get(&p.provider).map_or(false, |d| same_login(d, &o)) { o["sameAsDefault"] = json!(true) } o }).collect();
@@ -1080,7 +1085,7 @@ impl Accounts {
         { if !self.inner.lock().unwrap().load_error.is_empty() { return Err(None) } }
         if op == "list" {
             // reverify saved profiles when the picker opens after a restart: initialization/status only, in parallel
-            let todo: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(|p| (p.state == "unchecked" || p.state == "expired" && p.checked_at == 0) && !g.jobs.contains_key(&p.id)).map(|p| p.id.clone()).collect() };
+            let todo: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(|p| !crate::agents::proc::provider_disabled(&p.provider) && (p.state == "unchecked" || p.state == "expired" && p.checked_at == 0) && !g.jobs.contains_key(&p.id)).map(|p| p.id.clone()).collect() };
             if todo.len() == 1 {
                 let id = &todo[0];
                 let _ = Box::pin(self.request_inner(&json!({"op":"status","profile":id}))).await;

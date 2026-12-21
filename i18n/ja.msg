@@ -6866,3 +6866,6 @@ cloud.onboard.setup.failed = Cloud Hubセットアップに失敗しました
 cloud.onboard.setup.incomplete = Cloud Hubセットアップが完了しませんでした。
 cloud.onboard.use.local = ローカルを使用
 cloud.onboard.move.uberbot = UberbotをCloud Hubへ移動
+
+gpui.acct.hub.providers = このハブのプロバイダー
+gpui.acct.hub.locked = 管理者により無効化されています

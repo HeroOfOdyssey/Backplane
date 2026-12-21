@@ -6843,3 +6843,6 @@ cloud.onboard.setup.failed = Error al configurar Cloud Hub
 cloud.onboard.setup.incomplete = La configuración de Cloud Hub no se completó.
 cloud.onboard.use.local = Usar local en su lugar
 cloud.onboard.move.uberbot = Mover Uberbot a Cloud Hub
+
+gpui.acct.hub.providers = Proveedores de este hub
+gpui.acct.hub.locked = Desactivado por el administrador

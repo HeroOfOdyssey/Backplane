@@ -562,7 +562,7 @@ fn default_card(cx: &mut Context<Backplane>, light: bool, st: &Accounts, provide
 pub const ADD_ROW_MIN: f32 = 380.0;
 /// `avail`: the width the page's rows are laid out in.
 /// `fold_open`: the "Not set up" fold is open (Settings' `adv` holds "accounts").
-pub fn page(cx: &mut Context<Backplane>, light: bool, st: &Accounts, avail: f32, fold_open: bool) -> Vec<AnyElement> {
+pub fn page(cx: &mut Context<Backplane>, light: bool, st: &Accounts, avail: f32, fold_open: bool, providers_open: bool) -> Vec<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     let mut out: Vec<AnyElement> = vec![];
     // Enterprise SSO & Cloud lives on its own canonical Settings → Enterprise page.
@@ -595,6 +595,30 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, st: &Accounts, avail: f32,
     }
     if !st.notice.is_empty() { out.push(super::settings::words(cx, light, div().mb_3().p_3().bg(c("raise")).text_size(crate::scale::tpx(12.)).text_color(c("bad")), trs(&st.notice)).into_any_element()); }
     if !st.info.is_empty() { out.push(super::settings::words(cx, light, div().mb_3().p_3().bg(c("raise")).text_size(crate::scale::tpx(12.)).text_color(c("text")), st.info.clone()).into_any_element()); }
+    // Older hubs do not advertise this control. Always send changes to the hub that returned the rows.
+    if let Some(rows) = st.snap["providerSwitches"].as_array().filter(|rows| !rows.is_empty()) {
+        out.push(super::settings::fold_el(cx, light, "hub-providers", &trs("Providers on this hub"), rows.len(), providers_open));
+        if providers_open {
+            for provider in rows {
+                let id = string(provider, "id");
+                let enabled = provider["enabled"] == true;
+                let mut row = div().flex().items_center().gap_3().px_4().py_2().border_b_1().border_color(c("line")).bg(c("panel"))
+                    .child(super::picker::logo(if id == "agy" { "antigravity" } else { &id }))
+                    .child(div().flex_1().text_color(c("text")).child(string(provider, "title")));
+                if provider["locked"] == true {
+                    row = row.child(div().text_color(c("dim")).child(trs("Disabled by administrator")));
+                } else {
+                    let track = super::settings::switch_track(light, format!("acct-provider-{id}"), enabled);
+                    row = row.child(track.on_click(cx.listener(move |this, _, _, cx| {
+                        ask(this, json!({"op":"setProviderEnabled", "provider":id, "enabled":!enabled}));
+                        cx.notify();
+                    })));
+                }
+                out.push(row.into_any_element());
+            }
+        }
+        out.push(div().h(px(12.)).flex_shrink_0().into_any_element());
+    }
     // the hub's accounts by person (host settings/accounts_people.rs): one entry per email, each login of it with its bars; an older hub sends none and the cards below stand
     if let Some(people) = st.snap["people"].as_array() {
         // the logins in use first (the default one always), then one fold line over the providers that are not set up

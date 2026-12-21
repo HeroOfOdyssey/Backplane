@@ -21,6 +21,10 @@ fn disabled(list: &str, name: &str) -> bool {
 }
 
 pub fn provider_disabled(name: &str) -> bool {
+    operator_disabled(name) || crate::settings::provider_switch::disabled(name)
+}
+
+pub fn operator_disabled(name: &str) -> bool {
     std::env::var("BACKPLANE_DISABLED_PROVIDERS").is_ok_and(|list| disabled(&list, name))
 }
 

@@ -93,7 +93,7 @@ pub fn page(snap: &Value, zone: &str, now: u64) -> Value {
     let profiles = snap["profiles"].as_array().cloned().unwrap_or_default();
     let providers: Vec<Value> = GROUPS.iter().map(|g| json!({"provider":g,"title":group_title(g),"add":if *g == "claude-sync" { "Add a Claude sync token".to_string() } else { format!("Add a {} account", group_title(g)) },
         "accounts":profiles.iter().filter(|p| group_of(p) == *g).map(|p| row(p, &snap["holds"], zone, now)).collect::<Vec<_>>()})).collect();
-    json!({"providers":providers,"own":own(snap, zone, now),"people":super::accounts_people::people(snap, zone, now),"error":s(snap, "error"),"note":"Accounts sign in on the hub. Other agents use the hub machine's own sign-in."})
+    json!({"providerSwitches":snap["providerSwitches"],"providers":providers,"own":own(snap, zone, now),"people":super::accounts_people::people(snap, zone, now),"error":s(snap, "error"),"note":"Accounts sign in on the hub. Other agents use the hub machine's own sign-in."})
 }
 /// The newest sign-in attempt of a profile.
 fn attempt<'a>(snap: &'a Value, id: &str) -> Option<&'a Value> { snap["attempts"].as_array()?.iter().filter(|a| s(a, "profile") == id).last() }

@@ -229,6 +229,7 @@ async fn run(a: Args) -> Result<()> {
     if copy::on() { eprintln!("{}", copy::NOTE); }
     ensure_hub_home_dir(&a.home)?;
     plat::set_hub_home(&a.home);
+    settings::provider_switch::start(&a.home)?;
     guard::begin(&a.home);
     if guard::safe() { eprintln!("backplane-hub: SAFE MODE: agents, routines, bots and the policies do nothing by themselves"); }
     let _lock = take_lock(&a.home, a.port)?;

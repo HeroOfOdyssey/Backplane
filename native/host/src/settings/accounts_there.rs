@@ -216,7 +216,7 @@ async fn checks(hub: &Arc<Hub>, fresh: bool) -> Value {
     let mut g = CHECKED.lock().unwrap(); g.retain(|(h, _, _)| *h != hub.cfg.home); g.push((hub.cfg.home.clone(), now, v.clone()));
     v
 }
-fn forget_checks(hub: &Hub) { CHECKED.lock().unwrap().retain(|(h, _, _)| *h != hub.cfg.home) }
+pub(super) fn forget_checks(hub: &Hub) { CHECKED.lock().unwrap().retain(|(h, _, _)| *h != hub.cfg.home) }
 
 /// Only send the structured handoff. Raw PTY lines can repeat a URL, a pasted
 /// response or a wrapped token. Apply this on both sides for mixed-version pairs.

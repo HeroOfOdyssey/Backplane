@@ -6677,6 +6677,8 @@ cloud.onboard.setup.failed	Cloud Hub setup failed	Cloud Hubセットアップに
 cloud.onboard.setup.incomplete	Cloud Hub setup did not finish.	Cloud Hubセットアップが完了しませんでした。	La configuración de Cloud Hub no se completó.
 cloud.onboard.use.local	Use local instead	ローカルを使用	Usar local en su lugar
 cloud.onboard.move.uberbot	Move Uberbot to Cloud Hub	UberbotをCloud Hubへ移動	Mover Uberbot a Cloud Hub
+gpui.acct.hub.providers	Providers on this hub	このハブのプロバイダー	Proveedores de este hub
+gpui.acct.hub.locked	Disabled by administrator	管理者により無効化されています	Desactivado por el administrador
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
