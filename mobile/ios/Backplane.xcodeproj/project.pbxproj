@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000020 /* stream-playback.js in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* stream-playback.js */; };
 		B1000000000000000000000C /* BackplaneIsland.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* BackplaneIsland.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -36,6 +37,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A10000000000000000000021 /* stream-playback.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Resources/stream-playback.js; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000001 /* Backplane.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Backplane.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000001 /* BackplaneIsland.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = BackplaneIsland.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C10000000000000000000001 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = StreamerUI.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -183,6 +185,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000020 /* stream-playback.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

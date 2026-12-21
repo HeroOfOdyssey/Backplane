@@ -57,6 +57,8 @@ const FRAMES_ARG = argValue("--frames");
 const FRAMES_PATH = FRAMES_ARG ?? join(tmpdir(), `backplane-browser-${process.pid}.rgb`);
 const PROFILE = argValue("--profile");
 const JPEG_DIR = argValue("--jpeg-dir");
+const CAST_SOURCE_QUALITY = 85;
+const STILL_SOURCE_QUALITY = 94;
 const JPEG_FPS = Math.max(1, Math.min(30, Number(argValue("--jpeg-fps") ?? 4) || 4));
 // while some client shows a page (the cast op leases it), its frames go out
 // at up to CAST_FPS a second instead of JPEG_FPS
@@ -793,20 +795,18 @@ async function startShots(o: Owner): Promise<void> {
   }
   s.on("Page.screencastFrame", (e: any) => {
     s.send("Page.screencastFrameAck", { sessionId: e.sessionId }).catch(() => {});
-    if (o.shot.cdp !== s) return;
+    if (o.shot.cdp !== s || !watched(o)) return;
     const jpeg = Buffer.from(e.data, "base64");
-    // Chrome casts at CSS resolution even at DPR 2. Keep motion cheap, then
-    // replace the resting frame with a device-resolution still for reading.
-    if (o.beforePhone) {
-      const hash = Bun.hash(jpeg) as bigint;
-      if (hash === o.shot.castHash) return;
-      o.shot.castHash = hash;
-      if (o.shot.sharp) clearTimeout(o.shot.sharp);
-      o.shot.sharp = setTimeout(() => {
-        o.shot.sharp = undefined;
-        if (o.shot.cdp === s && watched(o) && o.beforePhone) void shotNow(o.name, hash);
-      }, 145);
-    }
+    // Keep a high-resolution still after motion. Cast frames can be at CSS
+    // resolution even when the page has a higher device scale factor.
+    const hash = Bun.hash(jpeg) as bigint;
+    if (hash === o.shot.castHash) return;
+    o.shot.castHash = hash;
+    if (o.shot.sharp) clearTimeout(o.shot.sharp);
+    o.shot.sharp = setTimeout(() => {
+      o.shot.sharp = undefined;
+      if (o.shot.cdp === s && watched(o)) void shotNow(o.name, hash);
+    }, 180);
     o.shot.pending = jpeg;
     scheduleShot(o);
   });
@@ -838,7 +838,7 @@ function castCheck(o: Owner): Promise<void> {
         const scale = Math.max(1, Math.min(2, o.dpr || 1));
         const maxWidth = Math.max(1280, Math.min(2560, Math.round(o.viewport.width * scale)));
         const maxHeight = Math.max(2048, Math.min(2560, Math.round(o.viewport.height * scale)));
-        await s.send("Page.startScreencast", { format: "jpeg", quality: 75, maxWidth, maxHeight, everyNthFrame: 1 });
+        await s.send("Page.startScreencast", { format: "jpeg", quality: CAST_SOURCE_QUALITY, maxWidth, maxHeight, everyNthFrame: 1 });
         if (o.shot.cdp === s) { o.shot.casting = true; if (process.env.BACKPLANE_BROWSER_DEBUG) log(`screencast on ${o.name}`); }
       } catch (e) {
         if (o.shot.capture === release) o.shot.capture = null;
@@ -848,6 +848,8 @@ function castCheck(o: Owner): Promise<void> {
     } else {
       if (o.shot.casting && process.env.BACKPLANE_BROWSER_DEBUG) log(`screencast off ${o.name}`);
       o.shot.casting = false;
+      o.shot.castHash = undefined;
+      if (o.shot.sharp) clearTimeout(o.shot.sharp);
       const release = o.shot.capture; o.shot.capture = null;
       await s.send("Page.stopScreencast").catch(() => {});
       if (release) await release();
@@ -861,8 +863,7 @@ function castQuiet(o: Owner): void {
   void castCheck(o).catch(e => log(`cast: ${e}`));
 }
 
-// once a second: leases that ran out stop their screencast; an unwatched
-// page gets a still every IDLE_STILL_MS (written only when it changed)
+// Check for expired leases as a backstop to the per-owner timers.
 setInterval(() => {
   // no frames without a watcher: a page nobody holds a lease on is neither cast nor given stills (the native window shows its own page itself;
   // a phone's screen.jpg request is the lease, see the hub's `watch`)
@@ -902,8 +903,8 @@ async function shotNow(name: string, afterCast?: bigint): Promise<void> {
   const o = owners.get(name);
   const s = o?.shot.cdp;
   if (!o || !s) return;
-  const r: any = await s.send("Page.captureScreenshot", { format: "jpeg", quality: o.beforePhone ? 86 : 70 }).catch(() => null);
-  if (afterCast !== undefined && (o.shot.castHash !== afterCast || !o.beforePhone)) return;
+  const r: any = await s.send("Page.captureScreenshot", { format: "jpeg", quality: STILL_SOURCE_QUALITY }).catch(() => null);
+  if (afterCast !== undefined && (o.shot.castHash !== afterCast || !watched(o))) return;
   if (!r?.data || o.shot.cdp !== s) return;
   o.shot.pending ??= Buffer.from(r.data, "base64");
   scheduleShot(o);
@@ -1266,7 +1267,7 @@ const handlers: Record<string, (a: Json, name: string) => Promise<any>> = {
         const scale = Math.max(1, Math.min(2, o.dpr || 1));
         const maxWidth = Math.max(1280, Math.min(2560, Math.round(width * scale)));
         const maxHeight = Math.max(2048, Math.min(2560, Math.round(height * scale)));
-        await o.shot.cdp.send("Page.startScreencast", { format: "jpeg", quality: 75, maxWidth, maxHeight, everyNthFrame: 1 }).catch(() => {});
+        await o.shot.cdp.send("Page.startScreencast", { format: "jpeg", quality: CAST_SOURCE_QUALITY, maxWidth, maxHeight, everyNthFrame: 1 }).catch(() => {});
       }
     }
     if (name === "" && frames.on) {

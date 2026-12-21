@@ -37,3 +37,18 @@ so a CLI installed by hand in a terminal shows up without restarting Backplane.
 The default agent (Settings › Agents › Provider) when it is installed. Otherwise, the first installed agent with a connected account (the same
 "connected" that Settings › Accounts shows), else the first installed one. A thread no agent has answered yet that is on an agent that is not
 installed moves to that agent once the check finds it. A thread with a conversation keeps its agent: its picker says the agent is missing.
+
+## Disable a provider on one hub
+
+On desktop, open **Settings → Accounts & Providers → Providers on this hub**. On iOS and Android, open **Settings → Accounts → Providers on this hub**.
+Turn off a provider to stop its background checks and prevent new turns on the connected hub.
+The choice takes effect without restarting and survives a restart. Turning it back on keeps
+the existing accounts available. This also works when the desktop connects to a remote hub.
+
+An administrator can lock a provider off. Set `BACKPLANE_DISABLED_PROVIDERS=claude` in the hub service environment and restart the hub.
+Separate multiple names with commas, for example `claude,antigravity`. The names are
+`claude`, `codex`, `antigravity` (or `agy`), `grok`, `muse`, `omp`, `pi` and `opencode`.
+
+This skips automatic model, sign-in and usage checks and prevents new turns with those providers
+on this hub. Installed programs, saved accounts and existing threads stay in place.
+Remove a name and restart the hub to unlock its switch. By default no providers are disabled.

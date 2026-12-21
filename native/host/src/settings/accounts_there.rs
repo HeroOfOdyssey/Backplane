@@ -216,7 +216,7 @@ async fn checks(hub: &Arc<Hub>, fresh: bool) -> Value {
     let mut g = CHECKED.lock().unwrap(); g.retain(|(h, _, _)| *h != hub.cfg.home); g.push((hub.cfg.home.clone(), now, v.clone()));
     v
 }
-fn forget_checks(hub: &Hub) { CHECKED.lock().unwrap().retain(|(h, _, _)| *h != hub.cfg.home) }
+pub(super) fn forget_checks(hub: &Hub) { CHECKED.lock().unwrap().retain(|(h, _, _)| *h != hub.cfg.home) }
 
 /// The state of this machine for a client elsewhere: each provider with its check, its install and its sign-in's terminal; the Claude sync tokens here.
 pub async fn state(hub: &Arc<Hub>, fresh: bool) -> Value {

@@ -51,6 +51,8 @@ t host=true ios=true android=true -- --event pull_request                       
 t host=true ios=true android=true -- --event pull_request --paths "$tmp/no-such-file"
 t host=true gpui=true ios=true android=true guard=true -- --event push --ref refs/heads/main --paths "$tmp/docs"  # main is the backstop: everything
 t host=true ios=true -- --event workflow_dispatch --ref refs/heads/main --paths "$tmp/docs"
+printf 'web/src/stream-playback.js\n' | t ios=true android=true -- --event pull_request --paths -
+printf 'native/media/src/lib.rs\n' | t host=true gpui=true browser=true windows=true ios=false android=false -- --event pull_request --paths -
 printf 'native/host/src/main.rs\n' | t host=true ios=false -- --event pull_request --paths -
 
 # --- runners: unset variable, everything on GitHub's

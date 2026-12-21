@@ -350,6 +350,14 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
             DLine()
         }
         if (board != null && tab in setOf("Board", "Schematic", "3D", "Split")) BoardPicker(files?.boards.orEmpty(), board) { boardPick = it.value; target = null; DataClient.lightRefs = emptyList() }
+        val kicadFile = when (tab) {
+            "Board" -> targetPath ?: board?.pcb ?: files?.pcb
+            "Schematic" -> targetPath ?: sheetPick.ifEmpty { board?.sch ?: files?.sch.orEmpty() }
+            else -> null
+        }
+        if (kicadFile != null && ext(kicadFile) in setOf("kicad_pcb", "kicad_sch", "kicad_pro")) {
+            EditorStreamButton(thread.project, kicadFile, "kicad", if (tab == "Schematic") "schematic" else "board")
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 // the management panels (BOM, Checks, Lifecycle, Fab) beside the drawing: tabs under it, a panel over its lower part (DataMgmt.kt)
@@ -625,14 +633,13 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
                 s.setShadingMode(shadingMode)
                 s.setHiddenBodies(hiddenBodies)
             }
-            // what lies under the finger comes as candidates `[{"c": chunk, "p": piece, "a": area, "l": layer}]`; the smallest is what a tap means (a pad over its copper)
-            s.onPick = { p ->
-                val c = runCatching { org.json.JSONArray(p) }.getOrNull()
-                val best = c?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.minByOrNull { it.optLong("a") } }
+            s.onPick = { best ->
                 if (best == null || frame == null) { info = ""; picked = ""; lit = emptyList(); s.mark("") }
-                else { val at = best.optInt("c"); val idx = best.optInt("p"); picked = "$at,$idx"; lit = emptyList(); s.mark(picked)
+                else { val at = best.first; val idx = best.second; picked = "$at,$idx"; lit = emptyList(); s.mark(picked)
                     scope.launch {
-                        info = runCatching { DataClient.info(frame.key, at, idx) }.getOrDefault("").ifEmpty { Msg.android_viewer_piece("$at,$idx") }
+                        val details = runCatching { DataClient.info(frame.key, at, idx) }.getOrDefault("")
+                        if (picked != "$at,$idx" || plots.frame !== frame) return@launch
+                        info = details.ifEmpty { Msg.android_viewer_piece("$at,$idx") }
                         lit = Probe.light(info, listOf(frame.key))[frame.key].orEmpty()
                     } }
             }
@@ -792,6 +799,7 @@ private fun MechTab(thread: DThread, open: String?) {
                         )
                     }
                     part?.takeIf { ext(it) in cadExt }?.let {
+                        EditorStreamButton(thread.project, it, "solidcraft")
                         val installed = scStatus?.installed == true
                         val busy = installing || (scStatus?.installing == true)
                         DBtn(
@@ -1862,11 +1870,9 @@ private fun SplitPane(label: String, source: String, frame: PlotFrame?, mesh: Me
             s.backdrop(vbg)
             if (frame != null && frame.none.isEmpty()) s.show(frame, AeTheme.background(aeLight, frame.key), 0x1f6f43, AeTheme.look(aeLight, frame.key))
             if (three) { s.mesh(mesh); s.parts(parts) }
-            s.onPick = { p ->
-                val c = runCatching { org.json.JSONArray(p) }.getOrNull()
-                val best = c?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.minByOrNull { it.optLong("a") } }
+            s.onPick = { best ->
                 val f = frameNow
-                if (best == null || f == null) untapNow() else tapNow(f.key, best.optInt("c"), best.optInt("p"))
+                if (best == null || f == null) untapNow() else tapNow(f.key, best.first, best.second)
             }
             s.markAll(lit)
         })

@@ -2213,6 +2213,18 @@ impl PolicyState {
         if !self.is_enforced() {
             return Ok(());
         }
+        if crate::editor_stream::relay::allows(method) {
+            if params["link"].as_str().is_some_and(|link| !link.is_empty()) {
+                self.check_capability(Capability::MachinesRemoteFar)?;
+            }
+            return match method {
+                "editor.stream.caps" | "editor.stream.stop" => Ok(()),
+                "editor.stream.video" if params["op"] == "stop" => Ok(()),
+                "editor.stream.video" if params["owner"].is_string() => self.check_capability(Capability::MachinesRemoteBrowser),
+                "editor.stream.start" | "editor.stream.input" => self.check_capability(Capability::BoardsWrite),
+                _ => self.check_capability(Capability::BoardsRead),
+            };
+        }
         // Saving a project goal is a board write, just like fab.intent.
         if method == "project.home" && params["op"].as_str() == Some("intent") {
             return self.check_capability(Capability::BoardsWrite);

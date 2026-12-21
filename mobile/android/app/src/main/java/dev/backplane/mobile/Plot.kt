@@ -754,3 +754,23 @@ class PlotStore {
             b[2].toInt() == 0x64 && b[3].toInt() == 0x70 && b[4].toInt() == 0x6C && b[5].toInt() == 0x6F && b[6].toInt() == 0x74
     }
 }
+
+// Smallest visible piece under the finger, with paint order breaking ties.
+internal fun plotPick(chunks: List<PlotChunk>, q: FloatArray, tol: Float, face: IntArray?, shown: (Int) -> Boolean): Pair<Int, Int>? {
+    var best: Pair<Int, Int>? = null
+    var bestArea = Long.MAX_VALUE
+    for ((ci, c) in chunks.withIndex()) {
+        if (!shown(c.layer)) continue
+        if (face != null && face.isNotEmpty() && c.layer !in face) continue
+        for (p in c.pieces) {
+            val b = p.box
+            if (q[0] < b[0] - tol || q[0] > b[2] + tol || q[1] < b[1] - tol || q[1] > b[3] + tol) continue
+            // Reject larger candidates before walking the piece geometry.
+            val area = min(max(b[2] - b[0], 1f) * max(b[3] - b[1], 1f) / 100f, 4e9f).toLong()
+            if (area >= bestArea || c.distance(p, q[0], q[1]) > tol) continue
+            bestArea = area
+            best = ci to p.info
+        }
+    }
+    return best
+}

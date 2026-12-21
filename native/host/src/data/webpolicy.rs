@@ -9,6 +9,13 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
     use Policy::*;
     Some(match method {
         "keybinds.list" | "keybinds.sync" => Passive,
+        "editor.stream.caps" | "editor.stream.frame" | "editor.stream.stop" => Passive,
+        "editor.stream.start" | "editor.stream.input" => Activity,
+        "editor.stream.video" => match params["op"].as_str() {
+            Some("offer") => Activity,
+            Some("renew" | "stop") => Passive,
+            _ => Denied,
+        },
         "devices.page" => Devices,
         "blender.runtime" => Denied,
         "machines.setup.page" | "machines.setup.act" => MachineSetup,
@@ -326,7 +333,8 @@ pub fn authorize_with_enterprise(
     if ent.is_enforced() {
         let th = params["thread"].as_str().unwrap_or("");
         let pr = params["project"].as_str().unwrap_or("");
-        if matches!(method, "machine.term.new" | "machine.term.signin") || crate::data::machines::is_far(params["key"].as_str().unwrap_or("")) || crate::data::machines::is_far(th) || crate::data::machines::is_far(pr) {
+        if matches!(method, "machine.term.new" | "machine.term.signin") || crate::data::machines::is_far(params["key"].as_str().unwrap_or("")) || crate::data::machines::is_far(th) || crate::data::machines::is_far(pr)
+            || (crate::editor_stream::relay::allows(method) && params["link"].as_str().is_some_and(|link| !link.is_empty())) {
             ent.check_capability(crate::enterprise::policy::Capability::MachinesRemoteFar)?;
         }
         ent.check_rpc(method, params)?;
@@ -340,6 +348,20 @@ mod tests {
     fn allowed(m: &str, p: &Value) -> bool { matches!(policy(m, p), Policy::Passive | Policy::Activity) }
 
     #[test]
+    fn editor_stream_polling_does_not_keep_a_browser_device_signed_in() {
+        for method in ["editor.stream.caps", "editor.stream.frame", "editor.stream.stop"] {
+            assert_eq!(policy(method, &Value::Null), Policy::Passive);
+        }
+        for method in ["editor.stream.start", "editor.stream.input"] {
+            assert_eq!(policy(method, &Value::Null), Policy::Activity);
+        }
+        for (op, expected) in [("offer", Policy::Activity), ("renew", Policy::Passive), ("stop", Policy::Passive), ("custom", Policy::Denied)] {
+            assert_eq!(policy("editor.stream.video", &serde_json::json!({"op": op})), expected);
+        }
+        assert_eq!(policy("editor.stream.shell", &Value::Null), Policy::Denied);
+    }
+
+    #[test]
     fn browser_signs_this_hub_in_and_administers_nothing_else_of_its_accounts() {
         use serde_json::json;
         assert_eq!(policy("accounts.page", &Value::Null), Policy::Passive);
@@ -350,7 +372,7 @@ mod tests {
         assert_eq!(policy("account.act", &json!({"provider":"google","action":"add","redirect":"http://127.0.0.1:1/oauth/google"})), Policy::Activity);
         assert_eq!(policy("account.act", &json!({"profile":"google:new","provider":"google","action":"code","code":"http://127.0.0.1:1/oauth/google?code=c&state=s"})), Policy::Activity);
         // what ends access, hands a Google account to a bot, or mints a credential that travels stays native
-        for action in ["remove", "bot:b1", "disconnect", "select", ""] {
+        for action in ["remove", "bot:b1", "disconnect", "select", "setProviderEnabled", ""] {
             assert_eq!(policy("account.act", &json!({"profile":"p1","action":action})), Policy::Denied, "{action:?}");
         }
         assert_eq!(policy("account.act", &json!({"provider":"claude-sync","action":"add"})), Policy::Denied);

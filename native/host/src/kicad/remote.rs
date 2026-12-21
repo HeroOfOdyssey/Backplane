@@ -264,7 +264,7 @@ fn push_bytes(home: &Path, link: &str, item: &Value) -> Option<Vec<u8>> {
 }
 
 /// The document-lock names (`canonical::doc_lock`, what agents' kicad_edit gates on) of every board and schematic in `root`.
-async fn doc_locks(root: &Path) -> Vec<String> {
+pub(crate) async fn doc_locks(root: &Path) -> Vec<String> {
     let r = root.to_path_buf();
     tokio::task::spawn_blocking(move || list_doc_lock_names(&r)).await.unwrap_or_default()
 }

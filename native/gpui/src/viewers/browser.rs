@@ -1,13 +1,15 @@
-//! Browser tab: the hub's newest browser frame for a bot (GET /bots/<id>/screen.jpg, the JPEG the helper wrote). A poller thread exists only while the
-//! page does (dropped with it); it fetches every 700 ms, decodes only when the bytes changed, and the page redraws only then, so an idle page
-//! (an unchanged frame) costs no repaint.
+//! The remote Browser tab fetches the newest frame from its hub. Input and
+//! frame notifications wake the poller, which uses the shared stream policy
+//! to adjust pacing and JPEG settings. An unchanged frame needs no repaint.
 use gpui::{prelude::*, *};
-use super::chrome;
+use super::{
+    chrome,
+    stream_controls::{self, StreamApp},
+    stream_policy::{FramePlan, StreamPolicy, StreamPreferences},
+};
 use crate::{art, i18n::trs, theme};
 use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
 
-pub const POLL_MS: u64 = 700;
-pub const MIN_SHOT_GAP_MS: u64 = 66;
 pub const MAX_JPEG: u64 = 8 << 20;
 
 /// Whether this Browser tab drives a browser on another machine rather than a local hub beside this window:
@@ -66,57 +68,198 @@ fn should_request_open(disconnected: bool, opened: Option<Instant>, now: Instant
     disconnected || opened.map_or(true, |t| now.saturating_duration_since(t) > Duration::from_secs(5))
 }
 
-fn spawn_poller(base: String, owner: String, token: String, hub_open: tokio::sync::mpsc::Sender<crate::hub::Command>, flag: Arc<AtomicBool>, vis: Arc<AtomicBool>, wake_rx: std::sync::mpsc::Receiver<()>, tx: async_channel::Sender<Result<Option<Arc<RenderImage>>, String>>) {
+#[derive(Default)]
+struct StreamState {
+    preferences: std::sync::Mutex<StreamPreferences>,
+    interaction: std::sync::Mutex<Option<Instant>>,
+    source_changed: AtomicBool,
+}
+
+fn spawn_poller(base: String, owner: String, token: String, hub_open: tokio::sync::mpsc::Sender<crate::hub::Command>, flag: Arc<AtomicBool>, vis: Arc<AtomicBool>, stream: Arc<StreamState>, wake: std::sync::mpsc::SyncSender<()>, wake_rx: std::sync::mpsc::Receiver<()>, tx: async_channel::Sender<Result<Option<Arc<RenderImage>>, String>>) {
     std::thread::Builder::new().name("browser-frames".into()).spawn(move || {
         let url = format!("{}/bots/{}/screen.jpg", base.trim_end_matches('/'), crate::screens::attach::enc(&owner));
-        let (mut last, mut failing, mut disconnected) = (0u64, false, false); let mut opened: Option<std::time::Instant> = None;
-        let min_gap = Duration::from_millis(MIN_SHOT_GAP_MS);
+        let mut policy = StreamPolicy::default();
+        let mut video = super::video::Motion::default();
+        let target = match owner.split_once('~') {
+            Some((link,id)) => serde_json::json!({"link":link,"owner":id}),
+            None => serde_json::json!({"owner":owner}),
+        };
+        let (mut drawn, mut source, mut etag) = (0, None, None);
+        let (mut last_error, mut opened) = (None, None);
+        let mut disconnected = false;
+        let mut last_fetch = None;
+        let mut motion_requested = false;
+
         while !flag.load(Ordering::Relaxed) {
-            if !vis.load(Ordering::Relaxed) { let _ = wake_rx.recv_timeout(Duration::from_millis(POLL_MS)); continue } // another tab is shown: no requests
-            let fetch_at = Instant::now();
-            let out = match get_bytes(&url, &token, Duration::from_secs(6), MAX_JPEG) {
-                Ok((200, body)) => {
-                    disconnected = false;
-                    if fnv(&body) == last { if failing { failing = false; Some(Ok(None)) } else { None } } // the same frame: nothing to draw (but a recovery clears the status)
-                    /* i18n-ok: the status is kept in English (the e2e report reads it) and drawn through trs */ else { last = fnv(&body); failing = false; Some(decode_jpeg(&body).map(Some).ok_or_else(|| "frame is not a JPEG".to_string())) }
+            let visible = vis.load(Ordering::Relaxed);
+            let preferences = *stream.preferences.lock().unwrap();
+            if let Some(at) = stream.interaction.lock().unwrap().take() {
+                policy.interact(at);
+                motion_requested = true;
+            }
+            let now = Instant::now();
+            if stream.source_changed.swap(false, Ordering::Relaxed) {
+                policy.background(now);
+            }
+            if visible {
+                let notify = wake.clone();
+                // A helper notification can describe the same still. Wait for an
+                // actual change or user input before starting another peer.
+                let active = std::mem::take(&mut motion_requested) && policy.in_motion(now);
+                if let super::video::Frame::Live(frame) = video.tick(
+                    &hub_open, target.clone(), preferences.limits(), active,
+                    move || { let _ = notify.try_send(()); },
+                ) {
+                    // Revalidate the sharp still after motion, even when the final page
+                    // is identical to the JPEG that preceded the live frames.
+                    (drawn,source,etag) = (0,None,None);
+                    last_fetch = None;
+                    if let Some(frame) = frame {
+                        if tx.try_send(Ok(Some(frame))).is_ok() { last_error = None; }
+                    }
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(150));
+                    continue;
                 }
-                Ok((404, _)) => {
-                    // no page exists for this owner yet: ask the hub to open one (at most every 5 s, or immediately after a hub reconnect), its first frame follows
-                    let now = std::time::Instant::now();
-                    if should_request_open(disconnected, opened, now) {
+            } else {
+                video.stop();
+            }
+            let Some(plan) = policy.next(&preferences, visible, now) else {
+                if wake_rx.recv().is_err() { break }
+                continue;
+            };
+            if let Some(wait) = last_fetch.and_then(|t| plan.interval.checked_sub(now.saturating_duration_since(t))) {
+                if !wait.is_zero() {
+                    if wake_rx.recv_timeout(wait).is_ok() {
+                        // A new action can change the next frame plan, so recalculate the wait.
+                        continue;
+                    }
+                    if !vis.load(Ordering::Relaxed) && visible { continue }
+                }
+            }
+            if flag.load(Ordering::Relaxed) { break }
+            let fetch_at = Instant::now();
+            last_fetch = Some(fetch_at);
+            let reply = fetch_frame(&url, &token, &plan, preferences.limits().idle_interval_ms, etag.as_deref());
+            let received_at = Instant::now();
+            let result = match reply {
+                Ok((200, body, headers)) => {
+                    disconnected = false;
+                    let hash = fnv(&body);
+                    let source_id = headers.source.or_else(|| Some(hash.to_string()));
+                    motion_requested = source != source_id && source.is_some();
+                    policy.received(received_at, received_at - fetch_at, body.len(), motion_requested);
+                    source = source_id;
+                    if hash == drawn {
+                        etag = headers.etag;
+                        Ok(None)
+                    } else if let Some(frame) = decode_jpeg(&body) {
+                        // Save the validator only if the frame reaches the UI queue.
+                        match tx.try_send(Ok(Some(frame))) {
+                            Ok(()) => { drawn = hash; etag = headers.etag; last_error = None; }
+                            Err(async_channel::TrySendError::Closed(_)) => break,
+                            Err(async_channel::TrySendError::Full(_)) => {}
+                        }
+                        continue;
+                    } else {
+                        /* i18n-ok: drawn through trs */ Err("frame is not a JPEG".to_string())
+                    }
+                }
+                Ok((204 | 304, _, headers)) => {
+                    disconnected = false;
+                    if let Some(id) = headers.source {
+                        source = Some(id);
+                    }
+                    policy.received(received_at, received_at - fetch_at, 0, false);
+                    Ok(None)
+                }
+                Ok((404, _, _)) => {
+                    if should_request_open(disconnected, opened, received_at) {
                         disconnected = false;
-                        opened = Some(now);
+                        opened = Some(received_at);
                         let _ = hub_open.try_send(crate::hub::Command::Rpc("bots.browser".into(), crate::screens::settings::Secret(serde_json::json!({"bot": owner, "op": "open"})), "browser"));
                     }
-                    /* i18n-ok: compared below, drawn through trs */ Some(Err("Opening the browser…".into()))
+                    /* i18n-ok: compared below, drawn through trs */ Err("Opening the browser…".into())
                 }
-                /* i18n-ok: drawn through trs */ Ok((502 | 503 | 504, _)) => { disconnected = true; Some(Err("Remote hub offline — reconnecting… Controls paused.".into())) }
-                /* i18n-ok: drawn through trs */ Ok((c, _)) => { disconnected = true; Some(Err(format!("hub answered {c}"))) }
-                /* i18n-ok: drawn through trs */ Err(e) => { disconnected = true; Some(Err(format!("hub unreachable: {e}"))) }
+                /* i18n-ok: drawn through trs */ Ok((502 | 503 | 504, _, _)) => { disconnected = true; Err("Remote hub offline — reconnecting… Controls paused.".into()) }
+                /* i18n-ok: drawn through trs */ Ok((c, _, _)) => { disconnected = true; Err(format!("hub answered {c}")) }
+                /* i18n-ok: drawn through trs */ Err(e) => { disconnected = true; Err(format!("hub unreachable: {e}")) }
             };
-            if matches!(out, Some(Err(_))) { failing = true; }
-            if let Some(msg) = out { if tx.try_send(msg).is_err() && tx.is_closed() { return } }
-            if wake_rx.recv_timeout(Duration::from_millis(POLL_MS)).is_ok() {
-                while wake_rx.try_recv().is_ok() {}
-                if flag.load(Ordering::Relaxed) { break }
-                if let Some(rem) = min_gap.checked_sub(fetch_at.elapsed()) { std::thread::sleep(rem); }
+            if result.is_err() {
+                policy.failed();
+            }
+            let error = result.as_ref().err().cloned();
+            if error != last_error {
+                match tx.try_send(result) {
+                    Ok(()) => last_error = error,
+                    Err(async_channel::TrySendError::Closed(_)) => break,
+                    Err(async_channel::TrySendError::Full(_)) => {}
+                }
             }
         }
     }).ok();
 }
 
-pub struct BrowserPage { pub tools: Entity<super::browser_tools::BrowserTools>, pub header_owner: Option<WeakEntity<crate::Backplane>>, #[cfg(feature = "cef")] pub cef: Option<Entity<super::cef_page::CefPage>>, cef_starting: bool, #[cfg(feature = "cef")] cef_hub: tokio::sync::mpsc::Sender<crate::hub::Command>, #[cfg(feature = "cef")] cef_owner: String, #[cfg(feature = "cef")] cef_start_url: Option<String>, #[cfg(feature = "cef")] cef_tx: Option<async_channel::Sender<Result<Option<Arc<RenderImage>>, String>>>, #[cfg(feature = "cef")] poller_rx: Option<std::sync::mpsc::Receiver<()>>, pub(super) bar: Bar, banner: String, pub light: bool, open_error: Option<String>, opening_since: Instant, image: Option<Arc<RenderImage>>, retired: Vec<Arc<RenderImage>>, pub status: String, stop: Arc<AtomicBool>, visible: Arc<AtomicBool>, wake: std::sync::mpsc::SyncSender<()>, hub_at: (String, String) }
+pub struct BrowserPage { pub tools: Entity<super::browser_tools::BrowserTools>, pub header_owner: Option<WeakEntity<crate::Backplane>>, #[cfg(feature = "cef")] pub cef: Option<Entity<super::cef_page::CefPage>>, cef_starting: bool, #[cfg(feature = "cef")] cef_hub: tokio::sync::mpsc::Sender<crate::hub::Command>, #[cfg(feature = "cef")] cef_owner: String, #[cfg(feature = "cef")] cef_start_url: Option<String>, #[cfg(feature = "cef")] cef_tx: Option<async_channel::Sender<Result<Option<Arc<RenderImage>>, String>>>, #[cfg(feature = "cef")] poller_rx: Option<std::sync::mpsc::Receiver<()>>, pub(super) bar: Bar, banner: String, pub light: bool, open_error: Option<String>, opening_since: Instant, image: Option<Arc<RenderImage>>, retired: Vec<Arc<RenderImage>>, pub status: String, stop: Arc<AtomicBool>, visible: Arc<AtomicBool>, stream: Arc<StreamState>, wake: std::sync::mpsc::SyncSender<()>, hub_at: (String, String) }
 /// One GET with a bearer token over the client's own stream (plain or TLS, as the hub's address says): (status, body), the body at most `max` bytes.
+#[cfg(test)]
 pub fn get_bytes(url: &str, token: &str, timeout: Duration, max: u64) -> Result<(u16, Vec<u8>), String> {
+    let raw = get_response(url, token, timeout, max, None)?;
+    let (status, body) = parse_response(&raw)?;
+    check_response_size(body.len(), max)?;
+    Ok((status, body))
+}
+
+#[derive(Default)]
+struct FrameHeaders {
+    etag: Option<String>,
+    source: Option<String>,
+}
+
+fn fetch_frame(url: &str, token: &str, plan: &FramePlan, idle_interval_ms: u32, etag: Option<&str>) -> Result<(u16, Vec<u8>, FrameHeaders), String> {
+    // Allow large individual JPEGs at low refresh rates. The poller also spaces
+    // requests according to actual bytes transferred to maintain the bitrate.
+    let max_bytes = (u64::from(plan.max_kbps) * u64::from(idle_interval_ms) / 8).clamp(1024, MAX_JPEG);
+    let url = format!("{url}?quality={}&max_width={}&max_height={}&max_bytes={max_bytes}", plan.jpeg_quality, plan.max_width, plan.max_height);
+    let raw = get_response(&url, token, Duration::from_secs(6), MAX_JPEG, etag)?;
+    let (status, body) = parse_response(&raw)?;
+    check_response_size(body.len(), MAX_JPEG)?;
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no answer")?;
+    let mut headers = FrameHeaders::default();
+    for (name, value) in String::from_utf8_lossy(&raw[..end]).lines().filter_map(|line| line.split_once(':')) {
+        let value = value.trim();
+        // Only retain short ASCII header values that can safely be sent back.
+        if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("etag") {
+            headers.etag = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-backplane-frame-id") {
+            headers.source = Some(value.to_owned());
+        }
+    }
+    Ok((status, body, headers))
+}
+
+fn check_response_size(len: usize, max: u64) -> Result<(), String> {
+    if len as u64 > max {
+        /* i18n-ok: a protocol diagnostic */
+        return Err("response exceeds the size limit".to_string());
+    }
+    Ok(())
+}
+
+fn get_response(url: &str, token: &str, timeout: Duration, max: u64, etag: Option<&str>) -> Result<Vec<u8>, String> {
     // the address is the scheme and authority only: with the path in, `host_port` sees no port and dials "host:port/bots/x/screen.jpg:80" ("failed to lookup address information")
     let authority = url.split_once("://").map_or(("", url), |(sc, r)| (sc, r.split('/').next().unwrap_or(r)));
     let (addr, tls) = crate::pairing::host_port(&format!("{}://{}", authority.0, authority.1));
     let path = url.split_once("://").map_or(url, |(_, r)| r).split_once('/').map_or("/".to_string(), |(_, p)| format!("/{p}"));
     let mut s = crate::pairing::open(&addr, tls).map_err(|e| e.to_string())?; s.set_timeouts(timeout).map_err(|e| e.to_string())?;
-    /* i18n-ok: an HTTP request */ std::io::Write::write_all(&mut s, format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let conditional = etag.map_or(String::new(), |v| format!("If-None-Match: {v}\r\n"));
+    /* i18n-ok: an HTTP request */
+    std::io::Write::write_all(&mut s, format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n{conditional}Connection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut s, max + 8192), &mut raw); // (a TLS close without notice after the body is still a body)
-    parse_response(&raw)
+    Ok(raw)
 }
 /// (status, body) of a whole HTTP/1.1 response, de-chunked when it says so.
 pub fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
@@ -142,6 +285,10 @@ impl BrowserPage {
         let hub_tx = hub.clone(); let owner_bar = owner.clone(); let hub_at = (base.clone(), token.clone());
         let remote = is_remote_browser(&base, &owner);
         let stop = Arc::new(AtomicBool::new(false)); let visible = Arc::new(AtomicBool::new(false)); let vis = visible.clone(); // fetches only after set_visible(true)
+        let stream = Arc::new(StreamState {
+            preferences: std::sync::Mutex::new(stream_controls::preferences(StreamApp::Browser, cx)),
+            ..StreamState::default()
+        });
         let (wake, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = async_channel::bounded::<Result<Option<Arc<RenderImage>>, String>>(2); // Ok(None): a good fetch of the frame already shown
         // with the `cef` feature and a usable runtime on a local hub, the page is embedded Chromium (cef_page.rs);
@@ -195,7 +342,7 @@ impl BrowserPage {
                                 this.status = note;
                                 this.opening_since = Instant::now();
                                 if let (Some(tx), Some(wrx)) = (this.cef_tx.take(), this.poller_rx.take()) {
-                                    spawn_poller(this.hub_at.0.clone(), this.cef_owner.clone(), this.hub_at.1.clone(), this.cef_hub.clone(), this.stop.clone(), this.visible.clone(), wrx, tx);
+                                    spawn_poller(this.hub_at.0.clone(), this.cef_owner.clone(), this.hub_at.1.clone(), this.cef_hub.clone(), this.stop.clone(), this.visible.clone(), this.stream.clone(), this.wake.clone(), wrx, tx);
                                 }
                             }
                         }
@@ -221,13 +368,13 @@ impl BrowserPage {
         let _ = remote;
         #[cfg(feature = "cef")]
         let (cef_tx, poller_rx) = if use_poller {
-            spawn_poller(base, owner.clone(), token, hub_tx.clone(), stop.clone(), vis, wake_rx, tx);
+            spawn_poller(base, owner.clone(), token, hub_tx.clone(), stop.clone(), vis, stream.clone(), wake.clone(), wake_rx, tx);
             (None, None)
         } else {
             (Some(tx), Some(wake_rx))
         };
         #[cfg(not(feature = "cef"))]
-        if use_poller { spawn_poller(base, owner.clone(), token, hub_tx.clone(), stop.clone(), vis, wake_rx, tx); }
+        if use_poller { spawn_poller(base, owner.clone(), token, hub_tx.clone(), stop.clone(), vis, stream.clone(), wake.clone(), wake_rx, tx); }
         cx.spawn(async move |weak, cx| {
             while let Ok(msg) = rx.recv().await {
                 if weak.update(cx, |this, cx| {
@@ -251,7 +398,7 @@ impl BrowserPage {
         #[cfg(not(feature = "cef"))]
         let banner = String::new();
         /* i18n-ok: the status is drawn through trs */ let status = if !cef_note2.is_empty() { cef_note2 } else { "Waiting for the first frame".to_string() };
-        BrowserPage { tools, header_owner: None, #[cfg(feature = "cef")] cef, cef_starting, #[cfg(feature = "cef")] cef_hub: hub, #[cfg(feature = "cef")] cef_owner: owner, #[cfg(feature = "cef")] cef_start_url: None, #[cfg(feature = "cef")] cef_tx, #[cfg(feature = "cef")] poller_rx, bar: Bar::new(cx, hub_tx, owner_bar, wake.clone()), banner, light: false, open_error: None, opening_since: Instant::now(), image: None, retired: Vec::new(), status, stop, visible, wake, hub_at }
+        BrowserPage { tools, header_owner: None, #[cfg(feature = "cef")] cef, cef_starting, #[cfg(feature = "cef")] cef_hub: hub, #[cfg(feature = "cef")] cef_owner: owner, #[cfg(feature = "cef")] cef_start_url: None, #[cfg(feature = "cef")] cef_tx, #[cfg(feature = "cef")] poller_rx, bar: Bar::new(cx, hub_tx, owner_bar, wake.clone(), stream.clone()), banner, light: false, open_error: None, opening_since: Instant::now(), image: None, retired: Vec::new(), status, stop, visible, stream, wake, hub_at }
     }
     pub fn take_download(&mut self, event: &serde_json::Value, cx: &mut Context<Self>) {
         self.tools.update(cx, |t,cx|t.receive(&self.hub_at.0,&self.hub_at.1,event,cx));
@@ -292,7 +439,7 @@ impl BrowserPage {
             self.opening_since = Instant::now();
             /* i18n-ok: drawn through trs */ self.status = "Waiting for the first frame".to_string();
             if let (Some(tx), Some(wrx)) = (self.cef_tx.take(), self.poller_rx.take()) {
-                spawn_poller(self.hub_at.0.clone(), self.cef_owner.clone(), self.hub_at.1.clone(), self.cef_hub.clone(), self.stop.clone(), self.visible.clone(), wrx, tx);
+                spawn_poller(self.hub_at.0.clone(), self.cef_owner.clone(), self.hub_at.1.clone(), self.cef_hub.clone(), self.stop.clone(), self.visible.clone(), self.stream.clone(), self.wake.clone(), wrx, tx);
                 let _ = self.wake.try_send(());
             }
             cx.notify();
@@ -301,7 +448,12 @@ impl BrowserPage {
         let _ = (why, cx);
     }
     /// Wake the frame fetcher immediately when the hub pushes `{"t":"shot","bot":...}`.
-    pub fn shot_arrived(&self) { if self.visible.load(Ordering::Relaxed) { let _ = self.wake.try_send(()); } }
+    pub fn shot_arrived(&self) {
+        if self.visible.load(Ordering::Relaxed) {
+            self.stream.source_changed.store(true, Ordering::Relaxed);
+            let _ = self.wake.try_send(());
+        }
+    }
     fn retry(&mut self, cx: &mut Context<Self>) { self.open_error = None; self.opening_since = Instant::now(); self.bar.rpc(serde_json::json!({"bot": self.bar.owner, "op": "open"})); cx.notify(); }
     pub fn set_tabs(&mut self, text: &str, cx: &mut Context<Self>) { self.bar.set_tabs(text); cx.notify(); }
     pub fn set_taken(&mut self, taken: bool, cx: &mut Context<Self>) {
@@ -320,7 +472,7 @@ impl BrowserPage {
         #[cfg(feature = "cef")]
         if let Some(c) = &self.cef { let v = visible; c.update(cx, |p, _| p.set_visible(v)); }
         let was = self.visible.swap(visible, Ordering::Relaxed);
-        if visible && !was { let _ = self.wake.try_send(()); }
+        if visible != was { let _ = self.wake.try_send(()); }
     }
     /// Scripted input for the e2e (`{"browser":{"op":...}}` steps), the same for both pages: what the toolbar, the page's mouse, wheel and keys send.
     /// ops: report, goto {url}, back, forward, reload, type {text}, press {key}, scroll {dy}, click {x,y} (thousandths of the page), new_tab, close_tab {index}.
@@ -400,6 +552,14 @@ impl Render for BrowserPage {
                     .child(div().max_w(px(480.)).child(trs(&status)))
             ).into_any_element();
         }
+        let preferences = stream_controls::preferences(StreamApp::Browser, cx);
+        {
+            let mut current = self.stream.preferences.lock().unwrap();
+            if *current != preferences {
+                *current = preferences;
+                let _ = self.wake.try_send(());
+            }
+        }
         let size = self.image.as_ref().and_then(|i| { let s = i.size(0); Some((s.width.0 as f32, s.height.0 as f32)) });
         let content = match &self.image {
             // a dead hub must not look like a live, frozen page: the status shows over the last frame
@@ -458,15 +618,21 @@ pub fn page_shortcut(key: &str, shift: bool) -> Option<serde_json::Value> {
 /// The normal browser chrome over the hub's frames: back, forward, reload, an address field, tabs (select, close, new) and the person's mouse, wheel and keys on the page.
 /// Everything goes to the hub as `bots.browser` (the toolbar commands and the person's input; the first one takes the page over from the agent, and "Hand back"
 /// returns it), the tabs come back as the helper's `tabs` event (info `browser.tabs.<owner>`).
-pub struct Bar { pub(super) hub: tokio::sync::mpsc::Sender<crate::hub::Command>, pub(super) owner: String, wake: std::sync::mpsc::SyncSender<()>, tabs: Vec<(String, String, String, bool)>, pub(super) url: String, text: String, edit: bool, taken: bool, offline: bool, fresh: bool,
+pub struct Bar { pub(super) hub: tokio::sync::mpsc::Sender<crate::hub::Command>, pub(super) owner: String, stream: Arc<StreamState>, wake: std::sync::mpsc::SyncSender<()>, tabs: Vec<(String, String, String, bool)>, pub(super) url: String, text: String, edit: bool, taken: bool, offline: bool, fresh: bool,
     pub(super) context:super::frame_menu::ContextState, dragging: bool, last_drag: (u32, u32), last_drag_at: Option<Instant>,
     focus: FocusHandle, bar_focus: FocusHandle, bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>, image: (f32, f32), sent_view: (u32, u32, u16), sent_at: Option<Instant> }
 impl Bar {
-    fn new(cx: &mut Context<BrowserPage>, hub: tokio::sync::mpsc::Sender<crate::hub::Command>, owner: String, wake: std::sync::mpsc::SyncSender<()>) -> Self {
-        Bar { context:Default::default(), hub, owner, wake, tabs: Vec::new(), url: String::new(), text: String::new(), edit: false, taken: false, offline: false, fresh: false, dragging: false, last_drag: (0, 0), last_drag_at: None, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bounds: Arc::default(), image: (1.0, 1.0), sent_view: (0, 0, 0), sent_at: None }
+    fn new(cx: &mut Context<BrowserPage>, hub: tokio::sync::mpsc::Sender<crate::hub::Command>, owner: String, wake: std::sync::mpsc::SyncSender<()>, stream: Arc<StreamState>) -> Self {
+        Bar { context:Default::default(), hub, owner, stream, wake, tabs: Vec::new(), url: String::new(), text: String::new(), edit: false, taken: false, offline: false, fresh: false, dragging: false, last_drag: (0, 0), last_drag_at: None, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bounds: Arc::default(), image: (1.0, 1.0), sent_view: (0, 0, 0), sent_at: None }
     }
     fn rpc(&self, p: serde_json::Value) { self.rpc_tag(p, "browser"); }
-    fn rpc_tag(&self, p: serde_json::Value, tag: &'static str) { let _ = self.hub.try_send(crate::hub::Command::Rpc("bots.browser".into(), crate::screens::settings::Secret(p), tag)); let _ = self.wake.try_send(()); }
+    fn rpc_tag(&self, p: serde_json::Value, tag: &'static str) {
+        let input = matches!(p["op"].as_str(), Some("mouse" | "toolbar" | "type" | "press" | "scroll"));
+        if self.hub.try_send(crate::hub::Command::Rpc("bots.browser".into(), crate::screens::settings::Secret(p), tag)).is_ok() {
+            if input { *self.stream.interaction.lock().unwrap() = Some(Instant::now()); }
+            let _ = self.wake.try_send(());
+        }
+    }
     pub(super) fn toolbar(&mut self, command: &str, extra: serde_json::Value) {
         if self.offline { return }
         let mut p = serde_json::json!({"bot": self.owner, "op": "toolbar", "command": command}); if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
@@ -561,7 +727,7 @@ impl Bar {
         let focused = self.bar_focus.is_focused(window); let bounds = self.bounds.clone();
         let tabs: Vec<chrome::TabView> = self.tabs.iter().map(|(id, title, url, on)| chrome::TabView { id: id.clone(), title: title.clone(), url: url.clone(), active: *on }).collect();
         let value = if focused && self.edit { self.text.clone() } else { self.url.clone() };
-        let (header, strip) = chrome::render(tools, owner, &tabs, chrome::NavIn { light, value, focused, taken: self.taken && !self.offline, have: !self.tabs.is_empty() && !self.offline, loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus }, window, cx,
+        let (header, strip) = chrome::render(tools, owner, &tabs, chrome::NavIn { light, value, focused, taken: self.taken && !self.offline, have: !self.tabs.is_empty() && !self.offline, loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus, streaming: true }, window, cx,
             |this: &mut BrowserPage, a, w, cx| { this.bar.act(a, w); cx.notify(); }, |this, e, w, cx| { this.bar.key(e, w, cx); cx.notify(); });
         if crate::streamer::is_on() {
             return div().size_full().flex().flex_col().bg(c("bg")).child(header).child(strip)
@@ -674,6 +840,49 @@ mod tests {
         let got = super::get_bytes(&format!("http://127.0.0.1:{port}/bots/t1/screen.jpg"), "tok", std::time::Duration::from_secs(3), 1 << 20).unwrap();
         assert_eq!(got, (200, vec![0xff, 0xd8, 0])); let req = h.join().unwrap();
         assert!(req.starts_with("GET /bots/t1/screen.jpg HTTP/1.1\r\n") && req.contains(&format!("Host: 127.0.0.1:{port}\r\n")) && req.contains("Authorization: Bearer tok"), "{req}");
+    }
+    #[test]
+    fn remote_frame_request_sends_quality_limits_and_preserves_validators() {
+        use std::io::{BufRead, Write};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            socket.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"variant\"\r\nX-Backplane-Frame-Id: origin\r\n\r\n").unwrap();
+            request
+        });
+        let plan = super::FramePlan {
+            interval: Duration::from_millis(700),
+            max_width: 1600,
+            max_height: 900,
+            jpeg_quality: 75,
+            max_kbps: 1000,
+        };
+        let (status, body, headers) = super::fetch_frame(
+            &format!("http://{address}/bots/t1/screen.jpg"),
+            "tok",
+            &plan,
+            700,
+            Some("\"variant\""),
+        ).unwrap();
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /bots/t1/screen.jpg?quality=75&max_width=1600&max_height=900&max_bytes=87500 HTTP/1.1\r\n"));
+        assert!(request.contains("If-None-Match: \"variant\"\r\n"));
+        assert_eq!(status, 304);
+        assert!(body.is_empty());
+        assert_eq!(headers.etag.as_deref(), Some("\"variant\""));
+        assert_eq!(headers.source.as_deref(), Some("origin"));
     }
     #[test] fn a_frame_answer_is_read_whole_or_de_chunked() {
         let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\xff\xd8\x00".to_vec();

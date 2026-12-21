@@ -63,7 +63,8 @@ pub fn people(snap: &Value, zone: &str, now: u64) -> Vec<Value> {
         let al = match twin { Some(t) if windows(&t["allowance"]) > windows(own) => &t["allowance"], _ => own };
         let email = s(d, "email").to_string();
         let (state, line, tone) = match s(d, "state") { "known" => ("connected", "connected", "ok"), "signed-out" => ("disconnected", "signed out", "dim"), _ => ("unchecked", s(d, "reason"), "dim") };
-        if email.is_empty() && twin.is_none() && windows(al) == 0 && s(d, "state") != "known" { continue }
+        // A detected CLI can have no email or quota (API key, signed out or temporarily unreadable).
+        // Keep its own row distinct from profiles added in Backplane.
         let tid = twin.map(|t| s(t, "id")).unwrap_or("");
         // a hold on the login (Claude's CLI login is "") or on the added account of it: one account, out once
         let keys: Vec<&str> = if *pv == "claude" { vec!["", tid] } else { vec![tid] };
@@ -147,8 +148,21 @@ mod tests {
         let s = json!({"profiles":[{"id":"n","provider":"claude","label":"Spare","state":"disconnected","epoch":1,"identity":{}}],
             "default_login":{"claude":{"state":"signed-out"}},"defaults":{},"holds":{}});
         let p = people(&s, "", 0);
-        assert_eq!(p.len(), 1, "a signed-out CLI login with nothing known is no entry");
-        assert_eq!((p[0]["key"].as_str().unwrap(), p[0]["title"].as_str().unwrap(), p[0]["logins"][0]["line"].as_str().unwrap()), ("id:n", "Spare", "not signed in"));
+        assert_eq!(p.len(), 2);
+        let cli = p.iter().find(|e| e["key"] == "cli:claude").unwrap();
+        assert_eq!(cli["logins"][0]["line"], "signed out");
+        let saved = p.iter().find(|e| e["key"] == "id:n").unwrap();
+        assert_eq!((saved["title"].as_str().unwrap(), saved["logins"][0]["line"].as_str().unwrap()), ("Spare", "not signed in"));
+    }
+    #[test] fn a_codex_cli_without_an_email_stays_visible_beside_saved_profiles() {
+        let snap = json!({"profiles":[{"id":"work","provider":"codex","label":"Work","state":"connected","identity":{"email":"work@example.com"}}],
+            "default_login":{"codex":{"state":"unknown","reason":"API key"},"claude":{"state":"known","email":"a@example.com"}}});
+        let p = people(&snap, "", 0);
+        let login = &p.iter().find(|e| e["key"] == "cli:codex").unwrap()["logins"][0];
+        assert_eq!(login["kind"], "cli");
+        assert_eq!(login["line"], "API key");
+        assert_eq!(login["state"], "unchecked");
+        assert!(p.iter().any(|e| e["logins"][0]["profile"] == "work"));
     }
     #[test] fn one_email_in_two_organizations_is_two_logins() {
         let acct = |id: &str, label: &str, org: &str| json!({"id":id,"provider":"claude","label":label,"state":"connected","epoch":1,"identity":{"email":"person@example.com","plan":"pro","org":org}});

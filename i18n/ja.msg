@@ -6828,3 +6828,31 @@ sandbox.not.enforced = 強制されていません
 
 ios.island.overdue = 更新が遅れています
 ios.island.outdated = 未更新
+
+native.stream.quality = 配信品質
+native.stream.automatic = 自動
+native.stream.datasaver = データ節約
+native.stream.balanced = バランス
+native.stream.responsive = 応答優先
+native.stream.highquality = 高画質
+native.stream.custom = カスタム
+native.stream.override = このアプリ専用の設定を使う
+native.stream.adaptivefps = フレームレートを自動調整
+native.stream.pausehidden = 非表示時に一時停止
+native.stream.sharpenidle = 操作停止時に高画質にする
+native.stream.maxbitrate = 最大ビットレート (kbps)
+native.stream.maxwidth = 最大幅 (px)
+native.stream.maxheight = 最大高さ (px)
+native.stream.maxfps = 最大フレームレート
+native.stream.imagequality = 画質 (%)
+native.stream.idlecheck = 操作停止時の更新間隔 (ms)
+native.stream.modenative = この端末で開く
+native.stream.modestream = ハブから配信
+native.stream.turnserver = TURN サーバー
+native.stream.turnusername = TURN ユーザー名
+native.stream.turnpassword = TURN パスワード
+native.stream.rightclick = 右クリック
+native.stream.input = キーを送信
+
+gpui.acct.hub.providers = このハブのプロバイダー
+gpui.acct.hub.locked = 管理者により無効化されています

@@ -1,3 +1,4 @@
+import { mountEditorStream, type EditorTarget } from "./editor-stream";
 // Unified Web Viewer Pane for Backplane: Board, Schematic, 3D (+ worker), Mech, Gerbers.
 // Plugs into app.ts via `virtual:viewer-pane` (`mountViewerPane(el, api)`).
 // Panel-C header: `page · file`, Layers, Fit, Follow agent, Close. No KiCad toggle, no Split pane, no compare kinds.
@@ -368,6 +369,29 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   let scReady = false;
   let scPollTimer = 0;
   let activePane: PaneHandle | null = null;
+  let editorOverlay: { destroy(): void } | undefined;
+  const editorAvailability = new Map<string, boolean>();
+  function editorTarget(): EditorTarget | undefined {
+    if (!api.hub.hasFeature?.("editorStream") || !filesInfo.root) return;
+    const file = page === "mech" ? selectedMech
+      : page === "schematic" ? (selectedPath || filesInfo.sch)
+      : page === "board" || page === "3d" ? (selectedPath || filesInfo.pcb) : undefined;
+    if (!file || (page !== "mech" && !/\.kicad_(?:pcb|sch|pro)$/i.test(file))) return;
+    if (page === "mech" && !isSolidCraftCad(file)) return;
+    const index = threadId.indexOf("~");
+    const link = index > 0 ? threadId.slice(0, index) : undefined;
+    return {
+      editor: page === "mech" ? "solidcraft" : "kicad",
+      project: link ? `${link}~${filesInfo.root}` : filesInfo.root,
+      file, link,
+    };
+  }
+  function closeEditor(): void {
+    const overlay = editorOverlay;
+    editorOverlay = undefined;
+    overlay?.destroy();
+  }
+
   let activeTerm: { setTheme(light: boolean): void; destroy(): void } | null = null;
 
   // Board / Schematic bottom history strip state (viewer.refs / viewer.compare)
@@ -977,6 +1001,31 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     }
 
     controlsEl.replaceChildren();
+    const target = editorTarget();
+    if (target) {
+      const source = `${api.hub.hello?.epoch ?? ""}:${target.link ?? ""}`;
+      if (!editorAvailability.has(source)) {
+        editorAvailability.set(source, false);
+        void api.hub.rpc<{available: boolean}>("editor.stream.caps", { link: target.link })
+          .then(({ available }) => { editorAvailability.set(source, available); renderHeader(); })
+          .catch(() => {});
+      }
+      if (editorAvailability.get(source)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "bp-v-btn";
+        button.textContent = target.editor === "kicad" ? "KiCad ▾" : "SolidCraft ▾";
+        button.title = t("native.stream.modestream", "Stream from hub");
+        button.setAttribute("aria-pressed", String(Boolean(editorOverlay)));
+        button.onclick = () => {
+          if (editorOverlay) closeEditor();
+          else editorOverlay = mountEditorStream(stageWrap, api.hub, target, () => { closeEditor(); renderHeader(); });
+          renderHeader();
+        };
+        controlsEl.append(button);
+      }
+    }
+
 
     if (
       Array.isArray(filesInfo.edaBackends) &&
@@ -1456,6 +1505,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   }
 
   function clearStage(): void {
+    closeEditor();
     activePane?.destroy();
     activePane = null;
     activeTerm?.destroy();

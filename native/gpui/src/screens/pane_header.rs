@@ -169,7 +169,7 @@ impl Press {
             Self::MechAdd(owner) => viewer::ask_model(this, owner, cx),
             Self::MechParts => viewer::toggle_parts(this, window, cx),
             Self::Download(url, name) => this.download(url.clone(), name.clone(), super::dlbar::From::Other, cx),
-            Self::Edit => { this.kicad_edit(cx); }
+            Self::Edit => this.editor_edit(crate::viewers::stream_controls::StreamApp::KiCad, window, cx),
             Self::Sheets => super::sheets::toggle(this, 0, window, cx),
             Self::Layers => crate::viewers::layers::toggle(this, cx),
             Self::TileLayers(id) => {
@@ -214,7 +214,8 @@ impl Press {
             Self::Simulate => this.open_simulation(cx),
             Self::SolidCraftFull => this.solidcraft_toggle_full(cx),
             // back to SolidCraft: its pane is made now, not on the hub's next change (which may never come: the hub's state did not change)
-            Self::MechView(native) => { super::viewer::set_mech_native(this, *native); if !*native { this.solidcraft_sync(cx); } cx.notify(); }
+            Self::MechView(true) => { super::viewer::set_mech_native(this, true); this.editor_stream_close(window, cx); }
+            Self::MechView(false) => this.editor_edit(crate::viewers::stream_controls::StreamApp::SolidCraft, window, cx),
             Self::FollowMode => {
                 let next = super::follow::toggle_mode();
                 if next == super::follow::Mode::Layer && this.data["thread"]["viewer"]["follow"]["paused"] == true {

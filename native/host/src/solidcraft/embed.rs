@@ -528,6 +528,8 @@ pub fn root_locks(root: &str) -> Arc<RootLocks> {
     L.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(path_key(root)).or_default().clone()
 }
 async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container: u64, toplevel: u64) -> Result<(), String> {
+    let _stream_edit = super::remote::while_not_streaming(Path::new(root))
+        .ok_or("This SolidCraft project is being edited on the hub")?;
     // never a second program for a root whose program is alive (a start that lost a race, a stale request): the live one is kept
     let live = snapshot(root); if live.is_live() && crate::plat::proc::alive(live.pid) { return Ok(()) }
     // locks an earlier program of this computer left on the project's designs (it was killed, or crashed): removed before a new one opens them

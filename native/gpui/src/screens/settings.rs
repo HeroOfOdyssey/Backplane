@@ -1474,14 +1474,17 @@ pub fn on_off_switch(buttons: &[Btn]) -> Option<(bool, Btn, &[Btn])> {
     None
 }
 /// Square-corner toggle switch matching Backplane's CAD/industrial aesthetic: accent fill when on, recessed dark track when off.
-fn toggle_switch_el(cx: &mut Context<Backplane>, light: bool, i: usize, is_on: bool, target: Btn) -> AnyElement {
+pub(super) fn switch_track(light: bool, id: String, is_on: bool) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
     let knob = div().size(px(12.)).bg(if is_on { gpui::rgb(0xffffff) } else { c("dim") });
-    let track = div().id(SharedString::from(format!("set-sw-{i}"))).w(px(36.)).h(px(20.)).p(px(3.)).flex().items_center()
+    div().id(SharedString::from(id)).w(px(36.)).h(px(20.)).p(px(3.)).flex().items_center()
         .when(is_on, |d| d.justify_end()).cursor_pointer()
         .bg(if is_on { c("accent") } else { c("bg") })
         .border_1().border_color(if is_on { c("accent") } else { c("rule") })
-        .hover(|s| s.border_color(if is_on { c("accent") } else { c("dim") })).child(knob);
+        .hover(|s| s.border_color(if is_on { c("accent") } else { c("dim") })).child(knob)
+}
+fn toggle_switch_el(cx: &mut Context<Backplane>, light: bool, i: usize, is_on: bool, target: Btn) -> AnyElement {
+    let track = switch_track(light, format!("set-sw-{i}"), is_on);
     let track = if crate::art::rects_on() {
         let n = format!("btn:{}:{}", target.action, target.value);
         track.relative().child(crate::art::probe_rect(n.clone())).child(canvas(|_, _, _| (), move |r: Bounds<Pixels>, _, w: &mut Window, _| crate::art::report(&n, r, w.scale_factor())).absolute().top_0().left_0().size_full())
@@ -1775,7 +1778,7 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
         out.extend(render_sectioned(cx, light, fields, Some(&ui.select), Some(&ui.in_flight), term, &list, &main, hubs_rows.len(), lit, &row_element, fit.rows));
         out
     } else if on_acct || page == "accounts" {
-        let head_items = super::accounts::page(cx, light, acct, fit.rows, ui.adv.contains("accounts"));
+        let head_items = super::accounts::page(cx, light, acct, fit.rows, ui.adv.contains("accounts"), ui.adv.contains("hub-providers"));
         let mut out: Vec<AnyElement> = vec![div().flex().flex_col().children(head_items).into_any_element()];
         out.extend(render_sectioned(cx, light, fields, Some(&ui.select), Some(&ui.in_flight), term, &list, &main, 0, lit, &row_element, fit.rows));
         out

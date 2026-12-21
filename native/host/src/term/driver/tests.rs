@@ -187,6 +187,61 @@ fn dir_handle(p: &std::path::Path) -> std::fs::File {
     let (d3, r3) = (d.clone(), run.clone()); let (ok, _) = tokio::spawn(async move { d3.tool("b2", "task_pause", &json!({"run":r3,"n":4})).await }).await.unwrap(); assert!(!ok, "b2 is a different thread: it asks, and times out here");
 }
 
+/// Exercise production ICE candidate discovery in addition to the media crate's loopback test.
+#[tokio::test]
+#[ignore = "requires a non-loopback interface with local UDP connectivity"]
+async fn video_frame_reaches_a_viewer_through_the_hub_rpc() {
+    let (hub, _, _, _tmp) = setup("video-rpc").await;
+    crate::editor_stream::start(&hub);
+    let shots = hub.cfg.home.join("shots");
+    std::fs::create_dir_all(&shots).unwrap();
+    image::RgbImage::from_pixel(320, 180, image::Rgb([220, 20, 10]))
+        .save(shots.join("b1.jpg")).unwrap();
+    let mut viewer = bp_media::Peer::receiver();
+    let method = "editor.stream.video";
+    let reply = rpc(&hub, method, json!({
+        "op":"offer", "video":"browser-test", "owner":"b1",
+        "profile":{"width":320,"height":180,"fps":15,"kbps":1200},
+        "offer":viewer.description()
+    })).await;
+    assert_eq!(reply["ok"], true, "{}", reply["error"]);
+    let answer = reply["answer"].clone();
+    let frame = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let frame = std::cell::RefCell::new(None);
+        viewer.receive(&answer, || frame.borrow().is_none() && Instant::now() < deadline,
+            |image| *frame.borrow_mut() = Some(image)).unwrap();
+        frame.into_inner()
+    }).await.unwrap();
+    let stop = rpc(&hub, method, json!({"op":"stop", "video":"browser-test"})).await;
+    assert_eq!(stop["ok"], true);
+    let frame = frame.expect("the browser frame should reach the WebRTC viewer");
+    assert_eq!(frame.dimensions(), (320, 180));
+    let pixel = frame.get_pixel(160, 90);
+    assert!(pixel[0] > 160 && pixel[1] < 60 && pixel[2] < 60);
+}
+
+#[tokio::test]
+async fn video_frame_checks_ownership_and_skips_unchanged_browser_images() {
+    let (hub, _, _, _tmp) = setup("video-frame").await;
+    let shots = hub.cfg.home.join("shots");
+    std::fs::create_dir_all(&shots).unwrap();
+    let write = |color| {
+        let image = image::RgbImage::from_pixel(16, 12, image::Rgb(color));
+        image.save(shots.join("b1.jpg")).unwrap();
+    };
+    write([255, 0, 0]);
+    let (revision, frame) = video_frame(&hub, "b1", None, None).await.unwrap().unwrap();
+    assert_eq!(frame.dimensions(), (16, 12));
+    assert!(video_frame(&hub, "b1", Some("peer"), Some(revision)).await.unwrap().is_none());
+    write([0, 0, 255]);
+    let (next, _) = video_frame(&hub, "b1", Some("peer"), Some(revision)).await.unwrap().unwrap();
+    assert_ne!(revision, next);
+    for owner in ["missing", "../b1", "peer~b1"] {
+        assert!(video_frame(&hub, owner, Some("peer"), None).await.is_err());
+    }
+}
+
 #[tokio::test] async fn the_pages_newest_frame_is_served_as_screen_jpg_and_never_cached() {
     let (hub, d, _log, _tmp) = setup("screen").await; let _ = d; let get = |t: &str| Req::new("GET", t, vec![]);
     let call = |t: String| { let hub = hub.clone(); async move { hub.http_for("/bots/b1/screen.jpg").unwrap().call(&hub, &get(&t)).await } };
@@ -250,7 +305,7 @@ fn dir_handle(p: &std::path::Path) -> std::fs::File {
     std::fs::write(hub.cfg.home.join("shots/b1.jpg"), b"\xff\xd8FRAME").unwrap();
     d.br.line(&json!({"event":"tabs","page":"b1","url":"https://example.com/long-title-tab","tabs":[{"id":"1","title":"Tab One","url":"https://example.com/long-title-tab","active":true}]}).to_string()).await;
     assert_eq!(rpc(&hub, "bots.browser", json!({"bot":"b1","op":"takeover"})).await["ok"], true);
-    let fs = far_screen(&hub, "peer1", "b1").await;
+    let fs = far_screen(&hub, "peer1", &json!({"bot": "b1"})).await;
     assert_eq!(fs["ok"], true, "{fs}");
     assert_eq!(fs["result"]["drive"], "takeover");
     assert!(fs["result"]["tabs"].as_str().unwrap().contains("long-title-tab"));

@@ -66,16 +66,20 @@ pub fn own(snap: &Value, zone: &str, now: u64) -> Vec<Value> {
         let d = &snap["default_login"][*pv];
         let al = if *pv == "claude" { &snap["default_allowance"] } else { &snap["default_allowance_codex"] };
         let twin = snap["profiles"].as_array().map_or(false, |a| a.iter().any(|p| s(p, "provider") == *pv && p["sameAsDefault"] == true));
-        if twin || (s(d, "state") != "known" && al["windows"].as_array().map_or(true, |w| w.is_empty())) { return None }
+        if twin || (d.is_null() && al["windows"].as_array().map_or(true, |w| w.is_empty())) { return None }
         // the holds of the CLI's own login are Claude's (key ""); Codex's own login is not held by the hub
         let hold = if *pv == "claude" { s(&snap["holds"][""], "text") } else { "" };
         let held = !hold.is_empty();
-        let (line, tone) = if s(d, "state") == "signed-out" { ("signed out", "dim") } else { ("connected", "ok") };
+        let (line, tone) = match s(d, "state") {
+            "signed-out" => ("signed out", "dim"),
+            "unknown" => (s(d, "reason"), "dim"),
+            _ => ("connected", "ok"),
+        };
         let p = json!({"allowance":al,"state":"connected"});
         let mut limits = limit_lines(&p, zone, now);
         if limits.is_empty() && tone == "ok" { limits.push("no usage reading yet".into()) }
         Some(json!({"id":"","provider":pv,"label":if *pv == "claude" { "This hub's Claude sign-in" } else { "This hub's Codex sign-in" },"email":s(d, "email"),
-            "state":if tone == "ok" { "connected" } else { "disconnected" },"line":line,"tone":tone,"limits":limits.join(" · "),"hold":hold,"bars":bars(al, held, zone, now),"out":held,"open":false}))
+            "state":if s(d, "state") == "unknown" { "unchecked" } else if tone == "ok" { "connected" } else { "disconnected" },"line":line,"tone":tone,"limits":limits.join(" · "),"hold":hold,"bars":bars(al, held, zone, now),"out":held,"open":false}))
     }).collect()
 }
 /// One account in the list.
@@ -93,7 +97,7 @@ pub fn page(snap: &Value, zone: &str, now: u64) -> Value {
     let profiles = snap["profiles"].as_array().cloned().unwrap_or_default();
     let providers: Vec<Value> = GROUPS.iter().map(|g| json!({"provider":g,"title":group_title(g),"add":if *g == "claude-sync" { "Add a Claude sync token".to_string() } else { format!("Add a {} account", group_title(g)) },
         "accounts":profiles.iter().filter(|p| group_of(p) == *g).map(|p| row(p, &snap["holds"], zone, now)).collect::<Vec<_>>()})).collect();
-    json!({"providers":providers,"own":own(snap, zone, now),"people":super::accounts_people::people(snap, zone, now),"error":s(snap, "error"),"note":"Accounts sign in on the hub. Other agents use the hub machine's own sign-in."})
+    json!({"providerSwitches":snap["providerSwitches"],"providers":providers,"own":own(snap, zone, now),"people":super::accounts_people::people(snap, zone, now),"error":s(snap, "error"),"note":"Accounts sign in on the hub. Other agents use the hub machine's own sign-in."})
 }
 /// The newest sign-in attempt of a profile.
 fn attempt<'a>(snap: &'a Value, id: &str) -> Option<&'a Value> { snap["attempts"].as_array()?.iter().filter(|a| s(a, "profile") == id).last() }
@@ -223,6 +227,16 @@ mod tests {
         assert_eq!((b[0]["used"].as_f64().unwrap(), b[0]["tone"].as_str().unwrap(), b[0]["text"].as_str().unwrap()), (80.0, "dim", "80% used (last reading)"));
         assert_eq!(b[1]["tone"], "bad");
         assert_eq!(bars(&json!({"windows":[{"scope":"five_hour","used_percent":80.0}]}), false, "", 0)[0]["tone"], "warn");
+    }
+    #[test] fn codex_cli_without_quota_keeps_its_own_status_on_remote_clients() {
+        let mut s = snap();
+        s["default_login"] = json!({"codex":{"state":"unknown","reason":"API key"}});
+        let page = page(&s, "", 0);
+        let row = &page["own"][0];
+        assert_eq!(row["provider"], "codex");
+        assert_eq!(row["line"], "API key");
+        assert_eq!(row["state"], "unchecked");
+        assert_eq!(row["open"], false);
     }
     #[test] fn the_hubs_own_sign_in_shows_its_usage_unless_an_account_is_it() {
         let mut s = snap();

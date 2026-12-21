@@ -3,6 +3,7 @@
 // `{"t":"shot","bot":<thread>,"n":N}` pushes, and drives the page via the hub's `browser` RPC.
 
 import { t } from "../i18n";
+import { qualityMenu, RemoteVideo, StreamPolicy } from "./stream";
 import type { ViewerHostApi } from "../app";
 import type { PaneHandle } from "./panes";
 import {
@@ -38,6 +39,16 @@ export function mountBrowserPane(
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastViewport = { w: 0, h: 0, dpr: 0 };
   const queue = new SerialQueue();
+  const policy = new StreamPolicy("Browser");
+  const remoteLink = threadId.indexOf("~");
+  const source = remoteLink > 0
+    ? { owner: threadId.slice(remoteLink + 1), link: threadId.slice(0, remoteLink) }
+    : { owner: threadId };
+  let showingVideo = false;
+  let frameTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastFetch = -Infinity;
+  let validator = "";
+  let sourceId = "";
 
   const root = document.createElement("div");
   root.className = "bp-pane bp-browser-pane";
@@ -261,7 +272,21 @@ export function mountBrowserPane(
   retryBtn.hidden = true;
   emptyWrap.append(emptyText, retryBtn);
 
-  frameWrap.append(img, emptyWrap);
+  const video = document.createElement("video");
+  video.className = "bp-browser-img";
+  video.hidden = true;
+  const remote = new RemoteVideo(api.hub, video, () => policy.plan(document.hidden)?.profile, ready => {
+    showingVideo = ready;
+    video.hidden = !ready;
+    img.hidden = ready || !objectUrl;
+    if (ready) {
+      hasFrame = true;
+      offline = false;
+      emptyWrap.hidden = true;
+      syncDrivingUi();
+    } else if (alive) scheduleFrame();
+  });
+  frameWrap.append(img, video, emptyWrap);
 
   const newTab = mkBtn(t("gpui.c.br.newtab", "New tab"), "browser-new-tab-more");
   newTab.addEventListener("click", () => {
@@ -271,7 +296,11 @@ export function mountBrowserPane(
   newTab.hidden = !api.hub.hasFeature?.("browserTabs");
   newTab.prepend(glyph("M12 5v14M5 12h14"));
   foldedNav.append(newTab);
-  more.append(foldedNav, driveBar);
+  more.append(foldedNav, driveBar, qualityMenu(policy, scheduleFrame, () => {
+    remote.failed = false;
+    remote.stop(source);
+    scheduleFrame();
+  }));
   root.append(tabStrip, errEl, dlEl, frameWrap);
   stage.replaceChildren(root);
 
@@ -348,7 +377,7 @@ export function mountBrowserPane(
     driveBtn.hidden = !hasFrame && (offline || !tabCount);
     // Older hubs may have neither tab actions nor a remote keyboard.
     // At narrow widths the menu is still needed for Forward and Reload.
-    moreBtn.classList.toggle("bp-browser-compact-only", !canDrive && Boolean(newTab.hidden));
+    moreBtn.classList.toggle("bp-browser-compact-only", !canDrive && Boolean(newTab.hidden) && !api.hub.hasFeature?.("editorStream"));
     if (offline) setMore(false);
     moreBtn.hidden = offline;
     driveBtn.title = offline
@@ -362,6 +391,7 @@ export function mountBrowserPane(
     driveBtn.setAttribute("data-testid", driving ? "browser-handback" : "browser-takeover");
     driveBtn.classList.toggle("is-on", driving && !offline);
     img.classList.toggle("is-driving", canDrive);
+    video.classList.toggle("is-driving", canDrive);
     for (const el of [backBtn, fwdBtn, reloadBtn, goBtn, driveBtn, sendTextBtn, ...foldedButtons, ...quickButtons]) {
       el.disabled = offline;
     }
@@ -374,6 +404,7 @@ export function mountBrowserPane(
   }
 
   function runOp(op: string, extra: Record<string, unknown> = {}, onOk?: () => void): void {
+    policy.interact();
     void queue.enqueue(async () => {
       if (!alive) return;
       setError("");
@@ -381,8 +412,7 @@ export function mountBrowserPane(
         await api.hub.rpc("browser", { thread: threadId, op, ...extra });
         if (!alive) return;
         onOk?.();
-        // Renew the hub's 2500 ms screencast lease on interaction (zero idle polling when stationary).
-        void loadFrame();
+        scheduleFrame();
       } catch (err) {
         if (!alive) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -482,17 +512,17 @@ export function mountBrowserPane(
     }
   });
 
-  img.addEventListener("click", (e) => {
+  for (const image of [img, video]) (image as HTMLElement).addEventListener("click", (e) => {
     frameWrap.focus();
     if (!driving || offline || !hasFrame) return;
-    const rect = img.getBoundingClientRect();
+    const rect = image.getBoundingClientRect();
     const coords = mapClickToPageCoords(e.clientX, e.clientY, {
       left: rect.left,
       top: rect.top,
       width: rect.width,
       height: rect.height,
-      naturalWidth: img.naturalWidth,
-      naturalHeight: img.naturalHeight,
+      naturalWidth: image instanceof HTMLVideoElement ? image.videoWidth : image.naturalWidth,
+      naturalHeight: image instanceof HTMLVideoElement ? image.videoHeight : image.naturalHeight,
     });
     if (!coords) return;
     runOp("click", coords);
@@ -566,7 +596,7 @@ export function mountBrowserPane(
     }, 1500);
   }
 
-  img.addEventListener(
+  for (const image of [img, video]) (image as HTMLElement).addEventListener(
     "wheel",
     (e) => {
       if (!driving || offline || !hasFrame) return;
@@ -579,8 +609,20 @@ export function mountBrowserPane(
     { passive: false }
   );
 
-  async function loadFrame(): Promise<void> {
+  function scheduleFrame(): void {
+    clearTimeout(frameTimer);
+    frameTimer = undefined;
     if (!alive) return;
+    remote.update(source);
+    const plan = policy.plan(document.hidden);
+    if (!plan || showingVideo || fetching) return;
+    const wait = Math.max(0, lastFetch + plan.interval - performance.now());
+    frameTimer = setTimeout(() => void loadFrame(), wait);
+  }
+
+  async function loadFrame(): Promise<void> {
+    const plan = policy.plan(document.hidden);
+    if (!alive || !plan || showingVideo) return;
     if (fetching) {
       fetchAgain = true;
       return;
@@ -590,22 +632,41 @@ export function mountBrowserPane(
     try {
       do {
         fetchAgain = false;
+        if (!policy.plan(document.hidden) || showingVideo) return;
         abortCtrl = new AbortController();
-        const res = await fetch(`/bots/${encodeURIComponent(threadId)}/screen.jpg`, {
+        lastFetch = performance.now();
+        const query = new URLSearchParams({
+          quality: String(plan.quality), max_width: String(plan.profile.width),
+          max_height: String(plan.profile.height), max_bytes: String(plan.maxBytes),
+        });
+        const res = await fetch(`/bots/${encodeURIComponent(threadId)}/screen.jpg?${query}`, {
+          headers: validator ? { "If-None-Match": validator } : {},
           credentials: "same-origin",
           cache: "no-store",
           signal: abortCtrl.signal,
         });
         if (!alive) return;
         lastHttpStatus = res.status;
-        if (res.ok) {
+        if (res.status === 304 || res.status === 204) {
+          policy.received(0, performance.now() - lastFetch);
+          if (offline && hasFrame) {
+            offline = false;
+            syncDrivingUi();
+            setError("");
+          }
+        } else if (res.ok) {
           const blob = await res.blob();
           if (!alive) return;
+          policy.received(blob.size, performance.now() - lastFetch);
+          const id = res.headers.get("X-Backplane-Frame-Id") ?? "";
+          if (sourceId && id && id !== sourceId) policy.background();
+          sourceId = id;
+          validator = res.headers.get("ETag") ?? "";
           const nextUrl = URL.createObjectURL(blob);
           const prev = objectUrl;
           objectUrl = nextUrl;
           img.src = nextUrl;
-          img.hidden = false;
+          img.hidden = showingVideo;
           emptyWrap.hidden = true;
           retryBtn.hidden = true;
           const firstFrame = !hasFrame;
@@ -636,7 +697,7 @@ export function mountBrowserPane(
         }
       } while (alive && fetchAgain);
     } catch {
-      if (!alive) return;
+      if (!alive || abortCtrl?.signal.aborted) return;
       offline = true;
       syncDrivingUi();
       if (!hasFrame) {
@@ -652,6 +713,7 @@ export function mountBrowserPane(
       abortCtrl = null;
       fetching = false;
       navBar.removeAttribute("aria-busy");
+      if (!offline) scheduleFrame();
     }
   }
 
@@ -698,7 +760,8 @@ export function mountBrowserPane(
         if (f.n === lastShotN) return;
         lastShotN = f.n;
       }
-      void loadFrame();
+      policy.background();
+      scheduleFrame();
       return;
     }
     if (f.t === "info" && f.info && typeof f.info === "object") {
@@ -730,14 +793,16 @@ export function mountBrowserPane(
       // Reconnected to hub: refresh current frame without requiring manual reload.
       lastShotN = -1;
       watchBrowser();
-      void loadFrame();
+      remote.stop(source);
+      remote.failed = false;
+      scheduleFrame();
     }
   });
 
   const onVisible = (): void => {
-    if (!document.hidden && alive) {
-      void loadFrame();
-    }
+    if (document.hidden && policy.limits.pause) abortCtrl?.abort();
+    if (!document.hidden) remote.failed = false;
+    scheduleFrame();
   };
   document.addEventListener("visibilitychange", onVisible);
 
@@ -771,11 +836,13 @@ export function mountBrowserPane(
 
   syncDrivingUi();
   watchBrowser();
-  void loadFrame();
+  scheduleFrame();
 
   return {
     destroy() {
       alive = false;
+      clearTimeout(frameTimer);
+      remote.stop(source);
       navBar.remove();
       header?.classList.remove("bp-browser-header");
       document.removeEventListener("pointerdown", dismiss);

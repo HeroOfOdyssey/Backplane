@@ -12,7 +12,7 @@
 # flag takes a pairing link from the environment, and an archive must not.
 # Two things run `upload` by themselves when main's iOS sources change: .github/workflows/testflight.yml on the Mac's own runner (IOS_ARCHIVE_LOCAL=1:
 # this machine is the Mac, nothing goes over ssh), and scripts/ios-testflight-auto.sh from the machine that builds main. They cannot upload the same
-# thing twice: the Mac remembers what it uploaded last (the git trees of mobile/ios and i18n, and the version; ~/bp-gpui-ios/last-upload), and an
+# thing twice: the Mac remembers what it uploaded last (the git trees of mobile/ios and i18n, the playback helper blob, and the version; ~/bp-gpui-ios/last-upload), and an
 # upload of exactly that again says "already uploaded" with the build it went out as, and exits 0. IOS_ARCHIVE_FORCE=1 uploads anyway.
 # After an upload the archive's dSYMs are kept on the Mac (~/bp-gpui-ios/dsyms/Backplane-<version>-<build>.dSYMs.zip, the newest 20; the line
 # "dsyms PATH" says where), for symbolicating a crash log by hand; App Store Connect gets the symbols with the upload itself (mobile/ios/build.sh).
@@ -124,6 +124,16 @@ if [ "$MODE" != builds ]; then
   fi
 fi
 
+# The simulator and release builds stage only mobile/ios. Keep its bundled copy in sync with the shared helper.
+PLAYBACK=web/src/stream-playback.js
+BUNDLED_PLAYBACK=mobile/ios/Resources/stream-playback.js
+if [ "$MODE" != builds ] && { [ -e "$PLAYBACK" ] || [ -e "$BUNDLED_PLAYBACK" ]; }; then
+  cmp -s "$PLAYBACK" "$BUNDLED_PLAYBACK" || {
+    echo "ios-archive: update the bundled helper with cp $PLAYBACK $BUNDLED_PLAYBACK" >&2
+    exit 1
+  }
+fi
+
 # on_mac CMD: run a command line on the Mac (its stdin is ours). mac_dir: where the Mac's copy of mobile/ios is, as rsync names it.
 if [ "${IOS_ARCHIVE_LOCAL:-0}" = 1 ]; then
   [ "$(uname -s)" = Darwin ] || { echo "ios-archive: IOS_ARCHIVE_LOCAL=1 is for the Mac itself (this is $(uname -s))" >&2; exit 1; }
@@ -159,12 +169,16 @@ if [ "$MODE" = builds ]; then
   exit $?
 fi
 
-# What is being uploaded, for the Mac's "already uploaded" check: the committed trees of the app's sources and the version. A tree with
-# uncommitted changes there has no name, so it is never taken for an earlier upload.
+# A working-tree change to any source invalidates the upload stamp.
 KEY=-
-if [ "$MODE" = upload ] && git -C "$ROOT" diff --quiet HEAD -- mobile/ios i18n 2>/dev/null && [ -z "$(git -C "$ROOT" status --porcelain -- mobile/ios i18n 2>/dev/null)" ]; then
-  t1=$(git -C "$ROOT" rev-parse -q --verify HEAD:mobile/ios 2>/dev/null || true); t2=$(git -C "$ROOT" rev-parse -q --verify HEAD:i18n 2>/dev/null || true)
-  [ -z "$t1" ] || [ -z "$t2" ] || KEY=$t1.$t2.$VER
+if [ "$MODE" = upload ] && git -C "$ROOT" diff --quiet HEAD -- mobile/ios i18n "$PLAYBACK" 2>/dev/null &&
+  [ -z "$(git -C "$ROOT" status --porcelain -- mobile/ios i18n "$PLAYBACK" 2>/dev/null)" ]; then
+  t1=$(git -C "$ROOT" rev-parse -q --verify HEAD:mobile/ios 2>/dev/null || true)
+  t2=$(git -C "$ROOT" rev-parse -q --verify HEAD:i18n 2>/dev/null || true)
+  playback_blob=$(git -C "$ROOT" rev-parse -q --verify "HEAD:$PLAYBACK" 2>/dev/null || true)
+  if [ -n "$t1" ] && [ -n "$t2" ]; then
+    if [ -n "$playback_blob" ]; then KEY=$t1.$t2.$playback_blob.$VER; else KEY=$t1.$t2.$VER; fi
+  fi
 fi
 FORCE=0; [ "${IOS_ARCHIVE_FORCE:-0}" != 1 ] || FORCE=1
 

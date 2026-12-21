@@ -4598,6 +4598,13 @@ async fn spawn_gui_session(
     argv: Vec<String>, sock_dir: PathBuf, req_sock: String, display: String, desc: String, active: String, spawn_container: u64, sweep_locks: bool,
     caps: Vec<String>, launch: Option<super::geomguard::LaunchPermit>,
 ) {
+    let _stream_guard = match super::open::guard_native_launch(&pro) {
+        Ok(guard) => guard,
+        Err(why) => {
+            let _ = me.send(Msg::StartFailed { pro, gen, why });
+            return;
+        }
+    };
     // where a cold start's time goes: one line per phase (hub log), for the perf e2e and the person's own log
     let t0 = std::time::Instant::now();
     let phase = { let (me, pro) = (me.clone(), pro.clone()); move |what: &str| {

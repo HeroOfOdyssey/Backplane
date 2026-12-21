@@ -8,6 +8,19 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PlotPartsTest {
+    @Test fun smallestVisiblePieceWins() {
+        fun dot(layer: Int, r: Float) = PlotChunk(layer, 0, 1f).apply {
+            caps = floatArrayOf(0f, 0f, 0f, 0f, r)
+            pieces.add(PlotChunk.Piece(7, 0 until 1, 0 until 0, floatArrayOf(-r, -r, r, r)))
+        }
+        val chunks = listOf(dot(0, 200f), dot(1, 50f), dot(2, 50f))
+        val q = floatArrayOf(0f, 0f)
+        assertEquals(1 to 7, plotPick(chunks, q, 0f, null) { true })
+        assertEquals(0 to 7, plotPick(chunks, q, 0f, null) { it == 0 })
+        assertEquals(2 to 7, plotPick(chunks, q, 0f, intArrayOf(2)) { true })
+        assertEquals(null, plotPick(chunks, floatArrayOf(190f, 190f), 0f, null) { true })
+    }
+
     // one triangle (0,0,0) (1,0,0) (0,1,0), colour 5, as the hub writes a mesh
     private val tri = byteArrayOf(5, 0, 0, 0, 2, 0, 0, 1, 2, 0)
     private fun at(vararg m: FloatArray): ByteArray {

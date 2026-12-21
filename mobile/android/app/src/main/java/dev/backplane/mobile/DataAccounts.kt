@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -45,6 +46,8 @@ private fun tone(t: String): Color = when (t) { "ok" -> dok; "bad" -> dcs.error;
 
 @Composable
 internal fun AccountsScreen(back: () -> Unit, open: (String) -> Unit) {
+    var expandProviders by remember { mutableStateOf(false) }
+    var changingProvider by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf<JSONObject?>(null) }
     var failure by remember { mutableStateOf("") }
     var adding by remember { mutableStateOf<JSONObject?>(null) }
@@ -58,6 +61,34 @@ internal fun AccountsScreen(back: () -> Unit, open: (String) -> Unit) {
             val p = page
             if (p == null) DMono(if (failure.isEmpty()) Msg.android_rescue_asking else Tr.t(failure), if (failure.isEmpty()) dfaint else dcs.error, 12)
             else if (p.has("people")) {
+                val switches = p.optJSONArray("providerSwitches").objects()
+                if (switches.isNotEmpty()) {
+                    TextButton(onClick = { expandProviders = !expandProviders }) {
+                        Text(Tr.t("Providers on this hub"))
+                        Text(if (expandProviders) "  ▾" else "  ▸")
+                    }
+                    if (expandProviders) switches.forEach { provider ->
+                        val id = provider.getString("id")
+                        val locked = provider.optBoolean("locked")
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(provider.getString("title"))
+                                if (locked) DMono(Tr.t("Disabled by administrator"), dfaint, 12)
+                            }
+                            Switch(checked = provider.getBoolean("enabled"), enabled = !locked && !changingProvider,
+                                modifier = Modifier.testTag("accounts.provider.$id"), onCheckedChange = { enabled ->
+                                    scope.launch {
+                                        changingProvider = true
+                                        try {
+                                            DataClient.call("account.act", JSONObject().put("action", "setProviderEnabled").put("provider", id).put("enabled", enabled))
+                                            load()
+                                        } catch (e: Exception) { failure = e.message ?: "" }
+                                        finally { changingProvider = false }
+                                    }
+                                })
+                        }
+                    }
+                }
                 // the accounts by person (host settings/accounts_people.rs): one card per email, each login with a bar a limit window
                 p.optJSONArray("people").objects().forEach { e -> PersonCard(e, open) }
                 val providers = p.optJSONArray("providers").objects()

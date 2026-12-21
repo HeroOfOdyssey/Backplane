@@ -684,14 +684,14 @@ fn kicad_mode_switcher(cx: &mut Context<Backplane>, light: bool, editing: bool, 
         .when(!editing, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))))
         .tooltip(crate::keys::tip(&trs("Edit in the real KiCad, here in the pane"), "", light))
         .child(trs(k_lbl))
-        .when(!editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.kicad_edit(cx); })));
+        .when(!editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.editor_edit(crate::viewers::stream_controls::StreamApp::KiCad, window, cx); })));
     seg_track(light, editing).id("kicad-mode-switch")
         .child(view_el)
         .child(kicad_el)
         .into_any_element()
 }
 
-fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool, editing: bool) -> AnyElement {
+fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool, editing: bool, has_stream_menu: bool) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let viewer = &thread["viewer"];
     let mut row = div().flex().flex_shrink_0().items_center().gap_1().max_w_full();
@@ -779,7 +779,7 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
         row = row.child(kicad_mode_switcher(cx, light, editing, pending));
     }
     // a window that cannot hold it (the hub on another machine, another machine's thread): KiCad opens there, and the button says on whose screen
-    if offer == KicadOffer::There {
+    if offer == KicadOffer::There && !has_stream_menu {
         if has_leading { row = row.child(toolbar_divider(light).mx(px(2.))); }
         has_leading = true;
         row = row.child(btn(cx, light, "kicad-open".into(), kicad_open_label(target.map(|t| t.addr.as_str()), thread["mark"]["name"].as_str()), false, kicad_open(viewer)));
@@ -1668,7 +1668,7 @@ pub(super) fn solidcraft_full_tool(cx: &Context<Backplane>, full: bool) -> Tool 
 }
 
 /// The panel (None while nothing is open). 520 px wide, between the thread and the rail.
-pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::ParseCache, light: bool, files_ui: &super::filesui::FilesUi, images: &super::images::Images, target: Option<&super::attach::Target>, thread: &Value, plot: &super::plot::Store, pv: &mut super::plotview::PlotView, split_pv: Option<[&mut super::plotview::PlotView; 2]>, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, editor: Option<&Entity<crate::viewers::kicad_pane::KicadPane>>, solidcraft: Option<&Entity<crate::viewers::solidcraft_pane::SolidCraftPane>>, update: Option<AnyElement>, review_panel: Option<AnyElement>, checks: &super::mgmt_checks::State, tile_menu: &super::tile_menu::State) -> AnyElement {
+pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::ParseCache, light: bool, files_ui: &super::filesui::FilesUi, images: &super::images::Images, target: Option<&super::attach::Target>, thread: &Value, plot: &super::plot::Store, pv: &mut super::plotview::PlotView, split_pv: Option<[&mut super::plotview::PlotView; 2]>, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, editor: Option<&Entity<crate::viewers::kicad_pane::KicadPane>>, solidcraft: Option<&Entity<crate::viewers::solidcraft_pane::SolidCraftPane>>, editor_stream: Option<&Entity<crate::viewers::editor_stream::EditorStream>>, editor_menu: Option<AnyElement>, update: Option<AnyElement>, review_panel: Option<AnyElement>, checks: &super::mgmt_checks::State, tile_menu: &super::tile_menu::State) -> AnyElement {
     let shared_scroll = review_panel.is_some();
     // KiCad itself in the pane (its Board, Schematic or 3D): its frames switch at once, and it stays until the hub moves the pane (kicad_pane.rs)
     let local = editor.is_some() && editor_local(thread);
@@ -1687,19 +1687,46 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::Parse
     let editing = editor.is_some() && editor_page(open, viewer, diff_on);
     let page_key = if !early && diff_on { "diff" } else if !early && open == "board" && viewer["gerbers"] == true { "gerbers" } else { open };
     let migrated = matches!(page_key, "board" | "schematic" | "gerbers" | "split" | "diff" | "review" | "files" | "browser" | "mech" | "3d");
+    let has_stream_menu = editor_menu.is_some();
+    let menu = std::cell::RefCell::new(editor_menu);
     let acts = |cx: &mut Context<Backplane>| {
-        let controls = pane_actions(cx, light, thread, target, diff_on, editing);
+        let controls = pane_actions(cx, light, thread, target, diff_on, editing, has_stream_menu);
+        let controls = div().flex().items_center().children(menu.borrow_mut().take()).child(controls).into_any_element();
         if editing || early || migrated { controls }
         else { super::tile_menu::corner(cx, light, thread, tile_menu, controls) }
     };
     let header = |cx: &mut Context<Backplane>| {
-        let h = make_header(cx, light, thread, target, page_key, diff_on);
+        let mut h = make_header(cx, light, thread, target, page_key, diff_on);
+        if has_stream_menu {
+            h.controls.tools.retain(|tool| tool.id != "kicad-open" && (editor_stream.is_none() || tool.id != "kicad-edit"));
+            if let Some(element) = menu.borrow_mut().take() {
+                h.controls.tools.push(content("editor-mode", trs("Editor"), element));
+            }
+        }
         let leaf = &viewer["layout"]["root"];
         if leaf["type"] == "tile" && (leaf["kind"] == page_key || (page_key == "gerbers" && leaf["overlay"]["kind"] == "gerbers")) {
             super::tile_menu::decorate(cx, light, thread, leaf, editing, tile_menu, h)
         } else { h }
     };
-    let body: AnyElement = if editing {
+    let body: AnyElement = if let Some(stream) = editor_stream {
+        let h = header(cx);
+        let back = div().id("editor-stream-viewer").cursor_pointer().px_2()
+            .child(trs("Viewer"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.data["thread"]["viewer"]["open"] == "mech" { set_mech_native(this, true); }
+                this.editor_stream_close(window, cx);
+            }));
+        let mut controls = h.controls;
+        controls.tools.retain(|tool| !matches!(tool.id.as_str(), "rail-gerbers" | "rail-simulation"));
+        controls.tools.insert(0, content("editor-stream-viewer", trs("Viewer"), back));
+        let header = if open == "mech" {
+            mech_header(cx, light, viewer, pv, Header { identity: h.identity, controls }, vec![])
+        } else {
+            let picker = crate::viewers::boards::picker(cx, light, viewer, &pv.boards);
+            div().child(pane_header(light, h.identity, vec![], controls)).children(picker).into_any_element()
+        };
+        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().child(stream.clone())).into_any_element()
+    } else if editing {
         // the real KiCad, its rail page's editor over the pane (viewers/kicad_pane.rs); the pane's controls in its own row above it, never over KiCad's toolbar
         let pressed_open = editor_press(viewer);
         let e = editor.unwrap().clone();

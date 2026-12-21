@@ -12,8 +12,12 @@ SSH=${MAC_SSH:-$ROOT/build/gpui/mac-ssh}; [ -x "$SSH" ] || SSH=$(dirname "$(git 
 HOST=hs-mac-mini; DEST=${MAC_DEST:-bp-gpui-desktop}; FEAT=${GPUI_FEATURES-cef}
 COLD=0; CHECK=0; [ "${1:-}" = cold ] && { COLD=1; shift; }; [ "${1:-}" = check ] && { CHECK=1; shift; }
 export RSYNC_RSH="$SSH"
-$SSH $HOST "mkdir -p ~/$DEST/src/i18n ~/$DEST/src/native/host/src/term ~/$DEST/src/assets/web ~/$DEST/src/scripts ~/$DEST/dist ~/$DEST/logs"
+$SSH $HOST "mkdir -p ~/$DEST/src/i18n ~/$DEST/src/native/host/src/term ~/$DEST/src/native/host/crates ~/$DEST/src/assets/web ~/$DEST/src/scripts ~/$DEST/dist ~/$DEST/logs"
 rsync -a --delete --exclude target --exclude '*.rs.bk' "$ROOT/native/gpui/" $HOST:$DEST/src/native/gpui/
+# Cargo resolves both adjacent path dependencies even when profiling is disabled.
+for crate in media host/crates/bp-prof; do
+  rsync -a --delete --exclude target "$ROOT/native/$crate/" "$HOST:$DEST/src/native/$crate/"
+done
 # every file outside native/gpui the client's build reads (its #[path] modules and include_str!/include_bytes!, followed): derived from the
 # sources each time (scripts/gpui-outside-files.py), so a fresh copy builds (Nov 20: native/winres.rs and three hub files were missing)
 OUTSIDE=$(python3 -I "$ROOT/scripts/gpui-outside-files.py" "$ROOT")

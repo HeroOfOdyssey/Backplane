@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'mobile/ios/**'
+      - 'web/src/stream-playback.js'
       - 'i18n/**'
       - 'scripts/ios-archive.sh'
       - 'scripts/mobile/asc_builds.py'

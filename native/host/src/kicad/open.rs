@@ -19,8 +19,33 @@ pub fn program(cli: &str, tool: &str) -> Option<PathBuf> {
     let dir = Path::new(cli).parent()?;
     [tool.to_string(), format!("{tool}.exe")].into_iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
+/// A streamed project may have several document windows but cannot start a competing native instance.
+fn stream_gate(pro: &str) -> Arc<tokio::sync::RwLock<()>> {
+    use std::sync::{Mutex, OnceLock, Weak};
+    type Gates = Mutex<std::collections::HashMap<String, Weak<tokio::sync::RwLock<()>>>>;
+    static GATES: OnceLock<Gates> = OnceLock::new();
+    let project = super::canonical::same_file(pro);
+    let mut gates = GATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    gates.retain(|_, value| value.strong_count() > 0);
+    gates.get(&project).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        gates.insert(project, Arc::downgrade(&gate));
+        gate
+    })
+}
+
+pub(crate) fn try_stream(pro: &str) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    stream_gate(pro).try_read_owned().ok()
+}
+
+pub(crate) fn guard_native_launch(pro: &str) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, String> {
+    stream_gate(pro).try_write_owned().map_err(|_| "This KiCad project already has an editor open or starting on the hub".to_string())
+}
+
 /// Start `tool` on `file`, detached: its own group, no pipes, the hub's working folder never held. Waited for off the hub's threads, so no zombie stays.
 pub fn launch(bin: &Path, file: &str) -> Result<(), String> {
+    let pro = super::ipc::pro_of(&super::canonical::route(file));
+    let _stream_guard = guard_native_launch(&pro)?;
     let mut _permit = super::geomguard::begin_launch();
     super::geomguard::fence_deferred(&mut _permit);
     let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, bin);
@@ -29,7 +54,7 @@ pub fn launch(bin: &Path, file: &str) -> Result<(), String> {
     let mut child = c.spawn().map_err(|e| format!("could not start {}: {e}", bin.display()))?;
     drop(_permit);
     crate::plat::proc::adopt(child.id(), false);
-    note_detached(&super::ipc::pro_of(&super::canonical::route(file)), child.id(), file);
+    note_detached(&pro, child.id(), file);
     std::thread::spawn(move || { let _ = child.wait(); });
     Ok(())
 }

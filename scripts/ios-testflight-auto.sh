@@ -7,7 +7,7 @@
 #   scripts/ios-testflight-auto.sh now       upload the tip of main now, changed or not, without the quiet wait (still one at a time)
 #   scripts/ios-testflight-auto.sh seed      take the tip of main as uploaded, without uploading (a first start does this by itself: it has nothing to compare with)
 #   scripts/ios-testflight-auto.sh status    running or not, main's tip, the commit uploaded last and its build, a tip that failed
-# What counts as a change: a difference under TESTFLIGHT_PATHS (default "mobile/ios i18n") between the commit uploaded last and main's tip. A tip that
+# What counts as a change: a difference under TESTFLIGHT_PATHS (default "mobile/ios i18n web/src/stream-playback.js") between the commit uploaded last and main's tip. A tip that
 # changes nothing there moves nothing: the comparison stays against the commit that was uploaded.
 # One upload per burst of merges: main must stand still for TESTFLIGHT_QUIET s (default 600) before its tip is taken, but never longer than
 # TESTFLIGHT_MAX_WAIT s (3600) after the change was first seen; merges that land while an upload runs are taken together by the next round. Only one
@@ -24,7 +24,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_
 if [ -n "${BACKPLANE_AGENT_OWNER:-}" ]; then exec env -u BACKPLANE_AGENT_OWNER "$0" "$@"; fi   # the hub reaps marked processes (see main-build.sh)
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(git -C "$HERE" worktree list --porcelain | awk 'NR==1{print substr($0,10)}')
 BR=${MAIN_BRANCH:-main}; RM=${MAIN_REMOTE:-origin}; DEV=${GPUI_DEV_DIR:-$HOME/.backplane-gpui-dev}; WT=${TESTFLIGHT_WT:-$REPO/.backplane/worktrees/testflight}
-PATHS=${TESTFLIGHT_PATHS:-mobile/ios i18n}; QUIET=${TESTFLIGHT_QUIET:-600}; MAXW=${TESTFLIGHT_MAX_WAIT:-3600}; PWAIT=${TESTFLIGHT_PROCESS_WAIT:-1800}
+PATHS=${TESTFLIGHT_PATHS:-mobile/ios i18n web/src/stream-playback.js}; QUIET=${TESTFLIGHT_QUIET:-600}; MAXW=${TESTFLIGHT_MAX_WAIT:-3600}; PWAIT=${TESTFLIGHT_PROCESS_WAIT:-1800}
 UP=$DEV/.testflight-uploaded; BAD=$DEV/.testflight-bad; LAST=$DEV/testflight-last.json; LOG=$DEV/testflight.log; LOCK=$DEV/.testflight.lock
 MODE=${1:-run}
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }

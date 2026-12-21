@@ -827,6 +827,8 @@ class TouchCameraController(
 
 class PlotRenderer : GLSurfaceView.Renderer {
     @Volatile var scale = 0.01f
+    @Volatile var moving2D = false
+    private var movingFrame = false
     @Volatile var offX = 0f
     @Volatile var offY = 0f
     @Volatile var fade = 1f
@@ -837,7 +839,7 @@ class PlotRenderer : GLSurfaceView.Renderer {
     @Volatile var look = IntArray(0)
     // the layers the user turned off, a bit each
     @Volatile var off = 0
-    private fun shown(layer: Int) = layer !in 0..31 || (off shr layer) and 1 == 0
+    fun shown(layer: Int) = layer !in 0..31 || (off shr layer) and 1 == 0
     // the layer focus: layers drawn at a quarter, a bit
     // each, and the active one, drawn after the rest (255 none)
     @Volatile var dim = 0
@@ -1095,7 +1097,8 @@ class PlotRenderer : GLSurfaceView.Renderer {
 
     // one layer's coverage (fills by stencil, then capsules), laid over the scene
     private fun layer(color: FloatArray, capBuf: Int, caps: List<Pair<IntRange, Float>>, triBuf: Int, tris: List<Pair<IntRange, Float>>) {
-        val useMsaa2D = !three && msCov >= 2
+        if (caps.all { it.first.isEmpty() } && tris.all { it.first.isEmpty() }) return
+        val useMsaa2D = !three && !movingFrame && msCov >= 2
         glBindFramebuffer(GL_FRAMEBUFFER, if (useMsaa2D) fbo[3] else fbo[1])
         glClearColor(0f, 0f, 0f, 0f)
         glClearStencil(0)
@@ -1270,6 +1273,7 @@ class PlotRenderer : GLSurfaceView.Renderer {
         timed(t0)
     }
     private fun draw() {
+        movingFrame = moving2D // one quality level for all layers in this frame
         glBindVertexArray(vao[0])
         glViewport(0, 0, w, h)
         glDisable(GL_CULL_FACE)
@@ -1413,7 +1417,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
     var tap = 14f
     var fadeMs = 220f
     var chunks: List<PlotChunk> = emptyList()
-    var onPick: (String) -> Unit = {}
+    var onPick: (Pair<Int, Int>?) -> Unit = {}
     // a schematic's sheet symbols (micrometres: x0 y0 x1 y1) and what a tap on one opens
     var sheetHits: List<Pair<String, FloatArray>> = emptyList()
     var onSheet: (String) -> Unit = {}
@@ -1480,6 +1484,8 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
     }
     override fun onDetachedFromWindow() {
         cancelPendingPick()
+        removeCallbacks(settle2D)
+        renderer.moving2D = false
         savePose(); Choreographer.getInstance().removeFrameCallback(frame); ticking = false
         super.onDetachedFromWindow()
     }
@@ -1820,7 +1826,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
 
     // what lies under a point, for to pick from (View.pick)
     fun pick(px: Float, py: Float) {
-        val (q, face) = board(px, py) ?: run { onPick("[]"); return }
+        val (q, face) = board(px, py) ?: run { onPick(null); return }
         // a sheet symbol opens that sheet (the smallest when they nest)
         if (!three) {
             val hit = sheetHits.filter { (_, b) -> q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3] }
@@ -1830,23 +1836,24 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
         // the finger's reach, in micrometres
         val tol = if (three) tap * density * renderer.orbit.unit(height)
         else tap * density / renderer.scale
-        val out = StringBuilder("[")
-        for ((ci, c) in chunks.withIndex()) {
-            if (face != null && face.isNotEmpty() && c.layer !in face) continue
-            for (p in c.pieces) {
-                val b = p.box
-                if (q[0] < b[0] - tol || q[0] > b[2] + tol || q[1] < b[1] - tol || q[1] > b[3] + tol) continue
-                if (c.distance(p, q[0], q[1]) > tol) continue
-                val area = min(max(b[2] - b[0], 1f) * max(b[3] - b[1], 1f) / 100f, 4e9f)
-                if (out.length > 1) out.append(',')
-                out.append("{\"c\":").append(ci).append(",\"p\":").append(p.info).append(",\"a\":").append(area.toLong()).append(",\"l\":").append(c.layer).append('}')
-            }
-        }
-        onPick(out.append(']').toString())
+        onPick(plotPick(chunks, q, tol, face, renderer::shown))
+    }
+
+    // Resolve multisampled coverage again once motion has stopped, even
+    // during a pause with fingers down. Keep requestRender on demand.
+    private val settle2D = Runnable {
+        renderer.moving2D = false
+        requestRender()
+    }
+    private fun moving2D() {
+        renderer.moving2D = true
+        removeCallbacks(settle2D)
+        postDelayed(settle2D, 100L)
     }
 
     private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
+            if (!three) moving2D()
             zoom(d.scaleFactor, d.focusX, d.focusY)
             requestRender()
             return true
@@ -1866,6 +1873,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
                 val o = renderer.orbit.copy()
                 renderer.orbit = if (b.pointerCount >= 2) o.pan(-dx, -dy, o.unit(height)) else o.spin(-dx / density, -dy / density, 0.008f)
             } else {
+                moving2D()
                 renderer.offX -= dx
                 renderer.offY -= dy
             }
@@ -2013,6 +2021,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
                 orbitVelY = 0f
             }
             if (android.animation.ValueAnimator.areAnimatorsEnabled() && hypot(flingX, flingY) > 8f) {
+                moving2D()
                 renderer.offX += flingX * dt
                 renderer.offY += flingY * dt
                 val k = exp(-5.5f * dt)

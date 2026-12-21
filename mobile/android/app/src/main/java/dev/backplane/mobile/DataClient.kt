@@ -2201,13 +2201,33 @@ object DataClient {
     }.getOrElse { Saved.Failed(it.message ?: "save failed") }
     suspend fun fileBytes(tid: String, path: String): ByteArray? = withContext(Dispatchers.IO) { httpGet("/files/get", "thread=" + android.net.Uri.encode(tid) + "&path=" + android.net.Uri.encode(path)) }
     private val screens by lazy { http.newBuilder().callTimeout(6, TimeUnit.SECONDS).build() }
-    suspend fun screenBytes(tid: String): ByteArray? {
+    internal data class BrowserScreen(val bytes: ByteArray?, val etag: String?, val source: String?)
+
+    internal suspend fun browserScreen(tid: String, plan: BrowserFramePlan, etag: String?): BrowserScreen? {
         val l = link ?: return null
-        val u = Pairing.http(l, "/bots/" + android.net.Uri.encode(tid) + "/screen.jpg", "", token = false) ?: return null
+        val maxBytes = (plan.kbps * plan.intervalMs / 8).coerceIn(4096, 8388608)
+        val query = "quality=${plan.quality}&max_width=${plan.width}&max_height=${plan.height}&max_bytes=$maxBytes"
+        val u = Pairing.http(l, "/bots/" + android.net.Uri.encode(tid) + "/screen.jpg", query, token = false) ?: return null
         val token = Pairing.token(l) ?: return null
-        val request = Request.Builder().url(u).header("Authorization", "Bearer $token").build()
+        val request = Request.Builder().url(u).header("Authorization", "Bearer $token").apply {
+            etag?.let { header("If-None-Match", it) }
+        }.build()
         return withContext(Dispatchers.IO) {
-            runCatching { screens.newCall(request).execute().use { if (it.isSuccessful) it.body?.bytes() else null } }.getOrNull()
+            runCatching {
+                screens.newCall(request).execute().use { response ->
+                    val tag = response.header("ETag")
+                    val source = response.header("X-Backplane-Frame-Id")
+                    when (response.code) {
+                        304 -> BrowserScreen(null, tag ?: etag, source)
+                        204 -> BrowserScreen(null, null, source)
+                        200 -> {
+                            val input = response.body?.source() ?: return@use null
+                            if (input.request(8388609L)) null else BrowserScreen(input.readByteArray(), tag, source)
+                        }
+                        else -> null
+                    }
+                }
+            }.getOrNull()
         }
     }
 

@@ -30,6 +30,29 @@ use std::{
     time::Duration,
 };
 
+/// Serializes canonical mirror writes with streamed SolidCraft sessions on the owning hub.
+fn stream_edit_gate(root: &Path) -> Arc<tokio::sync::RwLock<()>> {
+    type Guards = Mutex<BTreeMap<PathBuf, std::sync::Weak<tokio::sync::RwLock<()>>>>;
+    static GUARDS: OnceLock<Guards> = OnceLock::new();
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut guards = GUARDS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    guards.retain(|_, value| value.strong_count() > 0);
+    let guard = guards.get(&key).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        guards.insert(key, Arc::downgrade(&lock));
+        lock
+    });
+    guard
+}
+
+pub(crate) fn try_stream_edit(root: &Path) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    stream_edit_gate(root).try_write_owned().ok()
+}
+
+pub(crate) fn while_not_streaming(root: &Path) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    stream_edit_gate(root).try_read_owned().ok()
+}
+
 pub const MAX_CAD_FILE: u64 = 64 << 20;
 const MAX_MANIFEST_FILES: usize = 1024;
 const MAX_CONCURRENT_BLOBS: usize = 6;
@@ -322,6 +345,12 @@ pub async fn serve(hub: &Arc<Hub>, link: &str, m: &str, p: &Value) -> Value {
             }
         }
         "solidcraft.push" => {
+            let _stream_edit = if p["copyLabel"].as_str().unwrap_or("").trim().is_empty() {
+                let Some(guard) = while_not_streaming(&root) else {
+                    return json!({"t":"reply","ok":false,"error":"The SolidCraft project is being edited on the hub"});
+                };
+                Some(guard)
+            } else { None };
             let cad_guard = match crate::agents::solidcad::get() {
                 Some(cad) => cad.lock_external(&root).await,
                 None => None,

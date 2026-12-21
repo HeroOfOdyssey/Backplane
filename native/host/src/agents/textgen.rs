@@ -145,6 +145,7 @@ impl Agents {
     /// `shot`, with why it gave nothing: the CLI's own error result ("You've hit your weekly limit · resets 3am"), a timeout, or no answer.
     pub async fn shot_r(&self, provider: &str, model: &str, system: &str, input: &str, via: &Launch) -> Result<String, String> {
         if provider != "claude" && provider != "codex" { return Err(format!("{provider} one-shots are not wired")) }
+        if super::proc::provider_disabled(provider) { return Err(format!("{provider} is disabled on this hub")) }
         let prog = match &via.program { Some(p) => p.clone(), None => self.cli.resolve(provider)? };
         let mut a = via.args.clone(); a.extend(args(provider, model, system));
         let mut keep = vec![];

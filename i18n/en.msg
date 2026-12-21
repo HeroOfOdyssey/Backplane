@@ -6805,3 +6805,31 @@ sandbox.not.enforced = Not enforced
 
 ios.island.overdue = Update overdue
 ios.island.outdated = Stale
+
+native.stream.quality = Stream quality
+native.stream.automatic = Automatic
+native.stream.datasaver = Data saver
+native.stream.balanced = Balanced
+native.stream.responsive = Responsive
+native.stream.highquality = High quality
+native.stream.custom = Custom
+native.stream.override = Use separate settings for this app
+native.stream.adaptivefps = Adaptive frame rate
+native.stream.pausehidden = Pause when hidden
+native.stream.sharpenidle = Sharpen when idle
+native.stream.maxbitrate = Max bitrate (kbps)
+native.stream.maxwidth = Max width (px)
+native.stream.maxheight = Max height (px)
+native.stream.maxfps = Max frame rate
+native.stream.imagequality = Image quality (%)
+native.stream.idlecheck = Idle check (ms)
+native.stream.modenative = On this computer
+native.stream.modestream = Stream from hub
+native.stream.turnserver = TURN server
+native.stream.turnusername = TURN username
+native.stream.turnpassword = TURN password
+native.stream.rightclick = Right click
+native.stream.input = Send keys
+
+gpui.acct.hub.providers = Providers on this hub
+gpui.acct.hub.locked = Disabled by administrator

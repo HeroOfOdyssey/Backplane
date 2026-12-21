@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock}};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+pub(crate) mod frame_jpeg;
+
 pub const MAX_RUNS: usize = 256;
 pub const MAX_WAITERS: usize = 16;
 pub const KEEP_RUNS: usize = 20;
@@ -639,7 +641,7 @@ fn media_err(status: &'static str, msg: &str) -> HttpReply {
 /// bot, run and file names are plain (no / or ..). None: not this route. The hub already checked the pairing token.
 pub async fn tasks_http(hub: &Arc<Hub>, req: &Req) -> Option<HttpReply> {
     let route = req.route(); let rest = route.strip_prefix("/bots/")?;
-    if let Some(owner) = rest.strip_suffix("/screen.jpg") { return Some(screen(hub, owner).await) }
+    if let Some(owner) = rest.strip_suffix("/screen.jpg") { return Some(screen(hub, owner, req).await) }
     let bot = rest.strip_suffix("/tasks/shot")?;
     let nf = || Some(media_err("404 Not Found", "no such picture"));
     let (run, f) = (crate::files::fm::from_uri(&req.param("run")), crate::files::fm::from_uri(&req.param("f")));
@@ -662,10 +664,137 @@ async fn screen_bytes(hub: &Arc<Hub>, owner: &str) -> Option<Vec<u8>> {
     tokio::task::spawn_blocking(move || { let m = std::fs::metadata(&path).ok()?; if m.len() > 8 << 20 { return None } std::fs::read(&path).ok() }).await.ok().flatten()
 }
 
+/// Called by the media worker on the owning hub. The signed relay supplies the peer link.
+/// Renew the helper lease even for unchanged frames, but only decode a new source image.
+pub(crate) async fn video_frame(
+    hub: &Arc<Hub>,
+    owner: &str,
+    link: Option<&str>,
+    previous: Option<u64>,
+) -> Result<Option<(u64, image::RgbImage)>, String> {
+    use std::hash::{DefaultHasher, Hasher};
+    if !teach::part_ok(owner, false) {
+        return Err("Invalid browser owner".into());
+    }
+    let driver = get(hub).ok_or("Browser unavailable")?;
+    if let Some(link) = link {
+        if link.is_empty() || !hub.model().await.threads.contains_key(owner) {
+            return Err("Unknown remote browser owner".into());
+        }
+        driver.br.note_far_watcher(owner, link).await;
+    } else if !driver.known_owner(owner).await {
+        return Err("Unknown browser owner".into());
+    }
+    let Some(bytes) = screen_bytes(hub, owner).await else { return Ok(None) };
+    let mut hash = DefaultHasher::new();
+    hash.write(&bytes);
+    let revision = hash.finish();
+    if previous == Some(revision) {
+        return Ok(None);
+    }
+    let frame = frame_jpeg::decode(&bytes).ok_or("Invalid browser frame")?;
+    Ok(Some((revision, frame.into_rgb8())))
+}
+
+#[derive(Default)]
+struct FrameQuery {
+    options: Option<frame_jpeg::FrameOptions>,
+    etag: String,
+}
+
+impl FrameQuery {
+    fn new(params: &Value, etag: &str) -> Self {
+        let defaults = frame_jpeg::FrameOptions::default();
+        let options = ["quality", "max_width", "max_height", "max_bytes"]
+            .into_iter().any(|key| params[key].is_u64())
+            .then(|| frame_jpeg::FrameOptions::bounded(
+                params["quality"].as_u64().unwrap_or(defaults.quality.into()),
+                params["max_width"].as_u64().unwrap_or(defaults.max_width.into()),
+                params["max_height"].as_u64().unwrap_or(defaults.max_height.into()),
+                params["max_bytes"].as_u64().unwrap_or(defaults.max_bytes as u64),
+            ));
+        Self { options, etag: etag.to_owned() }
+    }
+
+    fn from_http(req: &Req) -> Self {
+        let params = ["quality", "max_width", "max_height", "max_bytes"].into_iter()
+            .filter_map(|key| Some((key.to_owned(), json!(req.param(key).parse::<u64>().ok()?))))
+            .collect::<serde_json::Map<_, _>>();
+        Self::new(&Value::Object(params), req.header("if-none-match"))
+    }
+
+    fn to_rpc(&self, bot: &str) -> Value {
+        let mut params = json!({"bot": bot, "if_none_match": self.etag});
+        if let Some(options) = self.options {
+            params["quality"] = json!(options.quality);
+            params["max_width"] = json!(options.max_width);
+            params["max_height"] = json!(options.max_height);
+            params["max_bytes"] = json!(options.max_bytes);
+        }
+        params
+    }
+
+    async fn prepare(&self, bytes: Vec<u8>) -> Option<ScreenFrame> {
+        let options = self.options;
+        let conditional = self.etag.clone();
+        // Bound image/hash work independently of the number of connected viewers.
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let permit = WORKERS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            use sha2::{Digest, Sha256};
+            let _permit = permit;
+            let id = format!("{:x}", Sha256::digest(&bytes));
+            let tag = match options {
+                Some(o) => format!("{id}-{}-{}-{}-{}", o.quality, o.max_width, o.max_height, o.max_bytes),
+                None => id.clone(),
+            };
+            let unchanged = conditional.split(',').map(str::trim)
+                .any(|item| item == "*" || item.trim_start_matches("W/").strip_prefix('"')
+                    .and_then(|item| item.strip_suffix('"')) == Some(tag.as_str()));
+            let payload = if unchanged {
+                FramePayload::Unchanged
+            } else if let Some(options) = options {
+                match frame_jpeg::decode(&bytes).and_then(|image| frame_jpeg::encode(image, options)) {
+                    Some(jpeg) => FramePayload::Jpeg(jpeg),
+                    None => FramePayload::OverBudget,
+                }
+            } else {
+                FramePayload::Jpeg(bytes)
+            };
+            ScreenFrame { id, tag, payload }
+        }).await.ok()
+    }
+}
+
+enum FramePayload { Jpeg(Vec<u8>), Unchanged, OverBudget }
+
+struct ScreenFrame {
+    id: String,
+    tag: String,
+    payload: FramePayload,
+}
+
+impl ScreenFrame {
+    fn reply(self) -> HttpReply {
+        let (status, body) = match self.payload {
+            FramePayload::Jpeg(body) => ("200 OK", body),
+            FramePayload::Unchanged => ("304 Not Modified", Vec::new()),
+            FramePayload::OverBudget => ("204 No Content", Vec::new()),
+        };
+        let mut extra = format!("Cache-Control: private, no-store\r\nX-Backplane-Frame-Id: {}\r\n{}", self.id, crate::files::serve::MEDIA_SECURITY_HEADERS);
+        if status != "204 No Content" {
+            extra.push_str(&format!("ETag: \"{}\"\r\n", self.tag));
+        }
+        HttpReply { status, ctype: "image/jpeg".into(), extra, body }
+    }
+}
+
 /// `/far/rpc` `browser.screen {bot}` on the owning hub: leases the screencast, records the remote watcher for 0-RTT `browser_shot` pushes,
 /// and returns the newest JPEG frame (base64) alongside the page's latest `tabs` and `drive` metadata.
-pub async fn far_screen(hub: &Arc<Hub>, link: &str, bot: &str) -> Value {
+pub async fn far_screen(hub: &Arc<Hub>, link: &str, params: &Value) -> Value {
     use base64::Engine;
+    let bot = params["bot"].as_str().unwrap_or("");
+    let query = FrameQuery::new(params, params["if_none_match"].as_str().unwrap_or(""));
     if !teach::part_ok(bot, false) || !hub.model().await.threads.contains_key(bot) {
         return json!({"t":"reply","ok":false,"error":"unknown browser owner"});
     }
@@ -676,7 +805,16 @@ pub async fn far_screen(hub: &Arc<Hub>, link: &str, bot: &str) -> Value {
     match screen_bytes(hub, bot).await {
         Some(bytes) => {
             let tabs = if tabs.is_empty() { match super::browser::get(hub) { Some(b) => b.tabs_of(bot).await.unwrap_or_default(), None => String::new() } } else { tabs };
-            json!({"t":"reply","ok":true,"result":{"jpeg": base64::engine::general_purpose::STANDARD.encode(bytes), "tabs": tabs, "drive": drive}})
+            let Some(frame) = query.prepare(bytes).await else {
+                return json!({"t":"reply","ok":false,"error":"frame unavailable"});
+            };
+            let mut result = json!({"tabs": tabs, "drive": drive, "frame_id": frame.id, "etag": frame.tag});
+            match frame.payload {
+                FramePayload::Jpeg(jpeg) => result["jpeg"] = json!(base64::engine::general_purpose::STANDARD.encode(jpeg)),
+                FramePayload::Unchanged => result["unchanged"] = json!(true),
+                FramePayload::OverBudget => result["over_budget"] = json!(true),
+            }
+            json!({"t":"reply","ok":true,"result": result})
         }
         None => json!({"t":"reply","ok":false,"error":"no screen yet","result":{"tabs": tabs, "drive": drive}}),
     }
@@ -713,14 +851,15 @@ pub fn far_download_event(hub: &Arc<Hub>, link: &str, p: &Value) -> Value {
 /// GET /bots/<id>/screen.jpg: the page's newest browser frame as the helper wrote it (`<home>/shots/<owner>.jpg`; an owner's file name keeps [A-Za-z0-9_-], the
 /// rest becomes '_'), never cached. For a far owner (`<link>~<id>`), proxies `browser.screen` from the owning machine.
 /// The Browser tab of every client shows it, a new one announced by `{"t":"shot","bot":<owner>,"n":N}`. 404 "no screen yet".
-async fn screen(hub: &Arc<Hub>, owner: &str) -> HttpReply {
+async fn screen(hub: &Arc<Hub>, owner: &str, req: &Req) -> HttpReply {
     use base64::Engine;
+    let query = FrameQuery::from_http(req);
     let owner = decode_owner(owner);
     if crate::net::far::is(&owner) {
         let link = crate::net::far::link(&owner);
         let local = crate::net::far::local(&owner);
         if link.is_empty() || !teach::part_ok(&local, false) { return media_err("404 Not Found", "no such bot") }
-        let (code, body) = match tokio::time::timeout(std::time::Duration::from_secs(4), hub.far_raw(&link, "browser.screen", &json!({"bot": local}))).await {
+        let (code, body) = match tokio::time::timeout(std::time::Duration::from_secs(4), hub.far_raw(&link, "browser.screen", &query.to_rpc(&local))).await {
             Ok(r) => r,
             Err(_) => return media_err("504 Gateway Timeout", "remote hub unreachable"),
         };
@@ -742,17 +881,34 @@ async fn screen(hub: &Arc<Hub>, owner: &str) -> HttpReply {
             }
         }
         if v["ok"] == true {
-            if let Some(b) = v["result"]["jpeg"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
-                return HttpReply { status: "200 OK", ctype: "image/jpeg".into(), extra: format!("Cache-Control: private, no-store\r\n{}", crate::files::serve::MEDIA_SECURITY_HEADERS), body: b };
+            let result = &v["result"];
+            let bytes = result["jpeg"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+            // Only copy safe, bounded identifier characters into HTTP headers from a peer.
+            let id = result["frame_id"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            let tag = result["etag"].as_str().filter(|tag| tag.len() <= 128 && tag.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+            if let (Some(id), Some(tag)) = (id, tag) {
+                let payload = if result["unchanged"] == true {
+                    Some(FramePayload::Unchanged)
+                } else if result["over_budget"] == true {
+                    Some(FramePayload::OverBudget)
+                } else {
+                    bytes.map(FramePayload::Jpeg)
+                };
+                if let Some(payload) = payload {
+                    return ScreenFrame { id: id.into(), tag: tag.into(), payload }.reply();
+                }
+            } else if let Some(bytes) = bytes {
+                // Older owning hubs send the original JPEG with no stream metadata.
+                if let Some(frame) = query.prepare(bytes).await { return frame.reply() }
             }
         }
         return media_err("404 Not Found", "no screen yet");
     }
     if !teach::part_ok(&owner, false) { return media_err("404 Not Found", "no such bot") }
-    match screen_bytes(hub, &owner).await {
-        Some(b) => HttpReply { status: "200 OK", ctype: "image/jpeg".into(), extra: format!("Cache-Control: private, no-store\r\n{}", crate::files::serve::MEDIA_SECURITY_HEADERS), body: b },
-        None => media_err("404 Not Found", "no screen yet"),
+    if let Some(bytes) = screen_bytes(hub, &owner).await {
+        if let Some(frame) = query.prepare(bytes).await { return frame.reply() }
     }
+    media_err("404 Not Found", "no screen yet")
 }
 /// The one "/bots" route this lane serves. The bots lane's own `/bots` handler replaces this one and must call `tasks_http` first.
 struct BotsHttp;

@@ -1217,3 +1217,22 @@ struct OrbitGestureEngine {
         }
     }
 }
+
+// Smallest visible piece under the finger, with paint order breaking ties.
+func plotPick(_ chunks: [PlotChunk], _ q: SIMD2<Float>, _ tol: Float, _ face: [Int]?, shown: (Int) -> Bool) -> (Int, Int)? {
+    var best: (Int, Int)?
+    var bestArea = Int.max
+    for (ci, c) in chunks.enumerated() {
+        guard shown(c.layer) else { continue }
+        if let face, !face.isEmpty, !face.contains(c.layer) { continue }
+        for piece in c.pieces {
+            let b = piece.box
+            guard q.x >= b.x - tol, q.x <= b.z + tol, q.y >= b.y - tol, q.y <= b.w + tol else { continue }
+            let area = Int(min(max(b.z - b.x, 1) * max(b.w - b.y, 1) / 100, 4e9))
+            guard area < bestArea, c.distance(piece, q.x, q.y) <= tol else { continue }
+            bestArea = area
+            best = (ci, piece.info)
+        }
+    }
+    return best
+}

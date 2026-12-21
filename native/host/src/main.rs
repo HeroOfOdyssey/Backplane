@@ -5,6 +5,7 @@
 mod retained;
 #[macro_use] mod devprof_macros; #[cfg(feature = "dev-profile")] mod devprof; #[cfg(test)] mod devprof_gate_tests;
 mod agents; mod memscope; mod scopeprobe; mod api; mod enterprise; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; use bp_plat::copy; mod delta; mod files; mod guard; mod hub; use bp_md as md; mod mcpx; mod skillx; mod mirror; mod model; mod mouse; mod net; use bp_plat::plat; mod present;
+mod editor_stream;
 mod presenter; use bp_plat::proc; mod restarting; mod push; mod session; mod settings; mod shelf; mod sidebar; mod signal; mod solidcraft; mod stamp; mod state; #[path = "state/host.rs"] mod statehost; mod status_api; mod ckpt; mod ckptrun; #[cfg(test)] mod fold_inputs; /* the build scripts it runs are the Linux and macOS build machines' (dev-build.sh), not the Windows hub's */ #[cfg(all(test, unix))] mod oneshot_script_tests; #[cfg(all(test, unix))] mod codex_apikey_tests; mod startup; mod store; mod term; mod tray; mod update; mod voice; mod wire; mod window;
 
 #[cfg(test)] #[path = "../../winres.rs"] mod winres; #[cfg(test)] mod winres_tests; #[cfg(test)] mod pebble_bench;
@@ -229,6 +230,7 @@ async fn run(a: Args) -> Result<()> {
     if copy::on() { eprintln!("{}", copy::NOTE); }
     ensure_hub_home_dir(&a.home)?;
     plat::set_hub_home(&a.home);
+    settings::provider_switch::start(&a.home)?;
     guard::begin(&a.home);
     if guard::safe() { eprintln!("backplane-hub: SAFE MODE: agents, routines, bots and the policies do nothing by themselves"); }
     let _lock = take_lock(&a.home, a.port)?;
@@ -276,6 +278,7 @@ async fn run(a: Args) -> Result<()> {
     guard::start(&hub);
     status_api::start(&hub);
     session::start(&hub);
+    editor_stream::start(&hub);
     present::fleet::install_rpcs(&hub);
     present::fleet::prompts::grandfather_existing_pairs(&hub).await;
     startup::mark("session started");

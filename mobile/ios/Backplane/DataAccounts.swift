@@ -5,7 +5,10 @@ import UIKit
 // and decides every word and button here (native/host/src/settings/accounts_phone.rs); the phone opens the sign-in page in the browser and, for Claude, sends back the code
 // that page shows. No password is ever typed here. The same screens as the Android app's DataAccounts.kt.
 
-struct DAccountsPage: Decodable { var providers: [DAccProvider]; var error: String; var note: String
+struct DProviderSwitch: Decodable, Identifiable { let id: String; let title: String; let enabled: Bool; let locked: Bool }
+struct DAccountsPage: Decodable {
+    var providerSwitches: [DProviderSwitch]?
+    var providers: [DAccProvider]; var error: String; var note: String
     /// the hub's own Claude sign-in, when it knows it (an older hub sends none)
     var own: [DAccRow]?
     /// the accounts by person (host settings/accounts_people.rs): drawn instead of `own` and the Claude and Codex lists when the hub sends them
@@ -38,6 +41,8 @@ struct DAccountRoute: Hashable { var id: String; var start = false }
 
 struct DataAccountsView: View {
     @Bindable var client: DataClient
+    @State private var changingProvider = false
+    @State private var expandProviders = false
     @State private var page: DAccountsPage?
     @State private var failure = ""
     @State private var adding: DAccProvider?
@@ -51,6 +56,14 @@ struct DataAccountsView: View {
         return lower.contains("failed") || lower.contains("did not report") || lower.contains("exit ") || lower.contains("error") || lower.contains("unavailable")
     }
 
+    private func changeProvider(_ id: String, enabled: Bool) async {
+        changingProvider = true
+        defer { changingProvider = false }
+        do {
+            let _: DAccountsPage = try await client.call("account.act", ["action": "setProviderEnabled", "provider": id, "enabled": enabled])
+            await load()
+        } catch { failure = error.localizedDescription }
+    }
     private func load() async {
         do { page = try await client.call("accounts.page"); failure = "" } catch { failure = error.localizedDescription }
     }
@@ -102,6 +115,20 @@ struct DataAccountsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let p = page, let people = p.people {
+                    if let switches = p.providerSwitches, !switches.isEmpty {
+                        DisclosureGroup(Tr.t("Providers on this hub"), isExpanded: $expandProviders) {
+                            ForEach(switches) { provider in
+                                Toggle(isOn: Binding(get: { provider.enabled }, set: { value in
+                                    Task { await changeProvider(provider.id, enabled: value) }
+                                })) {
+                                    Text(provider.title)
+                                    if provider.locked { Text(Tr.t("Disabled by administrator")).font(.caption) }
+                                }
+                                .disabled(changingProvider || provider.locked)
+                                .accessibilityIdentifier("accounts.provider." + provider.id)
+                            }
+                        }
+                    }
                     ForEach(people) { person($0) }
                     let googleAccounts = p.providers.filter { $0.provider == "google" && !$0.accounts.isEmpty }
                     ForEach(googleAccounts) { pv in

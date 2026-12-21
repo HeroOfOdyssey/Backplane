@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+/// A control request must never start the user's MCP servers. Real turns use their own tool configuration.
+pub(super) const CLAUDE_PROBE: &[&str] = &["-p", "--strict-mcp-config", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+
 /// 0.14's Models.every(): the full detection's period.
 const EVERY: Duration = Duration::from_secs(900);
 
@@ -290,7 +293,7 @@ pub async fn detect(home: &Path) -> Found {
     let cli = crate::agents::proc::Cli::from_env();
     let at = |n: &str| cli.resolve(n).ok();
     let claude = async { let p = at("claude")?; let v = version(&p).await;
-        let out = ask(&p, &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], &[r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#],
+        let out = ask(&p, CLAUDE_PROBE, &[r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#],
             |l| l.contains("\"control_response\""), Duration::from_secs(30), Duration::from_secs(15)).await;
         let api = match super::claude_usage::default_dir() { Some(d) => super::claude_usage::api_models(&d, &super::claude_usage::curl_models()).await, None => Value::Null };
         Some((v, claude_extend(claude_listed(&out), &api))) };
@@ -312,6 +315,7 @@ pub async fn detect(home: &Path) -> Found {
     let pi = async { let p = at("pi")?; let v = version(&p).await; let o = run(&p, &["--list-models"], &[("PI_OFFLINE", "1")], Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, pi_rows(&o))) };
     let omp = async { let p = at("omp")?; let v = version(&p).await; let o = run(&p, &["models", "--json"], &[], Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, omp_list(&o))) };
     let ag = async {
+        if crate::agents::proc::provider_disabled("agy") { return agy::Info::default() }
         let root = agy::root(&home.to_string_lossy());
         let mut i = agy::probe_dir(Path::new(&root));
         // no pinned agent: turns run the person's agy CLI (providers/agy_cli.rs), so the picker lists it and the models it offers this sign-in

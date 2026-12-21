@@ -580,7 +580,7 @@ pub(crate) async fn serve_authenticated(copy: bool, sync: &Arc<FarSync>, hub: &A
             return json_reply(&json!({"t":"reply","ok":true}))
         }
         // a paired machine viewing a thread's browser here: newest JPEG frame + tabs metadata
-        "browser.screen" => return json_reply(&crate::term::driver::far_screen(hub, &link, p["bot"].as_str().unwrap_or("")).await),
+        "browser.screen" => return json_reply(&crate::term::driver::far_screen(hub, &link, &p).await),
         // a paired machine's browser tabs changed: mirror under `browser.tabs.<link>~<bot>` so rail badges and tab strips stay live
         "browser.tabs" => {
             let bot = p["bot"].as_str().unwrap_or("");
@@ -625,6 +625,16 @@ pub(crate) async fn serve_authenticated(copy: bool, sync: &Arc<FarSync>, hub: &A
     if m == "design.watch" || m == "design.sig" { return json_reply(&super::farwatch::serve(hub, &link, m, &p).await) }
     if matches!(m, "kicad.manifest" | "kicad.blob" | "kicad.push" | "kicad.project" | "kicad.lock" | "kicad.unlock") { return json_reply(&crate::files::kicad::remote::serve(hub, &link, m, &p).await) }
     if matches!(m, "solidcraft.manifest" | "solidcraft.blob" | "solidcraft.push" | "solidcraft.project" | "solidcraft.lock" | "solidcraft.unlock") { return json_reply(&crate::solidcraft::remote::serve(hub, &link, m, &p).await) }
+    if crate::editor_stream::relay::allows(m) {
+        use crate::enterprise::policy::{Capability, state_for};
+        let policy = state_for(&hub.cfg.home);
+        if let Err(denial) = policy.check_capability(Capability::MachinesRemoteFar)
+            .and_then(|_| policy.check_rpc(m, &p["args"]))
+        {
+            return json_reply(&json!({"t":"reply","ok":false,"error":denial.message,"errorCode":denial.code}));
+        }
+        return json_reply(&crate::editor_stream::relay::serve(hub, &link, m, &p).await);
+    }
     if m == "mcp.call" {
         let tool = p["tool"].as_str().unwrap_or("");
         if !MCP_REMOTE.contains(&tool) { return refused_not_allowed("not something this machine shares") }

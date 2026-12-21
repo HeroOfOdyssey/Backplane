@@ -6805,3 +6805,31 @@ sandbox.not.enforced = No aplicado
 
 ios.island.overdue = Actualización pendiente
 ios.island.outdated = Sin actualizar
+
+native.stream.quality = Calidad de transmisión
+native.stream.automatic = Automática
+native.stream.datasaver = Ahorro de datos
+native.stream.balanced = Equilibrada
+native.stream.responsive = Respuesta rápida
+native.stream.highquality = Alta calidad
+native.stream.custom = Personalizada
+native.stream.override = Usar ajustes propios para esta aplicación
+native.stream.adaptivefps = Frecuencia adaptativa
+native.stream.pausehidden = Pausar cuando esté oculto
+native.stream.sharpenidle = Mejorar la nitidez en reposo
+native.stream.maxbitrate = Tasa de bits máxima (kbps)
+native.stream.maxwidth = Ancho máximo (px)
+native.stream.maxheight = Alto máximo (px)
+native.stream.maxfps = Frecuencia máxima
+native.stream.imagequality = Calidad de imagen (%)
+native.stream.idlecheck = Intervalo en reposo (ms)
+native.stream.modenative = En este equipo
+native.stream.modestream = Transmitir desde el hub
+native.stream.turnserver = Servidor TURN
+native.stream.turnusername = Usuario de TURN
+native.stream.turnpassword = Contraseña de TURN
+native.stream.rightclick = Clic derecho
+native.stream.input = Enviar teclas
+
+gpui.acct.hub.providers = Proveedores de este hub
+gpui.acct.hub.locked = Desactivado por el administrador

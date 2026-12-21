@@ -5,6 +5,21 @@ import Foundation
 var failed = 0, passed = 0
 func check(_ ok: Bool, _ name: String, _ got: Any = "") { if ok { passed += 1 } else { failed += 1; print("FAIL \(name): got \(got)") } }
 
+// A pad beats its surrounding copper. Equal areas retain the first hit.
+do {
+    func dot(_ layer: Int, _ radius: Float) -> PlotChunk {
+        let c = PlotChunk(layer: layer, color: 0, alpha: 1)
+        c.caps = [0, 0, 0, 0, radius]
+        c.pieces = [.init(info: 7, caps: 0..<1, tris: 0..<0, box: SIMD4(-radius, -radius, radius, radius))]
+        return c
+    }
+    let chunks = [dot(0, 200), dot(1, 50), dot(2, 50)]
+    check(plotPick(chunks, .zero, 0, nil) { _ in true }?.0 == 1, "smallest visible pad, first on ties")
+    check(plotPick(chunks, .zero, 0, nil) { $0 == 0 }?.0 == 0, "skip hidden layers")
+    check(plotPick(chunks, .zero, 0, [2]) { _ in true }?.0 == 2, "restrict pick to visible face")
+    check(plotPick(chunks, SIMD2(190, 190), 0, nil) { _ in true } == nil, "bounding box alone is not a hit")
+}
+
 // ---- encoders, as the hub's plot.rs writes them ----
 func head(_ o: inout [UInt8], _ major: UInt8, _ n: Int) {
     if n < 24 { o.append(major << 5 | UInt8(n)) }
