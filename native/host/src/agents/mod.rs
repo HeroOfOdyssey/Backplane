@@ -1812,6 +1812,7 @@ impl Actor {
             crate::enterprise::policy::INITIAL_SYNC_WAIT,
         )
         .await;
+        if proc::provider_disabled(&t.provider) { self.fail(format!("{} is disabled on this hub", t.provider), "policy", &format!("policy-{now}")).await; return }
         if let Err(denial) = ent_pol.check_llm(&t.provider, &model, None, &effort) {
             self.fail(denial.message, "policy", &format!("policy-{now}")).await;
             return;

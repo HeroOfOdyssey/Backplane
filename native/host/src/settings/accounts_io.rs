@@ -1511,10 +1511,11 @@ impl Accounts {
     pub async fn refresh(self: &Arc<Self>) {
         let now = now_s();
         // an expired login is checked too, busy or not (a process of it can do nothing): a sign-in made elsewhere, or a provider that recovered, brings it back
-        let ids: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(|p| (matches!(p.state.as_str(), "connected" | "unchecked") && g.busy.get(&p.id).copied().unwrap_or(0) == 0 || p.state == "expired") && !g.jobs.contains_key(&p.id))
+        let enabled = |p: &&Profile| !crate::agents::proc::provider_disabled(&p.provider);
+        let ids: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(enabled).filter(|p| (matches!(p.state.as_str(), "connected" | "unchecked") && g.busy.get(&p.id).copied().unwrap_or(0) == 0 || p.state == "expired") && !g.jobs.contains_key(&p.id))
             .filter(|p| { let at = g.refresh_at.get(&p.id).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 }).map(|p| p.id.clone()).collect() };
         // a profile with a turn running is not verified again (its sign-in is in use), but its usage is a read-only request and is kept current
-        let busy: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(|p| p.provider == "claude" && p.kind != GATEWAY && p.state == "connected" && !g.jobs.contains_key(&p.id) && g.busy.get(&p.id).copied().unwrap_or(0) > 0)
+        let busy: Vec<String> = { let g = self.inner.lock().unwrap(); g.profiles.iter().filter(enabled).filter(|p| p.provider == "claude" && p.kind != GATEWAY && p.state == "connected" && !g.jobs.contains_key(&p.id) && g.busy.get(&p.id).copied().unwrap_or(0) > 0)
             .filter(|p| { let at = g.refresh_at.get(&format!("usage:{}", p.id)).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 }).map(|p| p.id.clone()).collect() };
         for id in busy {
             self.inner.lock().unwrap().refresh_at.insert(format!("usage:{id}"), now);
@@ -1540,7 +1541,7 @@ impl Accounts {
     pub async fn read_defaults(self: &Arc<Self>, now: u64) {
         let due = |k: &str| { let g = self.inner.lock().unwrap(); let at = g.refresh_at.get(k).copied().unwrap_or(0); at == 0 || now.saturating_sub(at) >= 300 };
         let say = |provider: &str, v: Value| { let mut g = self.inner.lock().unwrap(); if g.default_login.get(provider) != Some(&v) { g.default_login.insert(provider.into(), v); g.revision += 1; } };
-        if due("default-claude") && std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+        if due("default-claude") && !crate::agents::proc::provider_disabled("claude") && std::env::var_os("ANTHROPIC_API_KEY").is_some() {
             self.inner.lock().unwrap().refresh_at.insert("default-claude".into(), now);
             say("claude", json!({"state":"unknown","reason":"ANTHROPIC_API_KEY is set: Claude Code uses that key, not a sign-in"}));
         } else if due("default-claude") && (self.resolve)("claude").is_ok() {

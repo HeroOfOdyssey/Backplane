@@ -12,6 +12,18 @@ pub const IN_QUEUE: usize = 256;         // lines waiting for a process's stdin
 pub const OUT_QUEUE: usize = 1024;       // lines read and not yet handled: the pipe backs up behind it
 pub const STDERR_TAIL: usize = 2048;
 
+/// A hub-local opt-out. Restrict names to providers because the resolver also finds tools like npm.
+fn disabled(list: &str, name: &str) -> bool {
+    fn canonical(s: &str) -> &str { if s.eq_ignore_ascii_case("antigravity") { "agy" } else { s } }
+    let name = canonical(name);
+    crate::settings::accounts_there::PROVIDERS.iter().any(|p| p.id.eq_ignore_ascii_case(name))
+        && list.split(',').any(|entry| canonical(entry.trim()).eq_ignore_ascii_case(name))
+}
+
+pub fn provider_disabled(name: &str) -> bool {
+    std::env::var("BACKPLANE_DISABLED_PROVIDERS").is_ok_and(|list| disabled(&list, name))
+}
+
 /// Where agent CLIs may come from. `BACKPLANE_AGENTS=<dir>` is test mode: only `<dir>/<cli>` runs, a missing
 /// or non-executable file fails the turn ("<dir> has no runnable <cli>", as the JS hub's stand-in block does), and a hub
 /// on a copy of a real log (`BACKPLANE_COPY=1`) without a stand-in folder runs no agent at all.
@@ -27,6 +39,7 @@ impl Cli {
     pub fn dir(&self) -> Option<&Path> { self.dir.as_deref() }
 
     pub fn resolve(&self, cli: &str) -> Result<PathBuf, String> {
+        if provider_disabled(cli) { return Err(format!("{cli} is disabled on this hub")) }
         if cli.is_empty() || cli.contains('/') { return Err(format!("not an agent: {cli}")) }
         match &self.dir {
             Some(d) => {
@@ -1320,6 +1333,36 @@ mod tests {
         assert_eq!(version_or_why(p, Some((127, String::new(), "env: 'node': No such file or directory\n".into()))), "/x/pi (--version failed: exit 127: env: 'node': No such file or directory)");
         assert_eq!(version_or_why(p, None), "/x/pi (--version failed: it did not start or answer in time)");
     }
+    #[cfg(unix)]
+    #[test] fn disabled_provider_is_skipped_even_when_installed() {
+        // Keep this process's environment independent of other tests running alongside it.
+        if std::env::var_os("BP_TEST_PROVIDER_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agents::proc::tests::disabled_provider_is_skipped_even_when_installed"])
+                .env("BP_TEST_PROVIDER_CHILD", "1").env("BACKPLANE_DISABLED_PROVIDERS", "claude")
+                .status().unwrap();
+            assert!(status.success());
+            return
+        }
+        let d = dir("disabled");
+        script(&d, "claude", "exit 0");
+        script(&d, "codex", "exit 0");
+        let cli = Cli::standin(&d);
+        assert!(cli.resolve("claude").unwrap_err().contains("disabled"));
+        assert!(cli.resolve("codex").is_ok());
+    }
+
+    #[test] fn only_named_providers_are_disabled() {
+        let list = " Claude , Antigravity, npm, ,OMP";
+        for name in ["claude", "agy", "antigravity", "omp"] { assert!(disabled(list, name)); }
+        for name in ["codex", "npm", "pi", "", "cla"] { assert!(!disabled(list, name)); }
+        assert!(disabled("agy", "antigravity"));
+        for provider in crate::settings::accounts_there::PROVIDERS {
+            assert!(!disabled("", provider.id));
+            assert!(disabled(provider.id, provider.id));
+        }
+    }
+
     #[test] fn a_copy_of_a_log_without_standins_runs_nothing() { let a = Cli { dir: None, copy: true }; assert!(a.resolve("claude").unwrap_err().contains("refused")); }
 
     #[tokio::test] async fn what_the_hub_passes_a_codex_child_is_kept() {
