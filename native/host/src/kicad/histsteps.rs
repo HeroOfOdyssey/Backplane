@@ -15,7 +15,7 @@ pub struct Src { pub id: String, pub msg: bool, pub role: String, pub kind: Stri
 
 /// A step's record read back (Step.read).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Step { pub id: String, pub entry: String, pub c: String, pub p: String, pub g: String, pub top: String, pub files: Vec<(String, String)>, pub at: u64, pub base: bool, /** the step before is in `g` */ pub po: bool }
+pub struct Step { pub id: String, pub entry: String, pub c: String, pub p: String, pub g: String, pub top: String, pub files: Vec<(String, String)>, pub at: u64, pub base: bool, start: bool, /** the step before is in `g` */ pub po: bool }
 
 /// Normalize an MSYS/Git Bash drive path (`/c/foo` or `/c`) to Windows `C:/foo` when `windows` is true.
 pub fn msys_to_win(p: &str) -> String { msys_to_win_on(cfg!(windows), p) }
@@ -223,6 +223,7 @@ fn step_of_str(windows: bool, id: &str, at: u64, text: &str) -> Option<Step> {
         files: v.f,
         at,
         base,
+        start: v.w == Some(true),
     })
 }
 
@@ -721,6 +722,28 @@ fn load_thread_steps(store: &Store, thread: &str, snap: OwnEntsSnap, windows: bo
     }
 }
 
+/// The newest saved change that identifies one board offered by this project's picker.
+fn active_board_of(steps: &[Step], root: &str, boards: &[String]) -> String {
+    steps.iter().rev().filter(|s| !s.base && !s.start && !s.top.is_empty()).find_map(|s| {
+        let mut matches = boards.iter().filter(|board| {
+            let path = join_top(root, board);
+            s.files.iter().any(|(status, rel)| status != "D" && ext(rel) == 0 && paths_match(&join_top(&s.top, rel), &path))
+        });
+        let board = matches.next()?;
+        matches.next().is_none().then(|| board.clone())
+    }).unwrap_or_default()
+}
+
+pub(crate) async fn active_board(hub: &Hub, thread: &str, root: &str, boards: &[String]) -> String {
+    if boards.len() < 2 || root.is_empty() { return String::new() }
+    let snap = hub.model().await.own_ents_snap(thread);
+    let (store, thread, root, boards) = (hub.store.clone(), thread.to_owned(), root.to_owned(), boards.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let resolved = load_thread_steps(&store, &thread, snap, cfg!(windows));
+        active_board_of(&resolved.steps, &root, &boards)
+    }).await.unwrap_or_default()
+}
+
 /// `history.steps`: one run per thread and file at a time (a repeat replaces the one still going), its git bounded in time.
 pub async fn steps(hub: &Arc<Hub>, thread: &str, kind: &str, file: &str) -> Value {
     let (h, t, k, f) = (hub.clone(), thread.to_string(), kind.to_string(), file.to_string());
@@ -829,7 +852,7 @@ mod tests {
         assert_eq!(s[1]["row"].as_str(), Some("fold:s1"), "step after a steer points to the steer-headed fold");
     }
     #[test] fn a_step_is_shown_from_where_its_commit_is_now() {
-        let mk = |c: &str, p: &str| Step { id: format!("step:{c}"), entry: String::new(), c: c.into(), p: p.into(), g: "/p/.backplane/history.git".into(), top: "/p".into(), files: vec![("M".into(), "b.kicad_pcb".into())], at: 1, base: false, po: !p.is_empty() };
+        let mk = |c: &str, p: &str| Step { id: format!("step:{c}"), entry: String::new(), c: c.into(), p: p.into(), g: "/p/.backplane/history.git".into(), top: "/p".into(), files: vec![("M".into(), "b.kicad_pcb".into())], at: 1, base: false, start: false, po: !p.is_empty() };
         let steps = vec![mk("a1", ""), mk("a2", "a1"), mk("b1", ""), mk("b2", "b1"), mk("gone", "b2")];
         let held: HashMap<&str, Vec<&str>> = [("/p/.backplane/history.git", vec!["b2"]), ("/p/.backplane/history.git.untrusted-9", vec!["a1", "a2", "b1"])].into_iter().collect();
         let mut asked = vec![];
