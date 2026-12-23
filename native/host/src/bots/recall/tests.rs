@@ -492,3 +492,195 @@ async fn audit_export(){
     assert_eq!(invalid+stale,0);
     assert_eq!(merges,dates);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_restart_loads_recall_ckpt_with_zero_get_many_calls() {
+    let r = rig("ckpt-warm", 64, StandIn::default()).await;
+    assert!(r.build().await > 0, "compactor writes recall nodes");
+    let expected = r.rc.publish(TH, true).await;
+    r.rc.save_ckpt_if_dirty().await;
+
+    // Compact the log into zstd archive segments so cold reads hit real archive frames.
+    let rep = r.hub.store.compact(&crate::store::CompactConfig {
+        trigger_bytes: 1024,
+        hot_target_bytes: 2048,
+        segment_bytes: 8 * 1024,
+        frame_bytes: 2048,
+        min_archive_bytes: 512,
+    }).expect("compact succeeds");
+    assert!(rep.lines_archived > 0, "messages and RecallNoted lines are archived");
+
+    // 1. Cold restart (no recall.json): measure how many store.get_many calls publish() makes.
+    let ckpt_path = recall_ckpt_path(&r.hub.store);
+    let saved_ckpt = std::fs::read(&ckpt_path).expect("recall.json persisted");
+    std::fs::remove_file(&ckpt_path).unwrap();
+
+    r.hub.store.reset_get_many_calls();
+    let t_cold = std::time::Instant::now();
+    let cold_rc = Recall::new(&r.bots, r.w.clone());
+    let cold_pub = cold_rc.publish(TH, true).await;
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
+    let cold_calls = r.hub.store.get_many_calls();
+    let cold_items = r.hub.store.get_many_items();
+    assert_eq!(cold_pub, expected);
+    assert!(cold_calls > 0, "cold restart without recall.json must read archived lines via get_many");
+
+    // 2. Warm restart (with recall.json restored): zero store.get_many calls on boot publish().
+    std::fs::write(&ckpt_path, &saved_ckpt).unwrap();
+    r.hub.store.reset_get_many_calls();
+    let t_warm = std::time::Instant::now();
+    let warm_rc = Recall::new(&r.bots, r.w.clone());
+    let warm_pub = warm_rc.publish(TH, true).await;
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1e3;
+    let warm_calls = r.hub.store.get_many_calls();
+    let warm_items = r.hub.store.get_many_items();
+    assert_eq!(warm_pub, expected, "warm restart must match cold progress identically");
+    assert_eq!(warm_calls, 0, "warm restart with recall.json must do 0 store.get_many calls (got {warm_calls})");
+    assert_eq!(warm_items, 0);
+
+    // 3. Appending new messages after a warm restart only reads the new lines incrementally.
+    r.add(64, 68).await;
+    let _ = r.bots.world().await;
+    r.hub.store.reset_get_many_calls();
+    let _ = warm_rc.publish(TH, true).await;
+    let inc_items = r.hub.store.get_many_items();
+    assert!(inc_items <= 4, "incremental update after warm restart should only read the 4 new messages (read {inc_items})");
+
+    // 4. Corrupt checkpoint falls back safely without panicking.
+    std::fs::write(&ckpt_path, b"{not json").unwrap();
+    let fallback_rc = Recall::new(&r.bots, r.w.clone());
+    let fallback_pub = fallback_rc.publish(TH, true).await;
+    assert_eq!(fallback_pub["messages"], json!(68));
+
+    eprintln!(
+        "BENCH recall.warm_restart: cold={cold_ms:.2}ms ({cold_calls} get_many calls, {cold_items} items) vs warm={warm_ms:.2}ms ({warm_calls} get_many calls, {warm_items} items)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaf_texts_cache_zero_get_many_on_warm_view_batch_zoom_and_quarantine_bench() {
+    // 1. Build a conversation with 96 short + long messages and partial summaries, then compact into zstd archive segments.
+    let r = rig("leaf-cache-bench", 96, StandIn::default()).await;
+    assert!(r.build().await > 0, "initial compactor pass writes nodes");
+    // Append 32 more un-summarized short & long leaves so view() has both RecallNoted and raw leaf reads.
+    r.add(96, 128).await;
+    let _ = r.bots.world().await;
+
+    let rep = r.hub.store.compact(&crate::store::CompactConfig {
+        trigger_bytes: 1024,
+        hot_target_bytes: 2048,
+        segment_bytes: 8 * 1024,
+        frame_bytes: 2048,
+        min_archive_bytes: 512,
+    }).expect("compact succeeds");
+    assert!(rep.lines_archived > 0, "expected archived lines");
+
+    // 2. First view() populates noted_texts and leaf_texts.
+    let expected_view = r.rc.view(TH).await;
+    assert!(!expected_view.is_empty());
+
+    // Parity against uncached Reader::new
+    let leaves = r.rc.leaves(TH).await;
+    let kept = r.rc.kept(TH, &leaves).await;
+    let mut to = leaves.len();
+    while to > 0 && matches!(leaves[to - 1].who, 0 | 3) { to -= 1; }
+    let uncached_view = {
+        let rd = Reader::new(&r.hub.store, &kept, &leaves);
+        let (parts, _) = tree::fit(&kept.parts, to as u64, &|p| rd.size(p), &|p| rd.built(p), HIGH);
+        let mut from = 0usize;
+        let mut total: usize = parts.iter().map(|p| rd.size(*p)).sum();
+        while total > HIGH && from < parts.len() { total -= rd.size(parts[from]); from += 1; }
+        let lines: Vec<String> = parts[from..].iter().map(|p| tree::line(*p, &rd.shown(*p))).collect();
+        tree::block_with_left(&lines, HIGH, from > 0)
+    };
+    assert_eq!(expected_view, uncached_view, "cached Recall::view must match uncached Reader::new bit-for-bit");
+
+    // 3. Warm Recall::view() must do 0 store.get_many calls!
+    r.hub.store.reset_get_many_calls();
+    let warm_view = r.rc.view(TH).await;
+    assert_eq!(warm_view, expected_view);
+    assert_eq!(r.hub.store.get_many_calls(), 0, "warm Recall::view must do 0 store.get_many calls");
+
+    // 4. Warm Recall::zoom() on a cached leaf and on a non-leaf node must match uncached Reader::new and do 0 get_many calls.
+    let zoom_leaf_id = (to - 1) as u64;
+    let zone = {
+        let w = r.bots.world_read().await;
+        let z = super::super::clock::Zones { settings: &w.settings };
+        z.rule(&z.person()).unwrap_or_else(super::super::clock::TzRule::utc0)
+    };
+    let expected_zoom_leaf = {
+        let rd = Reader::new(&r.hub.store, &kept, &leaves);
+        let (w, text, t) = rd.message(zoom_leaf_id).unwrap();
+        format!("{zoom_leaf_id}+1|{} ({}): {}", WHO[w as usize], zone.iso(t), text)
+    };
+    r.hub.store.reset_get_many_calls();
+    let warm_zoom_leaf = r.rc.zoom(TH, zoom_leaf_id, 1, 0).await;
+    assert_eq!(warm_zoom_leaf, expected_zoom_leaf);
+    assert_eq!(r.hub.store.get_many_calls(), 0, "warm Recall::zoom(leaf) must do 0 store.get_many calls");
+
+    let warm_zoom_root = r.rc.zoom(TH, 0, 2, 0).await;
+    assert!(!warm_zoom_root.is_empty());
+
+    // 5. Recall::batch() with caches must match uncached Reader::new exact batch output.
+    let batch_cached = r.rc.batch(TH).await;
+    let batch_uncached = {
+        let rd = Reader::new(&r.hub.store, &kept, &leaves);
+        let todo = tree::todo(leaves.len() as u64, &|p| rd.built(p));
+        let recent = |p: &Part| p.0 == 0 && p.1 as usize + RECENT >= leaves.len();
+        let (mut out, mut bytes) = (Vec::new(), 0usize);
+        for p in todo.iter().filter(|p| recent(p)).chain(todo.iter().filter(|p| !recent(p))) {
+            if out.first().is_some_and(|(first, _): &(Part, String)| first.0 != p.0) { continue }
+            let Some(src) = rd.source(*p) else { continue };
+            if !out.is_empty() && (out.len() >= BATCH || bytes + src.len() > BATCH_BYTES) { break }
+            bytes += src.len(); out.push((*p, src));
+        }
+        if out.is_empty() { None } else { Some(out) }
+    };
+    assert_eq!(batch_cached, batch_uncached, "spawn_blocking cached Recall::batch must match uncached Reader::new");
+
+    // 6. Quarantine count change must immediately invalidate LeafTextsCache & NotedTextsCache.
+    {
+        let mut lt = r.rc.leaf_texts.lock().unwrap();
+        assert!(!lt.new.is_empty(), "leaf_texts must be populated after warm view");
+        let q = lt.quarantine;
+        assert!(lt.get(q + 1, leaves[0].seq as usize).is_none());
+        assert!(lt.new.is_empty() && lt.old.is_empty() && lt.bytes == 0, "quarantine bump must clear LeafTextsCache");
+    }
+
+    // 7. Microbenchmark: before (no leaf_texts cache, re-reading archived leaves every turn) vs after (warm leaf_texts cache).
+    let iters = 20usize;
+    let t_before = std::time::Instant::now();
+    for _ in 0..iters {
+        let rd = Reader::with_caches(&r.hub.store, &kept, &leaves, &r.rc.noted_lens, Some(&r.rc.noted_texts), None);
+        let (parts, _) = tree::fit(&kept.parts, to as u64, &|p| rd.size(p), &|p| rd.built(p), HIGH);
+        let mut from = 0usize;
+        let mut total: usize = parts.iter().map(|p| rd.size(*p)).sum();
+        while total > HIGH && from < parts.len() { total -= rd.size(parts[from]); from += 1; }
+        rd.preload_parts(&parts[from..]);
+        let lines: Vec<String> = parts[from..].iter().map(|p| tree::line(*p, &rd.shown(*p))).collect();
+        std::hint::black_box(tree::block_with_left(&lines, HIGH, from > 0));
+    }
+    let before_ms = t_before.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    // Re-warm leaf_texts after the quarantine test above
+    let _ = r.rc.view(TH).await;
+    r.hub.store.reset_get_many_calls();
+    let t_after = std::time::Instant::now();
+    for _ in 0..iters {
+        let rd = Reader::with_caches(&r.hub.store, &kept, &leaves, &r.rc.noted_lens, Some(&r.rc.noted_texts), Some(&r.rc.leaf_texts));
+        let (parts, _) = tree::fit(&kept.parts, to as u64, &|p| rd.size(p), &|p| rd.built(p), HIGH);
+        let mut from = 0usize;
+        let mut total: usize = parts.iter().map(|p| rd.size(*p)).sum();
+        while total > HIGH && from < parts.len() { total -= rd.size(parts[from]); from += 1; }
+        rd.preload_parts(&parts[from..]);
+        let lines: Vec<String> = parts[from..].iter().map(|p| tree::line(*p, &rd.shown(*p))).collect();
+        std::hint::black_box(tree::block_with_left(&lines, HIGH, from > 0));
+    }
+    let after_ms = t_after.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    let after_calls = r.hub.store.get_many_calls();
+    assert_eq!(after_calls, 0);
+    eprintln!(
+        "BENCH_RECALL_LEAF_CACHE (128 archived msgs): before_no_leaf_cache={before_ms:.3}ms -> after_leaf_cache={after_ms:.3}ms ({:.1}x, get_many={after_calls})",
+        before_ms / after_ms.max(0.0001)
+    );
+}

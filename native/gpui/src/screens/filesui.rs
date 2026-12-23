@@ -20,7 +20,7 @@ mod drag {
     /// What follows the pointer inside the window while the OS drag runs.
     pub struct Ghost(pub String);
     impl Render for Ghost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div().px_2().py_1().text_size(px(12.)).bg(gpui::rgba(0x1a1e25e6)).text_color(gpui::rgb(0xd9dde4)).rounded(px(4.)).child(self.0.clone()) }
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div().px_2().py_1().text_size(crate::scale::tpx(12.)).bg(gpui::rgba(0x1a1e25e6)).text_color(gpui::rgb(0xd9dde4)).rounded(px(4.)).child(self.0.clone()) }
     }
     pub fn start(path: &std::path::Path, window: &mut Window, cx: &mut App) {
         let _ = (&path, &window, &cx);
@@ -919,7 +919,7 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
             .child(div().flex_none().w(px(14.)).when(is_dir && !searching, |x| x.child(crate::art::icon(if opened { "chevron-down" } else { "chevron-right" }, 12., c("dim")))))
             .child(crate::art::icon(ic, 15., c(tok)))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c(if has_open || r.kind == "folder" { "text" } else { "dim" })).child(r.label.clone()))
-            .children(ui.git.get(r.value.trim_end_matches('/')).map(|b| { let (tok, tip) = git_badge(b); div().flex_none().w(px(14.)).text_size(crate::scale::tpx(11.)).font_weight(FontWeight::BOLD).text_color(c(tok)).child(if b == "?" { "U".to_string() } else { b.clone() }).id(SharedString::from(format!("git-{n}"))).tooltip(crate::keys::tip_raw(&tip, "", light)) }))
+            .children(ui.git.get(r.value.trim_end_matches('/')).map(|b| { let (tok, tip) = git_badge(b); div().flex_none().w(crate::scale::tpx(14.)).text_size(crate::scale::tpx(11.)).font_weight(FontWeight::BOLD).text_color(c(tok)).child(if b == "?" { "U".to_string() } else { b.clone() }).id(SharedString::from(format!("git-{n}"))).tooltip(crate::keys::tip_raw(&tip, "", light)) }))
             .when(!on || ui.remote, |d|d.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs(&r.detail))))
             .when(on && !ui.remote, |d| {
                 let rel = r.value.clone();
@@ -1013,7 +1013,7 @@ pub(super) fn markdown_column() -> Div {
 }
 
 /// An image, PDF or text file the hub opened from the Files tab: a bar (Back, name, Download) over the preview.
-pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, light: bool, open: &str, viewer: &Value, ui: &FilesUi, images: &super::images::Images, target: Option<&Target>, actions: AnyElement) -> AnyElement {
+pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, light: bool, open: &str, viewer: &Value, ui: &FilesUi, media: &super::media_copy::State, images: &super::images::Images, target: Option<&Target>, actions: AnyElement) -> AnyElement {
     prof!("ui.viewer.preview");
     let c = |n: &str| theme::color(light, n);
     let url = viewer["file"]["url"].as_str().unwrap_or("").to_string();
@@ -1052,6 +1052,8 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, par
         .child(small_btn(cx, light, "fm-back", "chevron-left", &trs("Files"), Do::Back))
         .child(name);
     if let Some(rel) = viewer["file"]["rel"].as_str().filter(|s|!s.is_empty()) {
+        let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+        bar = bar.child(super::media_copy::actions(cx, light, media, format!("preview-{rel}"), rel.to_owned(), name.to_owned(), true));
         bar = bar.child(super::copyable::button(light,format!("preview-path-{rel}"),rel.to_owned(),
             super::copyable::Opts{word:false,always:true},cx).tooltip(crate::keys::tip(&t("gpui.preview.copypath"),"",light)));
     }

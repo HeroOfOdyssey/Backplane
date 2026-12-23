@@ -385,13 +385,6 @@ private fun ConnBanner(hub: () -> Unit, settings: () -> Unit, showOffers: Boolea
             }
         }
     }
-    // the fleet's versions, one line under it while there is something to know (an update rolling, a machine restarting or behind, a refusal);
-    // the calm count (every machine on one version) is in Settings, Home machine, and takes no row here
-    DataClient.fleet?.bannerLine()?.let { (line, attention) ->
-        Row(Modifier.fillMaxWidth().background(dcs.surfaceContainerHigh).padding(horizontal = 12.dp, vertical = 6.dp).testTag("fleet.bar"), verticalAlignment = Alignment.CenterVertically) {
-            DMono(line, if (attention) dcs.tertiary else dcs.onSurfaceVariant, 12, Modifier.weight(1f), lines = 4)
-        }
-    }
     TelemetryBanner(settings)
     if (showOffers) {
         StarBanner()
@@ -548,7 +541,7 @@ internal fun PhotoTools(
                         vids.add(uri)
                     } else {
                         val b = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { DataClient.prepared(ctx, uri) }
-                        if (b != null) pending.add(b) else say(Msg.android_picture_bad)
+                        if (b != null) { if (pending.size < 4) pending.add(b) } else say(Msg.android_picture_bad)
                     }
                 }
                 if (vids.isNotEmpty()) onVideos?.invoke(vids)
@@ -594,7 +587,7 @@ internal fun PhotoTools(
                 }
                 trackJob?.invoke(job)
             }, Modifier.testTag("$tag.attach.paste"))
-            DropdownMenuItem({ Text(Msg.android_photo_choose, fontFamily = BpUi) }, { attachMenu = false; pick.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }, Modifier.testTag("$tag.attach.pick"), leadingIcon = { Icon(Icons.Default.Image, null) })
+            DropdownMenuItem({ Text(Msg.android_photo_choose, fontFamily = BpUi) }, { attachMenu = false; pick.launch(androidx.activity.result.PickVisualMediaRequest(if (onVideos == null) androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly else androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }, Modifier.testTag("$tag.attach.pick"), leadingIcon = { Icon(Icons.Default.Image, null) })
             DropdownMenuItem({ Text(Msg.android_photo_take, fontFamily = BpUi) }, { attachMenu = false
                 if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto() else camAsk.launch(android.Manifest.permission.CAMERA)
             }, Modifier.testTag("$tag.attach.camera"), leadingIcon = { Icon(Icons.Default.PhotoCamera, null) })
@@ -783,10 +776,12 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
         }
     }
     Column(Modifier.fillMaxSize().background(dcs.surfaceVariant)) {
-        DBar(DataClient.hubName.ifEmpty { "Backplane" }, null, { dismiss ->
-            DropdownMenuItem({ Text(Msg.project_create, fontFamily = BpUi) }, { dismiss(); addProject() }, Modifier.testTag("home.hub.newProject"))
+        // the title is the one machine and hub switcher: it says what the lists show, and its menu changes that, moves to another hub or adds one
+        DBar(DataClient.chips.firstOrNull { it.on }?.displayLabel ?: DataClient.hubName.ifEmpty { "Backplane" }, null, { dismiss ->
+            MachineItems(dismiss)
+            if (DataClient.links.size > 1) MenuHead(Msg.machines_switch_hub)
             DataClient.links.drop(1).mapNotNull { Pairing.key(it) }.forEach { k -> DropdownMenuItem({ Text(streamed(DataClient.hubLabel(k)), fontFamily = BpMono) }, { dismiss(); DataClient.useHub(k) }, Modifier.testTag("home.hub.use.$k")) }
-            DropdownMenuItem({ Text(Msg.android_hub_add, fontFamily = BpUi) }, { dismiss(); DataClient.pairingError = ""; DataClient.adding = true }, Modifier.testTag("home.hub.add"))
+            DropdownMenuItem({ Text(Msg.machines_switch_add, fontFamily = BpUi) }, { dismiss(); DataClient.pairingError = ""; DataClient.adding = true }, Modifier.testTag("home.hub.add"))
             if (termsOn()) DropdownMenuItem({ Text(Msg.android_terminals, fontFamily = BpUi) }, { dismiss(); termsOpen(null) }, Modifier.testTag("home.hub.terms"))
         }) {
             // the crew in the top bar, from every tab (matches the desktop's and the web's pill): Bub one press away, and the switcher beside it
@@ -837,8 +832,16 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
                     Icon(if (searchOpen) Icons.Default.Close else Icons.Default.Search, if (searchOpen) Msg.common_close else Msg.common_search, tint = if (searchOpen) dcs.primary else dcs.onSurfaceVariant)
                 }
             }
-            // New chat: a thread in no project, from every tab (the hub keeps it under Chats until it is settled or moved to a project)
-            IconButton(onClick = { newThread(DataClient.CHATS) }, modifier = Modifier.testTag("home.chat.new")) { Icon(Icons.Default.Edit, Msg.chats_new, tint = dcs.onSurfaceVariant) }
+            // the one create control, from every tab
+            Box {
+                var creating by remember { mutableStateOf(false) }
+                IconButton(onClick = { creating = true }, modifier = Modifier.testTag("home.new")) { Icon(Icons.Default.Add, Msg.project_create_group, tint = dcs.primary) }
+                DropdownMenu(creating, { creating = false }, Modifier.testTag("home.new.menu")) {
+                    DataClient.projects.firstOrNull { it.id != DataClient.CHATS }?.let { p -> DropdownMenuItem({ Text(Msg.thread_new, fontFamily = BpUi) }, { creating = false; newThread(p.id) }, Modifier.testTag("home.new.thread")) }
+                    DropdownMenuItem({ Text(Msg.project_create_menu, fontFamily = BpUi) }, { creating = false; addProject() }, Modifier.testTag("home.new.project"))
+                    DropdownMenuItem({ Text(Msg.chats_new_noproject, fontFamily = BpUi) }, { creating = false; newThread(DataClient.CHATS) }, Modifier.testTag("home.new.chat"))
+                }
+            }
             FocusToolbarButton(onOpen = onFocus)
             IconButton(onClick = settings, modifier = Modifier.testTag("home.settings")) { Icon(Icons.Default.Settings, Msg.palette_settings, tint = dcs.onSurfaceVariant) }
         }
@@ -893,7 +896,6 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
 
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(Modifier.fillMaxSize().testTag("home.list"), state = listState) {
-                        item("panes.machines") { MachineChips() }
                         for ((idx, tabId) in orderedTabs.withIndex()) {
                             val openNow = isPaneOpen(tabId)
                             val title = when (tabId) {
@@ -964,11 +966,6 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
                                             DMono("$count", badgeColor, 11, bold = tone == "bad")
                                         }
                                         Spacer(Modifier.weight(1f))
-                                        if (tabId == "projects" && !(openNow && DataClient.listsLoaded && DataClient.projects.isEmpty() && !benchShows(partition.bench))) {
-                                            TextButton(onClick = addProject, modifier = Modifier.testTag("home.add")) {
-                                                Text(Msg.project_create, fontFamily = BpUi, fontSize = 14.sp)
-                                            }
-                                        }
                                     }
                                     DLine()
                                 }
@@ -1098,11 +1095,7 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
                 }
             }
         } else {
-        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (DataClient.has("search")) Box(Modifier.weight(1f)) { DField(q, { q = it }, Msg.android_search_hint, Modifier.testTag("home.searchfield")) } else Spacer(Modifier.weight(1f))
-            TextButton(onClick = addProject, modifier = Modifier.testTag("home.add")) { Text(Msg.project_create, fontFamily = BpUi) }
-        }
-        MachineChips()
+        if (DataClient.has("search")) Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) { DField(q, { q = it }, Msg.android_search_hint, Modifier.testTag("home.searchfield")) }
         DLine()
         if (DataClient.locks.isNotEmpty()) LocksStrip(open)
         if (q.isNotBlank() && DataClient.has("search")) { SearchResults(q, open); return@Column }
@@ -1219,17 +1212,27 @@ private fun HomeScreen(open: (String) -> Unit, settings: () -> Unit, hub: () -> 
     }
 }
 
-/** The machine switcher over the lists: one chip each for every machine, this one and each linked one, in the hub's words (none with no linked machine). */
 @Composable
-private fun MachineChips() {
+private fun MenuHead(text: String) = DMono(text, dfaint, 11, Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp))
+/** The title menu's machines: which one's work the lists show, in the hub's own labels (none with no linked machine). */
+@Composable
+private fun MachineItems(dismiss: () -> Unit) {
     val chips = DataClient.chips; if (chips.isEmpty()) return
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 10.dp, end = 10.dp, bottom = 8.dp).testTag("home.machines"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        chips.forEach { c ->
-            Box(Modifier.clip(dShape).border(BorderStroke(1.dp, if (c.on) dcs.primary else dcs.outlineVariant), dShape).clickable { DataClient.pickMachine(c.value) }.padding(horizontal = 10.dp, vertical = 5.dp).alpha(if (c.away && !c.on) .55f else 1f).testTag("home.machine.${c.value.ifEmpty { "all" }}")) {
-                DMono(c.displayLabel + if (c.away) " · " + Msg.android_away else "", if (c.on) dcs.primary else dcs.onSurfaceVariant, 11)
-            }
-        }
+    MenuHead(Msg.machines_switch_show)
+    chips.forEach { c ->
+        DropdownMenuItem(
+            { Text(streamed(c.displayLabel), fontFamily = BpUi, color = if (c.away) dcs.onSurfaceVariant else dcs.onSurface, fontWeight = if (c.on) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            { dismiss(); DataClient.pickMachine(c.value) },
+            Modifier.testTag("home.machine.${c.value.ifEmpty { "all" }}"),
+            leadingIcon = { if (c.on) Icon(Icons.Default.Check, null, tint = dcs.primary, modifier = Modifier.size(16.dp)) else Spacer(Modifier.size(16.dp)) },
+            trailingIcon = {
+                // a hollow square with the word: not told by colour alone
+                if (c.away) Row(verticalAlignment = Alignment.CenterVertically) { Box(Modifier.size(7.dp).border(1.dp, dwarn)); Spacer(Modifier.width(6.dp)); DMono(Msg.fleet_offline, dwarn, 11) }
+                else if (c.value == "@here") DMono(Msg.machines_switch_this, dfaint, 11)
+            },
+        )
     }
+    DLine()
 }
 /** The machine mark of a row: its short name, quiet; dimmer with "away" when that machine did not answer. */
 @Composable
@@ -1658,18 +1661,73 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
             hasSections = DataClient.has("sections"),
         )
     }
+    var runningCommand by remember(id) { mutableStateOf(false) }
+    fun runCommand() {
+        if (runningCommand || uploading.isNotEmpty()) return
+        if (pending.isNotEmpty() || pendingFiles.isNotEmpty()) {
+            notice = Msg.composer_command_attachments
+            return
+        }
+        runningCommand = true
+        notice = ""; existing = null
+        scope.launch { try {
+            val r = DataClient.runCommand(id, draft.trim())
+            when (r.optString("kind")) {
+                "edit" -> put(r.optString("text"))
+                "secret" -> { box = r.optString("name"); put("") }
+                "intent" -> { notice = Msg.intent_saved; put("") }
+                // /project: alone, the Add project screen; made, its first thread opens; a folder that holds something, Add existing under the reason
+                "project" -> { put(""); DataClient.openAddProject = true }
+                // /project <repository address> [message]: Add project's Clone from git on it, the message kept for its first thread
+                "clone" -> { put(""); Clones.ask = CloneAsk(r.optString("repo"), r.optString("text")) }
+                "made" -> {
+                    if (DataClient.field(id).text == draft) put("")
+                    notice = r.optString("note")
+                    r.optString("thread").takeIf { it.isNotEmpty() }?.let { thread ->
+                        val prompt = r.optString("unsent")
+                        if (prompt.isNotEmpty()) DataClient.setField(thread, TextFieldValue(prompt, TextRange(prompt.length)), typed = false)
+                        DataClient.linkTarget = LinkTarget(LinkTarget.Kind.THREAD, thread)
+                    }
+                }
+                "exists" -> { notice = r.optString("error"); existing = r.optString("path") }
+                else -> put("")
+            }
+        } catch (e: Exception) { notice = e.message ?: Msg.android_failed_generic } finally { runningCommand = false } }
+    }
+    var commandMenu by remember(id, field) { mutableStateOf<CommandMenu?>(null) }
+    var selectedCommand by remember(id, field) { mutableIntStateOf(0) }
+    val slash = field.text.trimStart().startsWith("/") && field.selection.collapsed
+    LaunchedEffect(id, field, slash) {
+        if (slash) commandMenu = runCatching { CommandMenu.load(id, field) }.getOrNull()
+    }
+    fun pickCommand(index: Int) {
+        commandMenu?.pick(field.text, index)?.let { DataClient.setField(id, it, typed = false) }
+    }
     var hintsDismissed by remember(id, field.text, field.selection) { mutableStateOf(false) }
     var imeWasUp by remember(id) { mutableStateOf(imeUp) }
     LaunchedEffect(imeUp) {
         if (imeWasUp && !imeUp) hintsDismissed = true
         imeWasUp = imeUp
     }
-    Column(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
-        if (event.key == Key.Escape && event.type == KeyEventType.KeyDown && !hintsDismissed && mentionToken(field) != null) {
+    val commandKeys = Modifier.onPreviewKeyEvent { event ->
+        val count = commandMenu?.items?.size ?: 0
+        if (event.type != KeyEventType.KeyDown || hintsDismissed || field.composition != null) false
+        else if (event.key == Key.Escape && (commandMenu != null || mentionToken(field) != null)) {
             hintsDismissed = true
             true
-        } else false
-    }) {
+        } else if (event.isShiftPressed) false
+        else if (count == 0 && word != null && event.key == Key.Enter) {
+            runCommand()
+            true
+        } else if (count == 0) false
+        else when (event.key) {
+            Key.Tab, Key.Enter -> { pickCommand(selectedCommand); true }
+            Key.DirectionDown -> { selectedCommand = (selectedCommand + 1) % count; true }
+            Key.DirectionUp -> { selectedCommand = (selectedCommand + count - 1) % count; true }
+            else -> false
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
         DBar(
             thread?.title ?: "",
             back,
@@ -1731,7 +1789,8 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                 scope.launch { try { DataClient.cancelOrder(id); order = null } catch (e: Exception) { notice = e.message ?: "" } finally { cancellingOrder = false } }
             }
         }) }
-        if (!hintsDismissed) MentionPopup(field, id) { DataClient.setField(id, it, typed = false) }
+        if (!hintsDismissed) commandMenu?.let { CommandBar(it, selectedCommand, ::pickCommand) }
+        if (!hintsDismissed && commandMenu?.mentions != false) MentionPopup(field, id) { DataClient.setField(id, it, typed = false) }
         DataClient.btw[id]?.let { b -> BtwCard(b) { DataClient.closeBtw(id) } }
         if (queue.isNotEmpty()) {
             // A remote send may label the recipient with the machine's name. The bot directory identifies the bot by this exact thread.
@@ -1798,7 +1857,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                     }
                 }
             }
-            ComposerField(id, field, { DataClient.setField(id, it) }, if (id.contains('~')) Msg.native_bot_message else Msg.android_composer_hint, Modifier.focusRequester(replyBox).testTag("thread.composer"), 6, if (planActive) planTint else dcs.primary)
+            ComposerField(id, field, { DataClient.setField(id, it) }, if (id.contains('~')) Msg.native_bot_message else Msg.android_composer_hint, commandKeys.focusRequester(replyBox).testTag("thread.composer"), 6, if (planActive) planTint else dcs.primary)
             thread?.memory?.let { MemoryBar(it) }
             // the context & usage meter over the composer: tapping opens the Usage & Models sheet
             if (!compactIme) thread?.ctxPct?.takeIf { it >= 0 }?.let { pct ->
@@ -1868,22 +1927,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                         DataClient.send(id, text, imgs, voice = spoken, reply = DataClient.replying[id], files = files)
                         stick = true
                     }
-                    // a command of the composer: the hub runs it; a refusal leaves the draft and says why
-                    else { val text = draft.trim(); scope.launch { try {
-                        val r = DataClient.runCommand(id, text)
-                        when (r.optString("kind")) {
-                            "edit" -> put(r.optString("text"))
-                            "secret" -> { box = r.optString("name"); put("") }
-                            "intent" -> { notice = Msg.intent_saved; put("") }
-                            // /project: alone, the Add project screen; made, its first thread opens; a folder that holds something, Add existing under the reason
-                            "project" -> { put(""); DataClient.openAddProject = true }
-                            // /project <repository address> [message]: Add project's Clone from git on it, the message kept for its first thread
-                            "clone" -> { put(""); Clones.ask = CloneAsk(r.optString("repo"), r.optString("text")) }
-                            "made" -> { put(""); notice = r.optString("note"); r.optString("thread").takeIf { it.isNotEmpty() }?.let { DataClient.linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it) } }
-                            "exists" -> { notice = r.optString("error"); existing = r.optString("path") }
-                            else -> put("")
-                        }
-                    } catch (e: Exception) { notice = e.message ?: Msg.android_failed_generic } } }
+                    else runCommand()
                 }
             }
         }
@@ -2081,8 +2125,7 @@ private fun EntryRow(tid: String, e: DEntry, reveal: (Int) -> Unit, goTo: (Strin
             e.localImages.forEach { PicZoomable(it, 160, zoom = true); Spacer(Modifier.height(4.dp)) }
             e.attachments.filter { e.localImages.isEmpty() }.forEach { PicById(it.id, 160, zoom = true); Spacer(Modifier.height(4.dp)) }
             e.attached.forEach {
-                if (VideoMedia.isVideoName(it.name)) VideoChip(it, Modifier.padding(bottom = 4.dp).testTag("thread.entry.video"))
-                else FileChip(it.name, Modifier.padding(bottom = 4.dp).testTag("thread.entry.file"))
+                MessageFile(it, tid)
             }
             // long-press: Reply, Copy, and Restore to before this when the hub has the snapshot before the turn this message started (asked first, with the snapshot's info)
             var menu by remember { mutableStateOf(false) }; var asking by remember { mutableStateOf(false) }
@@ -2121,6 +2164,9 @@ private fun EntryRow(tid: String, e: DEntry, reveal: (Int) -> Unit, goTo: (Strin
             // the pictures the reply names (the hub lists them as attachments or `images`), tap for the full size
             e.attachments.forEach { Spacer(Modifier.height(6.dp)); PicById(it.id, 240, zoom = true) }
             e.images.forEach { Spacer(Modifier.height(6.dp)); PicByReply(e.id, it, 240, tid) }
+            e.files.filter { it.open == "download" || VideoMedia.isVideoName(it.name) }.forEach {
+                MessageFile(DAttachedFile(it.name, it.path), tid)
+            }
             // the footer: the time, Reply; a long-press on it (the text keeps its own selection) is Reply and Copy
             if (!e.live) { var menu by remember { mutableStateOf(false) }
                 Row(Modifier.padding(top = 4.dp).combinedClickable(onClick = {}, onLongClick = { if (rr != null || canDel) menu = true }), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2849,13 +2895,20 @@ private fun NewThreadScreen(project: String, back: () -> Unit, created: (String)
     }
 }
 
+@Composable private fun MessageFile(file: DAttachedFile, thread: String) {
+    if (VideoMedia.isVideoName(file.name)) VideoChip(file, Modifier.padding(bottom = 4.dp).testTag("thread.entry.video"), thread)
+    else FileChip(file.name, Modifier.padding(bottom = 4.dp).testTag("thread.entry.file"))
+    FileActions(file, thread)
+}
+
 @Composable private fun Pic(b: ByteArray, size: Int) {
     AnimatedPic(b, Modifier.heightIn(max = size.dp).widthIn(max = (size * 1.5).toInt().dp).clip(RoundedCornerShape(8.dp)).border(BorderStroke(1.dp, dcs.outlineVariant), RoundedCornerShape(8.dp)), maxSidePx = PictureDecode.PREVIEW)
 }
 @Composable private fun PicZoomable(bytes: ByteArray, size: Int, zoom: Boolean) {
     var full by remember(bytes) { mutableStateOf(false) }
     Box(if (zoom) Modifier.clickable { full = true }.testTag("thread.image") else Modifier) { Pic(bytes, size) }
-    if (full) ZoomPicDialog({ full = false }) { m, close -> ZoomPic(bytes, m, close) }
+    if (zoom) PictureCopy(bytes)
+    if (full) ZoomPicDialog({ full = false }, { PictureCopy(bytes) }) { m, close -> ZoomPic(bytes, m, close) }
 }
 @Composable private fun PicById(id: String, size: Int, zoom: Boolean = false) {
     var b by remember(id) { mutableStateOf<ByteArray?>(null) }

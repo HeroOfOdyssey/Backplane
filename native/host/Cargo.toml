@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof"]
-default-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof"]
+members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement"]
+default-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement"]
 
 [package]
 name = "backplane-hub"
@@ -66,6 +66,7 @@ bp-md = { path = "crates/bp-md" }
 bp-bundled = { path = "crates/bp-bundled" }
 bp-plat = { path = "crates/bp-plat" }
 bp-kicad-core = { path = "crates/bp-kicad-core" }
+bp-placement = { path = "crates/bp-placement" }
 bp-prof = { path = "crates/bp-prof", optional = true }
 anyhow = "1"
 libc = "0.2"
@@ -102,6 +103,7 @@ trash = "5" # the explorer's Delete to Trash (MIT): FreeDesktop trash, Finder, R
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_RestartManager", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 memchr = "2" # binary marker scan in devprof_gate_tests
 
 [build-dependencies]

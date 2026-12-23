@@ -362,7 +362,7 @@ internal fun mentionToken(field: TextFieldValue): MentionToken? {
         if (sigil !in "@>%#&~$") continue
         if (start > 0 && !text[start - 1].isWhitespace() && text[start - 1] !in "([{\"'`,;") continue
         fun valid(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in "_-" ||
-            (sigil == '&' && c in "/.:+[]") || (sigil == '$' && c == ':')
+            (sigil == '~' && c == '.') || (sigil == '&' && c in "/.:+[]") || (sigil == '$' && c == ':')
         val query = text.substring(start + 1, caret)
         if (query.length > 64 || !query.all(::valid)) return null
         var end = caret
@@ -381,18 +381,29 @@ fun MentionPopup(field: TextFieldValue, thread: String, pick: (TextFieldValue) -
     val q = token.query
     if (sigil == "$" && !DataClient.has("skillrefs")) return
     var items by remember(thread, token.start, token.sigil) { mutableStateOf<List<DataClient.Mention>>(emptyList()) }
-    LaunchedEffect(thread, token) { items = runCatching { DataClient.mentions(q, sigil, if (sigil == "$") thread else "") }.getOrDefault(emptyList()) }
+    val before = if (sigil == "%" || sigil == ">") draft.take(token.start) else ""
+    LaunchedEffect(thread, token, before) { items = runCatching { DataClient.mentions(q, sigil, thread, before) }.getOrDefault(emptyList()) }
     if (items.isEmpty()) return
     Column(Modifier.fillMaxWidth().heightIn(max = 176.dp).clip(dShapeCard).background(dcs.surfaceVariant).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeCard).testTag("mentions").verticalScroll(rememberScrollState())) {
         items.forEach { it ->
             Row(Modifier.fillMaxWidth().clickable {
                 // a picked word is a pill at once: the hub offered it, so it names something (a skill: one the agent has)
-                DataClient.pillPicked(thread, it)
                 val word = it.word.ifEmpty { it.sigil + (if (it.sigil in listOf("@", "#", "&")) it.label else it.id) }
-                pick(token.complete(draft, word))
+                val next = token.complete(draft, word)
+                DataClient.pillPicked(thread, it)
+                pick(next)
             }.heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 // a skill's row: its name whole, then as much of its description as fits
                 if (it.sigil == "$") { DMono(it.label, dcs.onSurface, 12); Spacer(Modifier.width(10.dp)); DMono(it.detail, modifier = Modifier.weight(1f)) }
+                else if (it.sigil == "~" && it.online != null) {
+                    Column(Modifier.weight(1f)) {
+                        DMono(it.word, dcs.onSurface, 12)
+                        DMono(it.detail)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    DMono(if (it.local) Msg.settings_threadenv_local else if (it.online) Msg.enterprise_remote_online else Msg.enterprise_remote_offline,
+                        if (it.online) dok else dcs.onSurfaceVariant)
+                }
                 else { DMono(it.sigil + it.label, dcs.onSurface, 12, Modifier.weight(1f)); DMono(Tr.t(it.detail)) }
             }
         }
@@ -424,7 +435,6 @@ fun RoomScreen(room: DataClient.Room, back: () -> Unit) {
 private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm?) {
     val scope = rememberCoroutineScope()
     var posts by remember(room.id) { mutableStateOf<List<DataClient.Post>>(emptyList()) }
-    var draft by remember(room.id) { mutableStateOf("") }
     suspend fun load() { posts = runCatching { DataClient.roomPosts(room.id) }.getOrDefault(posts) }
     LaunchedEffect(room.id) { while (true) { load(); kotlinx.coroutines.delay(2500) } }
     // Delete post (feature `delete`): a long-press on the person's or a bot's post, asked first; the hub's `room.post.removed` reads the posts again
@@ -442,8 +452,9 @@ private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm
                 val press = if (canDel && MessageDelete.post(room.id, p.id, p.from)) Modifier.combinedClickable(onClick = {}, onLongClick = { deleting = p }) else Modifier
                 if (SwarmUi.isRoomPostMine(p.from)) {
                     Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 12.dp, top = 6.dp, bottom = 6.dp).testTag("room.post.row"), horizontalAlignment = Alignment.End) {
-                        Box(Modifier.clip(dShapeCard).then(press).background(dcs.surfaceContainerHigh).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeCard).padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false, fillWidth = false)
+                        Column(Modifier.clip(dShapeCard).then(press).background(dcs.surfaceContainerHigh).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeCard).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            if (p.text.isNotBlank()) MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false, fillWidth = false)
+                            p.images.forEach { PicByReply(p.id, it, 240) }
                         }
                         Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (p.text.isNotBlank()) CopyButton(p.text, word = true, tag = "room.post.copy", size = 12)
@@ -456,17 +467,14 @@ private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm
                             DMono(p.from, dcs.primary, 11, bold = true)
                             if (p.at > 0L) { Spacer(Modifier.weight(1f)); DMono(dAgo(swarmMs(p.at)), dfaint, 10) }
                         }
-                        MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false)
+                        if (p.text.isNotBlank()) MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false)
+                        p.images.forEach { PicByReply(p.id, it, 240) }
                     }
                 }
             }
         }
         DLine()
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom) {
-            Box(Modifier.weight(1f)) { DField(draft, { draft = it }, Msg.android_room_post_to(room.name), Modifier.testTag("room.composer"), 4, dcs.primary) }
-            Spacer(Modifier.width(8.dp))
-            DBtn(Msg.android_post, true, draft.isNotBlank(), Modifier.testTag("room.post")) { val t = draft; draft = ""; scope.launch { runCatching { DataClient.roomPost(room.id, t) }; load() } }
-        }
+        RoomComposer(room.id, "room", Msg.android_room_post_to(room.name), { text, images -> DataClient.roomPost(room.id, text, images) }) { load() }
     }
 }
 
@@ -582,5 +590,50 @@ fun QueueStrip(tid: String, rows: List<QRow>, recipient: String?, edit: (String)
             }
         }
         if (err.isNotEmpty()) DMono(Tr.t(err), dcs.error, 11)
+    }
+}
+
+/** A hub-selected replacement, with UTF-16 offsets and the exact text to insert. */
+internal data class CommandMenu(val start: Int, val end: Int, val hint: String, val error: String,
+                                val mentions: Boolean, val items: List<Item>) {
+    data class Item(val label: String, val desc: String, val insert: String)
+    fun pick(text: String, index: Int): TextFieldValue? {
+        val row = items.getOrNull(index) ?: return null
+        if (start !in 0..text.length || end !in start..text.length) return null
+        return TextFieldValue(text.replaceRange(start, end, row.insert), TextRange(start + row.insert.length))
+    }
+    companion object {
+        suspend fun load(thread: String, field: TextFieldValue): CommandMenu {
+            val r = DataClient.call("composer.complete", JSONObject().put("thread", thread)
+                .put("text", field.text).put("caret", field.selection.end))
+            return CommandMenu(r.getInt("start"), r.getInt("end"), r.optString("hint"),
+                if (r.optBoolean("showError")) r.optString("error") else "", r.optBoolean("mentions"),
+                r.getJSONArray("items").let { a -> List(a.length()) { a.getJSONObject(it) } }.map { Item(it.optString("label"), it.optString("desc"), it.getString("insert")) })
+        }
+    }
+}
+
+@Composable
+internal fun CommandBar(menu: CommandMenu, selected: Int, pick: (Int) -> Unit) {
+    if (menu.items.isNotEmpty()) {
+        val scroll = rememberScrollState()
+        val rowHeight = with(androidx.compose.ui.platform.LocalDensity.current) { 44.dp.roundToPx() }
+        LaunchedEffect(selected) { scroll.scrollTo((selected - 3).coerceAtLeast(0) * rowHeight) }
+        Column(Modifier.fillMaxWidth().heightIn(max = 176.dp).background(dcs.surfaceVariant)
+            .testTag("command.menu").verticalScroll(scroll)) {
+            menu.items.forEachIndexed { index, row ->
+                Row(Modifier.fillMaxWidth().height(44.dp).clickable { pick(index) }.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    DMono(row.label, if (index == selected) dcs.primary else dcs.onSurface, 12, Modifier.weight(1f), bold = index == selected)
+                    DMono(row.desc, dfaint, 11, Modifier.weight(1f))
+                }
+            }
+        }
+    }
+    if (menu.error.isNotEmpty()) DMono(menu.error, dcs.error, 12, Modifier.padding(horizontal = 12.dp))
+    else if (menu.hint.isNotEmpty()) Row(Modifier.padding(horizontal = 12.dp)) {
+        val split = menu.hint.indexOfAny(charArrayOf('>', ']')) + 1
+        DMono(menu.hint.take(split), dcs.primary, 12, bold = true)
+        DMono(menu.hint.drop(split), dfaint, 12)
     }
 }

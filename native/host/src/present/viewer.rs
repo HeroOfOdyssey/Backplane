@@ -1654,7 +1654,7 @@ pub struct RailSources {
 }
 
 const ROOT_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-const ROOT_SCAN_CAP: usize = 64;
+const ROOT_SCAN_CAP: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
 struct RootStamp {
@@ -1694,7 +1694,7 @@ fn root_stamp(root: &str, extra_dirs: &[std::path::PathBuf]) -> RootStamp {
     RootStamp { mtimes, extra }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RootScan {
     files: crate::files::kicad::project::Files,
     newest: Option<(std::path::PathBuf, std::time::SystemTime)>,
@@ -1720,6 +1720,73 @@ struct CachedRootScan {
 fn root_scan_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedRootScan>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, CachedRootScan>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn root_scan_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+std::thread_local! {
+    static NONBLOCKING_ROOT_SCAN: std::cell::RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While active on the presenter thread (`state.read` held), `cached_root_scan` never blocks on
+/// synchronous directory walks or `fs::metadata` stamp checks: cold misses and stale-stamp checks
+/// run on a background thread and invoke `on_warm` when the cache entry is populated.
+pub(super) struct NonblockingRootScanGuard(Option<std::sync::Arc<dyn Fn() + Send + Sync>>);
+impl NonblockingRootScanGuard {
+    pub(super) fn enter_with(on_warm: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        let prev = NONBLOCKING_ROOT_SCAN.with(|c| c.replace(Some(on_warm)));
+        Self(prev)
+    }
+}
+impl Drop for NonblockingRootScanGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        NONBLOCKING_ROOT_SCAN.with(|c| { *c.borrow_mut() = prev; });
+    }
+}
+
+pub(super) fn root_scan_cached(root: &str) -> bool {
+    if root.is_empty() { return true; }
+    let bgen = crate::files::kicad::project::backend_gen();
+    let g = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    g.get(root).is_some_and(|e| e.backend_gen == bgen)
+}
+
+pub(super) fn warm_root_scan_async_then(root: String, on_warm: impl FnOnce() + Send + 'static) {
+    if root.is_empty() { return; }
+    {
+        let mut inflight = root_scan_inflight().lock().unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(root.clone()) {
+            return;
+        }
+    }
+    struct ClearInflight(String);
+    impl Drop for ClearInflight {
+        fn drop(&mut self) {
+            root_scan_inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+    let root_for_err = root.clone();
+    let spawned = std::thread::Builder::new().name("viewer-sources-warm".into()).spawn(move || {
+        let _clear = ClearInflight(root.clone());
+        let fresh = scan_root_uncached(&root);
+        {
+            let mut guard = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= ROOT_SCAN_CAP && !guard.contains_key(&root) {
+                if let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone()) {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(root, fresh);
+        }
+        on_warm();
+    });
+    if spawned.is_err() {
+        root_scan_inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&root_for_err);
+    }
 }
 
 fn extra_dirs_for(root: &str, files: &crate::files::kicad::project::Files, newest: &Option<(std::path::PathBuf, std::time::SystemTime)>) -> Vec<std::path::PathBuf> {
@@ -1775,7 +1842,7 @@ fn scan_root_uncached(root: &str) -> CachedRootScan {
 fn cached_root_scan(root: &str) -> RootScan { cached_root_scan_every(root, ROOT_STAMP_MIN) }
 
 /// Install a background scan result only if the cache still holds the exact entry (`expected_gen`) that
-/// kicked off the refresh. If `forget_root_scan`, `clear_rail_sources_cache`, or a newer synchronous scan
+/// kicked off the refresh. If `forget_root_scan` or a newer synchronous scan
 /// replaced or removed the entry while the refresh was in flight, discard the stale result.
 fn install_root_refresh(cache: &mut std::collections::HashMap<String, CachedRootScan>, root: String, expected_gen: u64, fresh: CachedRootScan) -> bool {
     if cache.get(&root).is_some_and(|e| e.gen == expected_gen && e.refreshing) {
@@ -1834,20 +1901,51 @@ fn cached_root_scan_every(root: &str, stamp_min: std::time::Duration) -> RootSca
             _ => None,
         }
     };
+    let nb_cb = NONBLOCKING_ROOT_SCAN.with(|c| c.borrow().clone());
     if let Some((scan, entry_gen, check)) = hit {
-        let refresh = match check {
-            None => Some(entry_gen),
-            Some((stamp, extra_dirs, expected_gen)) => (stamp != root_stamp(root, &extra_dirs)).then(|| {
-                // the entry this stamp was read from may have been replaced meanwhile (a refresh, forget_root_scan)
-                let mut guard = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-                match guard.get_mut(root) {
-                    Some(entry) if entry.gen == expected_gen && !entry.refreshing => { entry.refreshing = true; Some(expected_gen) }
-                    _ => None,
+        match check {
+            None => spawn_root_refresh(root, entry_gen),
+            Some((stamp, extra_dirs, expected_gen)) => {
+                if nb_cb.is_some() {
+                    // Offload `root_stamp` metadata checks off `state.read`.
+                    let root_owned = root.to_string();
+                    let _ = std::thread::Builder::new().name("viewer-sources-stamp".into()).spawn(move || {
+                        if stamp != root_stamp(&root_owned, &extra_dirs) {
+                            let should_refresh = {
+                                let mut guard = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                                match guard.get_mut(&root_owned) {
+                                    Some(entry) if entry.gen == expected_gen && !entry.refreshing => {
+                                        entry.refreshing = true;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if should_refresh {
+                                let fresh = scan_root_uncached(&root_owned);
+                                let mut g = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                                install_root_refresh(&mut g, root_owned, expected_gen, fresh);
+                            }
+                        }
+                    });
+                } else if stamp != root_stamp(root, &extra_dirs) {
+                    let refresh = {
+                        // the entry this stamp was read from may have been replaced meanwhile (a refresh, forget_root_scan)
+                        let mut guard = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.get_mut(root) {
+                            Some(entry) if entry.gen == expected_gen && !entry.refreshing => { entry.refreshing = true; Some(expected_gen) }
+                            _ => None,
+                        }
+                    };
+                    if let Some(expected_gen) = refresh { spawn_root_refresh(root, expected_gen); }
                 }
-            }).flatten(),
-        };
-        if let Some(expected_gen) = refresh { spawn_root_refresh(root, expected_gen); }
+            }
+        }
         return scan;
+    }
+    if let Some(cb) = nb_cb {
+        warm_root_scan_async_then(root.to_string(), move || cb());
+        return RootScan::default();
     }
     let fresh = scan_root_uncached(root);
     let scan = fresh.scan.clone();
@@ -1859,14 +1957,6 @@ fn cached_root_scan_every(root: &str, stamp_min: std::time::Duration) -> RootSca
     }
     guard.insert(root.to_string(), fresh);
     scan
-}
-
-#[cfg(test)]
-pub(crate) fn clear_rail_sources_cache() {
-    root_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    resolve_pro_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    files_dir_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    shown_gerber_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -5420,7 +5510,7 @@ mod tests {
 
     /// A burst of pictures of one root shares one stamp of the disk (ROOT_STAMP_MIN), a change on disk is still seen and scanned behind
     /// the caller, and an entry under refresh is served as it is. The decision is tested on an entry of the test's own: the cache is the
-    /// process's, and a parallel test may empty it (clear_rail_sources_cache) or push this root out (ROOT_SCAN_CAP).
+    /// process's, and a parallel test may push this root out (ROOT_SCAN_CAP).
     #[test] fn root_scan_stamps_the_disk_once_per_interval_and_still_sees_a_change_bench() {
         let d = crate::plat::tmp::dir("root-stamp"); let root = d.to_string_lossy().into_owned();
         std::fs::write(d.join("p.kicad_pro"), "{}").unwrap();
@@ -5755,7 +5845,8 @@ mod tests {
         std::fs::write(d.join("board.kicad_pro"), "{}").unwrap();
         std::fs::write(d.join("board.kicad_pcb"), "(kicad_pcb)").unwrap();
         std::fs::write(d.join("board.kicad_sch"), "(kicad_sch)").unwrap();
-        clear_rail_sources_cache();
+        // A process-wide clear also evicts other tests' in-flight warmups.
+        forget_root_scan(&root);
 
         let t_cold = std::time::Instant::now();
         let s_cold = rail_sources(&root);
@@ -5891,6 +5982,57 @@ mod tests {
         assert_eq!(f3.len(), 1);
         assert!(f3[0].ends_with("b-job.gbrjob"), "expected job file after invalidation, got {f3:?}");
 
+        forget_root_scan(&root);
+    }
+
+    #[test]
+    fn nonblocking_root_scan_guard_zero_blocking_disk_io_and_warms_async_bench() {
+        let d = crate::plat::tmp::dir("viewer-nb-root-scan");
+        let root = d.to_string_lossy().replace('\\', "/");
+        std::fs::write(d.join("board.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::write(d.join("board.kicad_pro"), "{}").unwrap();
+        // Add 200 extra files to make a cold directory walk measurable.
+        for i in 0..200 {
+            std::fs::write(d.join(format!("extra_{i:03}.txt")), "x").unwrap();
+        }
+        forget_root_scan(&root);
+
+        // Baseline: synchronous cold scan on state.read.
+        let t_sync = std::time::Instant::now();
+        let sync_scan = cached_root_scan(&root);
+        let sync_us = t_sync.elapsed().as_secs_f64() * 1e6;
+        assert!(sync_scan.has_project_sch);
+        forget_root_scan(&root);
+
+        // Nonblocking guard: cold miss returns immediately in microseconds without blocking on disk,
+        // and warms the cache on a background thread, invoking `on_warm`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let warmed_root = root.clone();
+        let t_nb = std::time::Instant::now();
+        {
+            let _g = NonblockingRootScanGuard::enter_with(std::sync::Arc::new(move || {
+                // Inspect the entry installed before the callback. A later lookup can
+                // miss if another test changes the global backend generation, or
+                // hide a failed warmup by falling back to a synchronous scan.
+                let cache = root_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tx.send(cache.get(&warmed_root).map(|entry| entry.scan.clone()));
+            }));
+            let immediate = cached_root_scan(&root);
+            assert!(!immediate.has_project_sch, "nonblocking cold miss must return empty default immediately");
+        }
+        let nb_us = t_nb.elapsed().as_secs_f64() * 1e6;
+        let warm_scan = rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("background root scan must fire on_warm")
+            .expect("root must be cached before on_warm");
+        assert_eq!(warm_scan.files.pcb, sync_scan.files.pcb);
+        assert_eq!(warm_scan.files.sch, sync_scan.files.sch);
+        assert_eq!(warm_scan.has_project_sch, sync_scan.has_project_sch);
+
+        eprintln!(
+            "BENCH_VIEWER_ROOT_SCAN (203 files): before_sync_cold={sync_us:.1}us -> after_nonblocking={nb_us:.1}us ({:.1}x)",
+            sync_us / nb_us.max(0.1)
+        );
         forget_root_scan(&root);
     }
 }

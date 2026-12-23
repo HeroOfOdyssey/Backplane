@@ -25,7 +25,9 @@ pub struct Mirrors { st: RwLock<HashMap<String, State>>, names: OnceLock<Names>,
     gen: std::sync::atomic::AtomicU64,
     /// moves only when mirror state read by `view.enrich` / `view_bots_meta` changes (`here`, `away`, `forget`/`clear`, or mirrored `BotSet`/`BotDeleted`)
     enrich_gen: std::sync::atomic::AtomicU64,
-    published: std::sync::atomic::AtomicU64 }
+    published: std::sync::atomic::AtomicU64,
+    /// the machines' labels as last made (`labels`)
+    labels: RwLock<Option<Labels>> }
 
 impl Mirrors {
     pub fn set_names(&self, n: Names) { let _ = self.names.set(n); }
@@ -68,6 +70,10 @@ impl Mirrors {
     pub fn with_thread<R>(&self, id: &str, f: impl FnOnce(&State) -> R) -> Option<R> {
         let g = self.st.read().unwrap();
         g.values().find(|s| s.threads.get(id).map_or(false, |t| !t.deleted)).map(f)
+    }
+    /// Read one paired machine by link, independent of renames and duplicate display names.
+    pub fn with_link<R>(&self, link: &str, f: impl FnOnce(&State) -> R) -> Option<R> {
+        self.st.read().unwrap().get(link).map(f)
     }
     /// A link's history was replaced.
     pub fn forget(&self, link: &str) {
@@ -175,8 +181,25 @@ static REPO_REL_CACHE: OnceLock<RwLock<HashMap<String, (std::time::Instant, Stri
 static ORIGIN_CACHE: OnceLock<RwLock<HashMap<String, (std::time::Instant, String)>>> = OnceLock::new();
 static ROOTS_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ROOTS_WARM_INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MISSING_ROOTS_PENDING: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static MISSING_ROOTS_CALLBACKS: OnceLock<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+static MISSING_ROOTS_INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Monotonic generation bumped whenever `ORIGIN_CACHE` or `REPO_REL_CACHE` inserts a new root or changes an existing value.
+std::thread_local! {
+    static NONBLOCKING_ROOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// While held on the presenter thread, `origin_of_root`, `repo_rel_of_root`, and `origins_and_rels_of_roots`
+/// never perform synchronous disk/git-config reads on a cold cache miss; they return `""` while the
+/// single-flight background warmer populates the cache and calls back to redraw views if anything changed.
+pub struct NonblockingRootsGuard(bool);
+impl NonblockingRootsGuard {
+    pub fn enter() -> Self { Self(NONBLOCKING_ROOTS.with(|c| c.replace(true))) }
+}
+impl Drop for NonblockingRootsGuard {
+    fn drop(&mut self) { NONBLOCKING_ROOTS.with(|c| c.set(self.0)); }
+}
+
+/// Monotonic generation bumped whenever `ORIGIN_CACHE` or `REPO_REL_CACHE` inserts a non-empty root or changes an existing value.
 pub fn roots_cache_gen() -> u64 { ROOTS_CACHE_GEN.load(std::sync::atomic::Ordering::Relaxed) }
 
 fn compute_repo_rel(root: &str) -> String {
@@ -192,11 +215,12 @@ pub fn repo_rel_of_root(root: &str) -> String {
     if root.is_empty() { return String::new() }
     let c = REPO_REL_CACHE.get_or_init(Default::default);
     if let Some((_, r)) = c.read().unwrap().get(root) { return r.clone() }
+    if NONBLOCKING_ROOTS.with(|nb| nb.get()) { return String::new() }
     let r = compute_repo_rel(root);
     let changed = {
         let mut w = c.write().unwrap();
         let prev = w.insert(root.to_string(), (std::time::Instant::now(), r.clone()));
-        prev.map_or(true, |(_, old)| old != r)
+        prev.map_or(!r.is_empty(), |(_, old)| old != r)
     };
     if changed { ROOTS_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     r
@@ -231,7 +255,7 @@ fn warm_project_roots_inner(roots: &[String]) -> bool {
         let mut w = oc.write().unwrap();
         for (r, v) in updates {
             let prev = w.insert(r, (now, v.clone()));
-            if prev.map_or(true, |(_, old)| old != v) { changed = true; }
+            if prev.map_or(!v.is_empty(), |(_, old)| old != v) { changed = true; }
         }
     }
     if !due_rels.is_empty() {
@@ -240,7 +264,7 @@ fn warm_project_roots_inner(roots: &[String]) -> bool {
         let mut w = rc.write().unwrap();
         for (r, v) in updates {
             let prev = w.insert(r, (now, v.clone()));
-            if prev.map_or(true, |(_, old)| old != v) { changed = true; }
+            if prev.map_or(!v.is_empty(), |(_, old)| old != v) { changed = true; }
         }
     }
     if changed {
@@ -265,9 +289,9 @@ pub fn missing_project_roots<'a>(roots: impl IntoIterator<Item = &'a str>) -> Ve
 }
 /// Synchronously populate `ORIGIN_CACHE` and `REPO_REL_CACHE` only for roots currently absent from
 /// those caches (leaving expired entries to stale-while-revalidate `warm_project_roots_async`).
-/// Intended to be called off `state.read` before `present.recent.join` / `present.timeline`.
-pub fn warm_missing_roots(roots: &[String]) {
-    if roots.is_empty() { return }
+/// Returns `true` iff any cached origin or repo_rel differed from the cold-miss default (`""`).
+fn warm_missing_roots_inner(roots: &[String]) -> bool {
+    if roots.is_empty() { return false }
     let oc = ORIGIN_CACHE.get_or_init(Default::default);
     let rc = REPO_REL_CACHE.get_or_init(Default::default);
     let missing_origins: Vec<String> = {
@@ -285,7 +309,7 @@ pub fn warm_missing_roots(roots: &[String]) {
         let mut w = oc.write().unwrap();
         for (r, v) in updates {
             let prev = w.insert(r, (now, v.clone()));
-            if prev.map_or(true, |(_, old)| old != v) { changed = true; }
+            if prev.map_or(!v.is_empty(), |(_, old)| old != v) { changed = true; }
         }
     }
     if !missing_rels.is_empty() {
@@ -294,15 +318,77 @@ pub fn warm_missing_roots(roots: &[String]) {
         let mut w = rc.write().unwrap();
         for (r, v) in updates {
             let prev = w.insert(r, (now, v.clone()));
-            if prev.map_or(true, |(_, old)| old != v) { changed = true; }
+            if prev.map_or(!v.is_empty(), |(_, old)| old != v) { changed = true; }
         }
     }
     if changed {
         ROOTS_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    changed
+}
+pub fn warm_missing_roots(roots: &[String]) {
+    let _ = warm_missing_roots_inner(roots);
+}
+/// Non-blocking single-flight warmer for cold-miss project roots: coalesces pending roots onto one
+/// background worker and invokes `on_changed` when any newly discovered origin or repo_rel is non-empty.
+pub fn warm_missing_roots_async_then(roots: Vec<String>, on_changed: impl FnOnce() + Send + 'static) {
+    if roots.is_empty() { return }
+    {
+        let mut pending = MISSING_ROOTS_PENDING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        for r in roots {
+            if !r.is_empty() { pending.insert(r); }
+        }
+    }
+    {
+        let mut cbs = MISSING_ROOTS_CALLBACKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if cbs.len() < 8 { cbs.push(Box::new(on_changed)); }
+    }
+    if MISSING_ROOTS_INFLIGHT.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { MISSING_ROOTS_INFLIGHT.store(false, std::sync::atomic::Ordering::Release); }
+    }
+    let work = move || {
+        let mut _guard = Some(Reset);
+        let mut any_changed = false;
+        loop {
+            let batch: Vec<String> = {
+                let mut p = MISSING_ROOTS_PENDING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                p.drain().collect()
+            };
+            if batch.is_empty() {
+                drop(_guard.take());
+                let more = !MISSING_ROOTS_PENDING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if more && MISSING_ROOTS_INFLIGHT.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+                    _guard = Some(Reset);
+                    continue;
+                }
+                break;
+            }
+            if warm_missing_roots_inner(&batch) { any_changed = true; }
+        }
+        let cbs: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut g = MISSING_ROOTS_CALLBACKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        if any_changed {
+            for cb in cbs { cb(); }
+        }
+    };
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn_blocking(work);
+    } else {
+        std::thread::spawn(work);
+    }
 }
 /// Stale-while-revalidate background refresh of `origin_of_root` / `repo_rel_of_root` for `roots`, guarded by `ROOTS_WARM_INFLIGHT`.
 pub fn warm_project_roots_async(roots: Vec<String>) {
+    warm_project_roots_async_then(roots, || {});
+}
+/// Like `warm_project_roots_async`, invoking `on_changed` if any refreshed origin or repo_rel changed.
+pub fn warm_project_roots_async_then(roots: Vec<String>, on_changed: impl FnOnce() + Send + 'static) {
     if roots.is_empty() { return }
     if ROOTS_WARM_INFLIGHT.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
         return;
@@ -313,7 +399,9 @@ pub fn warm_project_roots_async(roots: Vec<String>) {
     }
     let work = move || {
         let _guard = Reset;
-        warm_project_roots(&roots);
+        if warm_project_roots_inner(&roots) {
+            on_changed();
+        }
     };
     if let Ok(h) = tokio::runtime::Handle::try_current() {
         h.spawn_blocking(work);
@@ -340,10 +428,11 @@ pub fn origins_and_rels_of_roots(roots: &[&str]) -> HashMap<String, (String, Str
             if let Some((_, rel)) = rc.get(*r) { rels[i] = Some(rel.clone()); }
         }
     }
+    let nb = NONBLOCKING_ROOTS.with(|c| c.get());
     let mut out = HashMap::with_capacity(roots.len());
     for (i, r) in roots.iter().enumerate() {
-        let o = origins[i].take().unwrap_or_else(|| origin_of_root(r));
-        let rel = rels[i].take().unwrap_or_else(|| repo_rel_of_root(r));
+        let o = origins[i].take().unwrap_or_else(|| if nb { String::new() } else { origin_of_root(r) });
+        let rel = rels[i].take().unwrap_or_else(|| if nb { String::new() } else { repo_rel_of_root(r) });
         out.insert((*r).to_string(), (o, rel));
     }
     out
@@ -419,11 +508,12 @@ pub fn origin_of_root(root: &str) -> String {
     if root.is_empty() { return String::new() }
     let c = ORIGIN_CACHE.get_or_init(Default::default);
     if let Some((_, o)) = c.read().unwrap().get(root) { return o.clone() }
+    if NONBLOCKING_ROOTS.with(|nb| nb.get()) { return String::new() }
     let o = compute_origin(root);
     let changed = {
         let mut w = c.write().unwrap();
         let prev = w.insert(root.to_string(), (std::time::Instant::now(), o.clone()));
-        prev.map_or(true, |(_, old)| old != o)
+        prev.map_or(!o.is_empty(), |(_, old)| old != o)
     };
     if changed { ROOTS_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     o
@@ -483,16 +573,50 @@ impl Mirrors {
         let g = self.gen.load(Relaxed);
         if self.published.swap(g, Relaxed) != g { hub.set_info("mirrors.gen", &g.to_string()).await; }
     }
-    /// The marker of a shown machine, by its name (`mark_of`).
+    /// The marker of a shown machine, by its name (`mark_of`), labelled among all of them (`labels`).
     pub fn mark(&self, machine: &str) -> Value {
-        let names = self.names.get().map(|n| n()).unwrap_or_default();
+        let names = self.names();
+        self.mark_in(machine, &names, &self.labels_with(&names))
+    }
+    fn mark_in(&self, machine: &str, names: &[(String, String)], labels: &HashMap<String, String>) -> Value {
         let away = names.iter().any(|(l, n)| n == machine && self.away.read().unwrap().contains(l));
-        mark_of(machine, away)
+        match labels.get(machine) { Some(short) => mark_as(machine, short, away), None => mark_of(machine, away) }
+    }
+    /// `mark` of each of these machines, by name, from one reading of the fleet.
+    pub fn marks<'a>(&self, machines: impl IntoIterator<Item = &'a str>) -> HashMap<String, Value> {
+        let names = self.names();
+        let labels = self.labels_with(&names);
+        machines.into_iter().map(|n| (n.to_string(), self.mark_in(n, &names, &labels))).collect()
+    }
+    /// What each machine is called where room is short (`machine_label`): this one, the shown linked ones and those only the registry knows, so
+    /// a machine reads the same in the switcher, on a row and in a menu.
+    pub fn labels(&self) -> Arc<HashMap<String, String>> { self.labels_with(&self.names()) }
+    fn labels_with(&self, names: &[(String, String)]) -> Arc<HashMap<String, String>> {
+        let reg = crate::net::registry::cached_arc();
+        let here = self.here.read().unwrap();
+        if let Some(l) = &*self.labels.read().unwrap() { if l.here == *here && l.names.iter().eq(names.iter().map(|(_, n)| n)) && Arc::ptr_eq(&l.reg, &reg) { return l.of.clone() } }
+        let of = Arc::new(crate::machine_label::labels(std::iter::once(here.as_str()).chain(names.iter().map(|(_, n)| n.as_str())).chain(reg.iter().flat_map(|p| p.machines.iter().map(|m| m.machine.as_str())))));
+        *self.labels.write().unwrap() = Some(Labels { here: here.clone(), names: names.iter().map(|(_, n)| n.clone()).collect(), reg, of: of.clone() });
+        of
+    }
+    /// The machine chips of merged projects with their machines' labels (`merged_projects` sees one project's machines at a time).
+    pub fn label_chips(&self, list: &mut [crate::present::merged::MergedProject]) {
+        let labels = self.labels();
+        for p in list {
+            if p.machines.iter().all(|c| labels.get(c["name"].as_str().unwrap_or("")).map_or(true, |l| c["short"] == l.as_str())) { continue }
+            for c in Arc::make_mut(&mut p.machines).iter_mut() {
+                let Some(l) = c["name"].as_str().and_then(|n| labels.get(n)) else { continue };
+                if c["note"].as_str().is_some_and(|n| !n.is_empty()) { c["note"] = serde_json::json!(format!("{l} is off")) }
+                for (k, v) in words(l) { c[k] = Value::String(v) }
+            }
+        }
     }
 }
-/// A machine's name as short as a sidebar row shows it: its first DNS label (`framework-1.tail.ts.net` -> `framework-1`); a long
-/// one is its initial.
-pub fn short_name(name: &str) -> String {
+/// `Mirrors::labels` and what they were made from.
+struct Labels { here: String, names: Vec<String>, reg: Arc<Vec<crate::present::merged::RegProject>>, of: Arc<HashMap<String, String>> }
+/// How a stored project key names its machine (`present::merged::key_of`), and so never changed: pins and groups are kept under it. Two long names
+/// can be one letter here; what a person reads is `machine_label`'s.
+pub fn key_name(name: &str) -> String {
     let first = name.split('.').next().unwrap_or("").trim();
     if first.chars().count() <= 12 { first.to_string() } else { first.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default() }
 }
@@ -502,9 +626,16 @@ pub fn short_name(name: &str) -> String {
 /// ("runs on desktop") under the composer: where an agent sent from there runs. One wording everywhere, the phones' too (docs/PHONE-DATA.md).
 pub fn mark_of(machine: &str, away: bool) -> Value {
     if machine.is_empty() { return Value::Null }
-    let short = short_name(machine);
-    serde_json::json!({"name": machine, "short": short, "away": away, "label": format!("on {short}"), "runs": format!("runs on {short}")})
+    mark_as(machine, &crate::machine_label::label(machine), away)
 }
+fn mark_as(machine: &str, short: &str, away: bool) -> Value {
+    if machine.is_empty() { return Value::Null }
+    let mut m = serde_json::json!({"name": machine, "away": away});
+    for (k, v) in words(short) { m[k] = Value::String(v) }
+    m
+}
+/// A marker's words for a machine's label.
+fn words(short: &str) -> [(&'static str, String); 3] { [("short", short.to_string()), ("label", format!("on {short}")), ("runs", format!("runs on {short}"))] }
 
 /// The thread a link names (`backplane://thread/<id>`), as this hub opens it: one of this machine by its id; one of a linked machine as
 /// `<link>~<id>`, whether the link names that machine by its link id or by its name (`framework-1~t9`, the full or the short name), once
@@ -514,10 +645,10 @@ pub fn thread_ref(id: &str, here: &str, local: &dyn Fn(&str) -> bool, far: &[(St
     let Some((m, t)) = id.split_once('~') else { return local(id).then(|| id.to_string()) };
     if m.is_empty() || t.is_empty() { return None }
     if far.iter().any(|(_, st)| live(st, id)) { return Some(id.to_string()) }
-    let named = |n: &str| !n.is_empty() && (n.eq_ignore_ascii_case(m) || short_name(n).eq_ignore_ascii_case(m));
-    if let Some((_, st)) = far.iter().find(|(n, _)| named(n)) {
-        return st.threads.keys().find(|k| k.split_once('~').map_or(false, |(_, x)| x == t) && live(st, k)).cloned()
-    }
+    let named = |n: &str| crate::machine_label::answers_to(n, m) || key_name(n).eq_ignore_ascii_case(m); // (links written before the labels name a machine as its key does)
+    // more than one machine may answer to a short name: the one that has the thread
+    let on = |st: &crate::state::State| st.threads.keys().find(|k| k.split_once('~').map_or(false, |(_, x)| x == t) && live(st, k)).cloned();
+    if let Some(id) = far.iter().filter(|(n, _)| named(n)).find_map(|(_, st)| on(st)) { return Some(id) }
     (named(here) && local(t)).then(|| t.to_string())
 }
 
@@ -689,7 +820,30 @@ mod origin_tests {
     #[test] fn a_marker_is_short_on_the_row_and_full_in_the_header_and_none_for_this_machine() {
         assert_eq!(mark_of("", false), Value::Null);
         assert_eq!(mark_of("framework-1.tail9e0cf2.ts.net", true), serde_json::json!({"name":"framework-1.tail9e0cf2.ts.net","short":"framework-1","away":true,"label":"on framework-1","runs":"runs on framework-1"}));
-        assert_eq!(short_name("a-very-long-machine-name"), "A"); assert_eq!(short_name("desk"), "desk");
+        assert_eq!(key_name("a-very-long-machine-name"), "A", "stored keys stay as they were"); assert_eq!(key_name("desk"), "desk");
+    }
+    #[test] fn every_machine_shown_has_its_own_label_wherever_it_is_marked() {
+        let m = Mirrors::default(); m.set_here("desktop");
+        m.set_names(Arc::new(|| vec![("L".into(), "alex-cloud-hub".into()), ("M".into(), "alex-cloud-hub-2".into()), ("N".into(), "bot-home".into())]));
+        m.set_away("M", true);
+        assert_eq!(m.mark("alex-cloud-hub"), serde_json::json!({"name":"alex-cloud-hub","short":"cloud-hub","away":false,"label":"on cloud-hub","runs":"runs on cloud-hub"}));
+        assert_eq!(m.marks(["alex-cloud-hub", "alex-cloud-hub-2"]), ["alex-cloud-hub", "alex-cloud-hub-2"].map(|n| (n.to_string(), m.mark(n))).into());
+        assert_eq!((m.mark("alex-cloud-hub-2")["short"].clone(), m.mark("alex-cloud-hub-2")["away"].clone()), ("cloud-hub-2".into(), true.into()));
+        // a project on both, one of them away: its chips read as the marks do
+        let mut st = [crate::state::State::new(), crate::state::State::new()];
+        for (s, l) in st.iter_mut().zip(["L", "M"]) { s.lean = true; s.apply(&serde_json::json!({"$":"ProjectCreated","id":format!("{l}~p1"),"title":"P","root":"/r","at":1})); }
+        let far = vec![("alex-cloud-hub".to_string(), &st[0]), ("alex-cloud-hub-2".to_string(), &st[1])];
+        let here = crate::state::State::new();
+        let mut list = crate::present::merged::merged_projects(&here, &far, &|n| n.ends_with('2'), &|_| "github.com/o/r".into(), "desktop", &[]);
+        m.label_chips(&mut list);
+        let c = &list[0].machines; assert_eq!(c.iter().map(|c| c["short"].as_str().unwrap()).collect::<Vec<_>>(), ["cloud-hub", "cloud-hub-2"]);
+        assert_eq!((c[0]["note"].as_str(), c[1]["note"].as_str(), c[1]["label"].as_str()), (Some(""), Some("cloud-hub-2 is off"), Some("on cloud-hub-2")));
+    }
+    #[test] fn a_link_naming_two_machines_alike_opens_the_one_with_the_thread() {
+        let mk = |id: &str| { let mut f = crate::state::State::new(); f.lean = true; f.apply(&serde_json::json!({"$":"ThreadCreated","id":id,"project":"p","title":"T","at":2})); f };
+        let (a, b) = (mk("L~t1"), mk("M~t2"));
+        let far = vec![("alex-cloud-hub".to_string(), &a), ("alex-cloud-hub-2".to_string(), &b)];
+        for id in ["A~t2", "cloud-hub-2~t2", "alex-cloud-hub-2~t2"] { assert_eq!(thread_ref(id, "desk", &|_| false, &far).as_deref(), Some("M~t2"), "{id}") }
     }
     #[test] fn warm_project_roots_keeps_gen_stable_when_unchanged() {
         let d = crate::plat::tmp::dir("mirror-warm-gen");

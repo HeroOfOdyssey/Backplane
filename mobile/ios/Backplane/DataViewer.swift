@@ -23,8 +23,9 @@ struct DBoardRow: Decodable, Equatable, Identifiable { var label: String; var va
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); label = c.str(.label); value = c.str(.value); isDefault = c.bool(.isDefault); pcb = c.str(.pcb); sch = c.str(.sch); project = c.str(.project) } }
 struct DProjectFiles: Decodable { var root: String; var pcb: String; var sch: String; var cad: String; var edaBackends: [String]; var boards: [DBoardRow]
     var activeBoard: String
-    enum CodingKeys: String, CodingKey { case root, pcb, sch, cad, edaBackends, boards, activeBoard }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); root = c.str(.root); pcb = c.str(.pcb); sch = c.str(.sch); cad = c.str(.cad); edaBackends = (try? c.decode([String].self, forKey: .edaBackends)) ?? []; boards = (try? c.decode([DBoardRow].self, forKey: .boards)) ?? []; activeBoard = c.str(.activeBoard) }
+    var sexcrandr: Bool
+    enum CodingKeys: String, CodingKey { case root, pcb, sch, cad, edaBackends, boards, activeBoard, sexcrandr }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); root = c.str(.root); pcb = c.str(.pcb); sch = c.str(.sch); cad = c.str(.cad); edaBackends = (try? c.decode([String].self, forKey: .edaBackends)) ?? []; boards = (try? c.decode([DBoardRow].self, forKey: .boards)) ?? []; activeBoard = c.str(.activeBoard); sexcrandr = c.bool(.sexcrandr) }
     func board(_ picked: String) -> DBoardRow? {
         let key = BoardPreference.resolve(boards.map(\.value), explicit: picked, saved: "",
                                           active: activeBoard, projectDefault: boards.first(where: \.isDefault)?.value ?? "")
@@ -458,6 +459,11 @@ struct DataViewerView: View {
             }
             let board = files?.board(boardPick)
             let pcbPath = target?.tab == "Board" ? target!.path : (board?.pcb ?? "")
+            if let path = RenderBoard.path(tab: tab, explicit: target?.tab == "Board" ? target?.path : nil,
+                                           selected: board?.pcb, fallback: files?.pcb) {
+                RenderHeader(client: client, thread: thread.id, pcb: path, supported: files?.sexcrandr == true)
+                    .id(client.usingKey + "|" + thread.id + "|" + path)
+            }
             let schPath = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (board?.sch ?? "") : sheetPick)
             let pickerLayout = verticalSize == .compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             if verticalSize != .compact || mgmtOpen.isEmpty {
@@ -2290,6 +2296,7 @@ struct EditorMenu: View {
         .sheet(isPresented: Binding(get: { share != nil }, set: { if !$0 { share = nil } })) {
             if let share {
                 let name = String(sharePath.split(separator: "/").last ?? "file")
+                DFileCopy { await DDownloads.clipboardFile(share, name: name) }
                 ShareLink(item: DSharedFile(name: name, data: share), preview: SharePreview(name)) {
                     Label(Tr.k("ios.share") + " " + name, systemImage: "square.and.arrow.up")
                 }.presentationDetents([.medium])
@@ -2469,8 +2476,13 @@ struct DataFilePreview: View {
                         .buttonStyle(DButton(primary: !previewHTML, compact: true))
                         .accessibilityIdentifier("data.preview.html.toggle")
                 }
+            }
+            FlowRow {
                 // the file itself, to keep or open in another app (docs/file-links.md: the Files tab's Download, `/files/get`)
                 Button(Tr.t("Download")) { DDownloads.shared.project(thread: thread.id, path: path) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("data.preview.download")
+                if let d = data {
+                    DFileCopy { await DDownloads.clipboardFile(d, name: (path as NSString).lastPathComponent) }
+                }
                 // the OS share sheet with the file itself (Open in / Share)
                 if let d = data { ShareLink(item: DSharedFile(name: path.split(separator: "/").last.map(String.init) ?? path, data: d), preview: SharePreview(path.split(separator: "/").last.map(String.init) ?? path)) { Text(Tr.t("Share")) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("data.preview.share") }
             }

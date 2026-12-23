@@ -355,11 +355,11 @@ struct DNewOn: Codable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey { case value, label, away }
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); value = c.str(.value); label = c.str(.label); away = c.bool(.away) }
 }
-/// A chip of the machine switcher over the lists: "" every machine, "@here" this one, else a linked machine's name.
+/// A row of the machine switcher (the title's menu): "" every machine, "@here" this one, else a linked machine's name.
 struct DChip: Codable, Equatable, Identifiable {
     var value: String; var label: String; var on: Bool; var away: Bool; var hint: String
     var id: String { value }
-    var displayLabel: String { value.isEmpty || (value == "@here" && label == "This machine") ? Tr.t(label) : label }
+    var displayLabel: String { value.isEmpty ? Tr.t("All machines") : value == "@here" && label == "This machine" ? Tr.t(label) : label }
     var displayHint: String {
         if hint.isEmpty { return displayLabel }
         if value.isEmpty || (value == "@here" && hint == "This machine") { return Tr.t(hint) }
@@ -560,8 +560,9 @@ struct DDirectory: Decodable { var bots: [DBot]; var rooms: [DRoom]
 struct DPost: Decodable, Identifiable {
     var id: String; var from: String; var text: String; var at: Int
     var copy: [DCopyPiece]?   // its code to copy, as the hub lists it; nil: the phone's own rules (Copyable.spans)
-    enum CodingKeys: String, CodingKey { case id, from, text, at, copy }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); from = c.str(.from); text = c.str(.text); at = c.int(.at); copy = try? c.decode([DCopyPiece].self, forKey: .copy) }
+    var images: [String]
+    enum CodingKeys: String, CodingKey { case id, from, text, at, copy, images }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); from = c.str(.from); text = c.str(.text); at = c.int(.at); images = (try? c.decode([String].self, forKey: .images)) ?? []; copy = try? c.decode([DCopyPiece].self, forKey: .copy) }
 }
 struct DPosts: Decodable { var posts: [DPost]
     enum CodingKeys: String, CodingKey { case posts }
@@ -697,8 +698,10 @@ struct DNewThreadChoice: Equatable {
 struct DMention: Decodable, Identifiable {
     var sigil: String; var mid: String; var label: String; var detail: String; var id: String { sigil + mid }
     var word: String   // what goes in the draft, the desktop's word (`>bom-review`, `%demo`): what /give and the reference cards read; "" from an older hub
-    enum CodingKeys: String, CodingKey { case sigil, id, label, detail, word }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); sigil = c.str(.sigil); mid = c.str(.id); label = c.str(.label); detail = c.str(.detail); word = c.str(.word) }
+    var online: Bool?
+    var local: Bool
+    enum CodingKeys: String, CodingKey { case sigil, id, label, detail, word, online, local }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); sigil = c.str(.sigil); mid = c.str(.id); label = c.str(.label); detail = c.str(.detail); word = c.str(.word); online = try? c.decode(Bool.self, forKey: .online); local = c.bool(.local) }
     /// The word a pick puts in the draft: the hub's `word`, else (an older hub) the sigil and the name.
     var written: String { !word.isEmpty ? word : sigil + ((sigil == "@" || sigil == "#" || sigil == "&" || sigil == "$") ? label : mid) }
 }
@@ -935,10 +938,6 @@ struct DFleet: Decodable, Equatable {
     }
     func line() -> (text: String, attention: Bool)? {
         return Tr.said(labelKey, DPresenceArg.vars(args)).map { ($0, tone == "attention") }
-    }
-    /// The home-screen / sidebar fleet bar: hidden when all machines are already on the same version (`calm`).
-    func bannerLine() -> (text: String, attention: Bool)? {
-        calm ? nil : line()
     }
 }
 /// The second-machine prompt (feature `secondmachine`, docs/PHONE-DATA.md): a machine paired after the bot got its home, and the question

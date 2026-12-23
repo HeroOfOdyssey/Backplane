@@ -1,0 +1,274 @@
+import { mediaCopyButton } from "../media-copy";
+import { t, trs } from "../i18n";
+import type { HubClient } from "../ws";
+
+interface Reply {
+  phase: string;
+  shots?: string[];
+  step?: number;
+  total?: number;
+  job?: string;
+  blob?: string;
+  revision?: string;
+}
+
+// Resolve the requested board before choosing a renderer. Split may start
+// from a schematic, but an explicit Altium board must keep its own path.
+export function viewerBoard(selected?: string, project?: string): string {
+  return [selected, project].find(path => path && /\.(kicad_pcb|pcbdoc)$/i.test(path)) ?? "";
+}
+
+export function studioBoard(selected?: string, project?: string): string {
+  const board = viewerBoard(selected, project);
+  return /\.kicad_pcb$/i.test(board) ? board : "";
+}
+
+export function captureProgress(r: Reply): string {
+  const detail = r.total && r.step !== undefined ? ` · ${r.step}/${r.total}` : "";
+  const key = ["parts", "geometry", "maps", "solder"].includes(r.phase)
+    ? "sexcrandr." + r.phase
+    : "sexcrandr.phone." + (["busy", "denoise", "encode"].includes(r.phase) ? r.phase : "render");
+  const fallback = r.phase === "busy" ? "Renderer busy. Try again shortly." : t("mech.rendering", "Rendering…");
+  return t(key, fallback) + detail;
+}
+
+const views = ["hero", "top", "bottom", "front", "right", "back", "left"];
+export function cameraOrder(shots: string[]): string[] {
+  return [...views.filter(v => shots.includes(v)), ...shots.filter(v => !views.includes(v))];
+}
+
+// One check at a time. A camera change or a closed pane invalidates an
+// outstanding response, even if the user switches back to the same camera.
+export async function watchScene(
+  current: () => boolean,
+  check: () => Promise<Reply>,
+  missing: () => void,
+  reload: (revision?: string) => void,
+  wait = () => new Promise<void>(resolve => setTimeout(resolve, 650)),
+) {
+  while (current()) {
+    await wait();
+    if (!current()) break;
+    let reply: Reply;
+    try { reply = await check(); } catch { continue; }
+    if (!current() || reply.phase === "unavailable") break;
+    if (reply.phase === "board") missing();
+    if (reply.phase === "changed") { reload(reply.revision); break; }
+  }
+}
+
+// Only an explicit capability miss selects the old mesh. A busy GPU or a broken
+// connection keeps the studio visible and retryable.
+export function studio(parent: HTMLElement, hub: HubClient, thread: string, pcb: string) {
+  const box = document.createElement("div");
+  box.className = "bp-studio";
+  const bar = document.createElement("div");
+  bar.className = "bp-solid-bar";
+  function button(label: string) {
+    const el = document.createElement("button");
+    el.className = "bp-v-btn";
+    el.textContent = label;
+    return el;
+  }
+  const home = button(t("viewer.fit", "Fit"));
+  home.onclick = fit;
+  const projection = button(t("viewer.c.proj.ortho", "Ortho"));
+  let ortho = false;
+  projection.setAttribute("aria-pressed", "false");
+  projection.onclick = () => {
+    ortho = !ortho;
+    projection.setAttribute("aria-pressed", String(ortho));
+    projection.classList.toggle("is-on", ortho);
+    run();
+  };
+  const more = button("…");
+  more.setAttribute("aria-label", t("common.more", "More"));
+  const menu = document.createElement("div");
+  menu.className = "bp-studio-menu";
+  menu.popover = "auto";
+  more.popoverTargetElement = menu;
+  menu.ontoggle = () => more.setAttribute("aria-expanded", String(menu.matches(":popover-open")));
+  const cameras = new Map<string, HTMLButtonElement>();
+  let camera = "";
+  function layout() {
+    // Measure translated controls in their actual font, including browser text scaling.
+    bar.style.flexWrap = "nowrap";
+    for (const el of cameras.values()) bar.insertBefore(el, more);
+    for (const [name, el] of [...cameras].reverse()) {
+      if (views.includes(name) && bar.scrollWidth <= bar.clientWidth) break;
+      menu.prepend(el);
+    }
+    bar.style.flexWrap = "";
+    const rect = more.getBoundingClientRect();
+    menu.style.right = Math.max(0, innerWidth - rect.right) + "px";
+    menu.style.top = rect.bottom + "px";
+  }
+  const resize = new ResizeObserver(layout);
+  resize.observe(bar);
+  more.addEventListener("click", layout);
+  const refresh = document.createElement("button");
+  refresh.className = "bp-v-btn";
+  refresh.textContent = trs("Refresh");
+  const save = document.createElement("a");
+  save.className = "bp-v-btn";
+  save.textContent = t("common.save", "Save") + " PNG";
+  let rendered: Blob | undefined;
+  const copy = mediaCopyButton("bp-v-btn", () => rendered ?? "", "render.png", true);
+  save.hidden = copy.hidden = true;
+  const viewport = document.createElement("div");
+  const image = document.createElement("img");
+  image.draggable = false;
+  const status = document.createElement("span");
+  status.role = "status";
+  const files = document.createElement("div");
+  files.className = "bp-mp-files";
+  files.append(save, copy);
+  bar.append(home, more, projection, refresh, files);
+  viewport.append(image, status);
+  box.append(bar, menu, viewport);
+  viewport.tabIndex = 0;
+  parent.append(box);
+
+  let x = 0, y = 0, zoom = 1, drag: number | undefined;
+  function paint() { image.style.transform = `translate(${x}px,${y}px) scale(${zoom})`; }
+  function fit() { x = y = 0; zoom = 1; paint(); }
+  viewport.ondblclick = fit;
+  viewport.onwheel = e => {
+    e.preventDefault();
+    const rect = viewport.getBoundingClientRect();
+    const next = Math.max(1, Math.min(12, zoom * Math.exp(-e.deltaY / 450)));
+    x += (e.clientX - rect.left - rect.width / 2 - x) * (1 - next / zoom);
+    y += (e.clientY - rect.top - rect.height / 2 - y) * (1 - next / zoom);
+    zoom = next;
+    if (zoom === 1) fit(); else paint();
+  };
+  viewport.onpointerdown = e => { viewport.setPointerCapture(e.pointerId); drag = e.pointerId; };
+  viewport.onlostpointercapture = () => { drag = undefined; };
+  viewport.onpointermove = e => {
+    if (e.pointerId === drag) { x += e.movementX; y += e.movementY; paint(); }
+  };
+
+  let dead = false, job = "", url = "", generation = 0;
+  let revision: string | undefined;
+  const download = new AbortController();
+  const request = (action: string, extra = {}) =>
+    hub.rpc<Reply>("sexcrandr.pane", { action, thread, pcb, ...extra });
+  function cancel() {
+    if (job) void request("cancel", { job }).catch(() => {});
+    job = "";
+  }
+  async function render(live: boolean, attempted?: string): Promise<boolean> {
+    if (dead || refresh.disabled) return true;
+    const active = ++generation;
+    projection.disabled = refresh.disabled = true;
+    for (const el of cameras.values()) el.disabled = true;
+    save.hidden = copy.hidden = true;
+    image.hidden = !url;
+    image.style.opacity = "0.52";
+    status.textContent = captureProgress({ phase: "prepare" });
+    try {
+      const caps = await request("status");
+      if (dead || caps.phase === "unavailable") return false;
+      if (caps.phase !== "ready") throw Error();
+      if (!cameras.size) {
+        for (const shot of cameraOrder(caps.shots ?? ["hero"])) {
+          const label = shot === "hero" ? t("viewer.c.view.iso", "Iso")
+            : t("sexcrandr.shot." + shot, t("viewer.c.view." + shot, shot));
+          const el = button(label);
+          el.disabled = true;
+          el.onclick = () => {
+            if (menu.matches(":popover-open")) menu.hidePopover();
+            viewport.focus();
+            camera = shot;
+            run();
+          };
+          cameras.set(shot, el);
+          if (!camera) camera = shot;
+        }
+        layout();
+      }
+      for (const [name, el] of cameras) {
+        el.classList.toggle("is-on", camera === name);
+        el.setAttribute("aria-pressed", String(camera === name));
+      }
+      let r = await request("start", { shot: camera, ortho, mode: "pathtrace", high: true });
+      job = r.job ?? "";
+      if (dead) { cancel(); return false; }
+      if (r.phase === "unavailable") return false;
+      if (r.phase === "busy") { status.textContent = captureProgress(r); return true; }
+      if (!job) throw Error();
+      while (!dead && r.phase !== "done") {
+        if (r.phase === "unavailable") return false;
+        if (["failed", "cancelled", "board"].includes(r.phase)) throw Error();
+        status.textContent = captureProgress(r);
+        await new Promise(resolve => setTimeout(resolve, 400));
+        if (dead) return true;
+        r = await request("poll", { job });
+      }
+      if (dead) return true;
+      if (!r.blob || !/^\/blob\/[a-zA-Z0-9_-]+$/.test(r.blob)) throw Error();
+      status.textContent = t("sexcrandr.phone.download", "Downloading…");
+      const response = await fetch(r.blob, {signal: download.signal});
+      if (!response.ok) throw Error();
+      const png = await response.blob();
+      if (dead) return true;
+      if (url) URL.revokeObjectURL(url);
+      rendered = png;
+      url = URL.createObjectURL(png);
+      image.src = save.href = url;
+      save.download = `${pcb.split(/[\\/]/).pop()}-${camera}.png`;
+      image.alt = "SexyRendr · " + cameras.get(camera)?.textContent;
+      image.hidden = save.hidden = copy.hidden = false;
+      revision = r.revision;
+      if (!live) fit();
+      status.textContent = "";
+    } catch {
+      revision = attempted ?? revision;
+      status.textContent = t("sexcrandr.phone.error", "Render failed");
+    } finally {
+      cancel();
+      image.style.opacity = "";
+      projection.disabled = refresh.disabled = false;
+      for (const el of cameras.values()) el.disabled = false;
+      if (!dead) layout();
+      if (!dead && revision !== undefined) {
+        void watchScene(
+          () => !dead && generation === active,
+          () => request("revision", { revision }),
+          () => {
+            revision = "";
+            image.hidden = save.hidden = copy.hidden = true;
+            if (url) URL.revokeObjectURL(url);
+            url = "";
+            rendered = undefined;
+            status.textContent = t("android.viewer.noboard", "No board in this project yet");
+          },
+          next => run(true, next),
+        );
+      }
+    }
+    return true;
+  }
+  let fallback: () => void;
+  function run(live = false, attempted?: string) { void render(live, attempted).then(ok => { if (!dead && !ok) fallback(); }); }
+  box.onkeydown = e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+    const key = e.key.toLowerCase();
+    if (key === "home" || key === "f") fit();
+    else if (key === "o") projection.click();
+    else if (key === "r") refresh.click();
+    else if (/^[0-6]$/.test(key)) cameras.get(views[Number(key)])?.click();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  return {
+    start(onFallback: () => void) {
+      fallback = onFallback;
+      refresh.onclick = () => run();
+      run();
+    },
+    fit,
+    destroy() { dead = true; rendered = undefined; resize.disconnect(); download.abort(); cancel(); if (url) URL.revokeObjectURL(url); box.remove(); },
+  };
+}

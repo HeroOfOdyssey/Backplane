@@ -3,13 +3,16 @@
 //! Reads come from the model (`Model::page`, thread and project metadata) and the policy state; writes are the hub's own RPCs (`project.add`, `thread.create`,
 //! `turn.start`, `ask.answer`, `turn.interrupt`) run as this connection; subscriptions turn committed log lines into
 //! pushes (`thread`, `project`, `entry`, `turn`) for the lists and threads a connection asked for.
+pub(crate) mod asks;
 pub(crate) mod ext;
+pub(crate) mod positional;
 pub(crate) mod link;
 mod open;
 pub mod term;
 pub mod webpolicy;
 pub mod layout;
 pub mod machines;
+pub(crate) use asks::AskIndex;
 /// What a phone hears of a push on its socket (ext.rs `notify_of`).
 pub fn ext_notify(e: &Value) -> Value { ext::notify_of(e) }
 use crate::hub::{Conn, Hub, Out};
@@ -119,29 +122,50 @@ pub fn cbor_plain(v: &Value, out: &mut Vec<u8>) {
 fn pack(v: &Value, json_mode: bool) -> Message { if json_mode { Message::Text(v.to_string().into()) } else { let mut o = Vec::new(); cbor_plain(v, &mut o); Message::Binary(o.into()) } }
 
 // ---- reading ----
-/// Open asks per thread: one pass over the log's tail (an ask is open from its AskOpened until its AskClosed).
 /// Every ask still open, for the badge (push).
 pub fn open_ask_total(hub: &Hub) -> u64 { open_ask_counts(hub).values().sum() }
-/// The asks still open of a log's last ASK_SCAN lines, kept between calls: each call reads only the lines logged since the last one (the lists and the badge asked
-/// for it on every `projects.list`/`threads.list`, each time a pass over 4,000 lines of the log). An ask counts exactly as a pass over that tail would count it:
-/// opened inside the tail and not closed since. One index per log (tests run several hubs in one process); a log that got shorter is read afresh.
-struct AskIndex { upto: usize, open: HashMap<String, (String, usize)> }
-static ASKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, AskIndex>>> = std::sync::LazyLock::new(Default::default);
-/// The open asks of the tail: (ask, thread, the log line it opened at, 0-based), oldest first.
+/// (ask, thread, zero-based opening line), oldest first.
 pub(crate) fn open_ask_index(hub: &Hub) -> Vec<(String, String, usize)> {
-    let n = hub.store.len(); let floor = n.saturating_sub(ASK_SCAN);
-    let mut all = ASKS.lock().unwrap();
-    let ix = all.entry(hub.store.path().to_path_buf()).or_insert(AskIndex { upto: floor, open: HashMap::new() });
-    if ix.upto > n { *ix = AskIndex { upto: floor, open: HashMap::new() } }
-    let from = ix.upto.max(floor);
-    if from < n {
-        let Ok(lines) = hub.store.range(from, n) else { return vec![] };
-        for (i, l) in lines.iter().enumerate() { if !l.contains("\"Ask") { continue } let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
-            match s(&e, "$") { "AskOpened" => { ix.open.insert(s(&e, "id").into(), (s(&e, "thread").into(), from + i)); } "AskClosed" => { ix.open.remove(s(&e, "id")); } _ => {} } }
-        ix.upto = n;
+    let (v, to_save) = {
+        let mut ix = hub.ask_index.lock().unwrap();
+        let n = hub.store.len();
+        if ix.upto > n {
+            *ix = AskIndex::default();
+            ix.loaded = true;
+        } else if ix.upto == 0 && !ix.loaded {
+            ix.loaded = true;
+            if let Some(loaded) = AskIndex::load(&hub.store) {
+                if loaded.upto <= n {
+                    *ix = loaded;
+                }
+            }
+        }
+        let start_upto = ix.upto;
+        if ix.upto < n {
+            let _ = hub.store.replay(ix.upto, n, |from, lines| ix.fold_batch(from, &lines));
+        }
+        let mut v: Vec<_> = ix.open.iter().map(|(a, (t, at))| (a.clone(), t.clone(), *at)).collect();
+        v.sort_by_key(|x| x.2);
+        let to_save = (ix.upto >= start_upto + asks::COLD_SAVE_LINES).then(|| ix.clone());
+        (v, to_save)
+    };
+    if let Some(snap) = to_save {
+        snap.save(&hub.store);
     }
-    ix.open.retain(|_, (_, at)| *at >= floor); // fell out of the tail: a pass over it would not see it opened
-    let mut v: Vec<(String, String, usize)> = ix.open.iter().map(|(a, (t, at))| (a.clone(), t.clone(), *at)).collect(); v.sort_by_key(|x| x.2); v
+    v
+}
+/// Save `<home>/ckpt/asks.json` off-lock when the index has advanced enough past its last checkpoint.
+pub(crate) fn save_ask_index_if_due(hub: &Hub) -> bool {
+    let snap = {
+        let ix = hub.ask_index.lock().unwrap();
+        (ix.upto > 0 && crate::ckpt::due("asks", ix.upto)).then(|| ix.clone())
+    };
+    if let Some(snap) = snap {
+        snap.save(&hub.store);
+        true
+    } else {
+        false
+    }
 }
 /// The thread of an ask still open.
 pub fn ask_thread(hub: &Hub, ask: &str) -> Option<String> { open_ask_index(hub).into_iter().find(|(a, ..)| a == ask).map(|(_, t, _)| t) }
@@ -157,7 +181,7 @@ pub(crate) fn quick_approval(hub: &Hub, thread:&str, id:&str) -> Option<String> 
     let text=format!("{tool}: {detail}");
     (text.chars().count()<=64 && !text.chars().any(char::is_control)).then_some(text)
 }
-/// Whether `thread` currently has any open ask in the tail.
+/// Whether `thread` currently has any open ask.
 pub fn thread_has_open_ask(hub: &Hub, thread: &str) -> bool { open_ask_index(hub).into_iter().any(|(_, t, _)| t == thread) }
 pub(crate) fn open_ask_counts(hub: &Hub) -> HashMap<String, u64> {
     let mut m = HashMap::new();
@@ -295,20 +319,20 @@ impl ThreadRowBatch {
         }
         let now_s = crate::hub::now_ms() / 1000;
         let build_st = |st: &crate::state::State| {
-            let signals = crate::signal::index(st);
             let mut combo = crate::present::keys::ComboCache::new(st, now_s);
             let mut rows = HashMap::with_capacity(ids.len());
             for id in ids {
                 if rows.contains_key(id) { continue }
-                let (pinned, settled, settled_at) = st.threads.get(id).map(shelf_flags).unwrap_or((false, false, 0));
-                let model = st.threads.get(id).map_or(String::new(), |t| t.model.clone());
+                let t_opt = st.threads.get(id);
+                let (pinned, settled, settled_at) = t_opt.map(shelf_flags).unwrap_or((false, false, 0));
+                let model = t_opt.map_or(String::new(), |t| t.model.clone());
                 let effort = st.settings.get(&format!("effort.{id}")).cloned().unwrap_or_default();
                 let runtime = st.runtime.get(id).cloned().unwrap_or_default();
                 let plan_mode = crate::present::keys::plan_mode(st, id);
                 let combo_v = combo.combo_for(st, id);
                 let chip_reset_at = combo_v["resets_at"].as_u64();
                 let combo_short = combo_v["short"].as_str().unwrap_or("").to_string();
-                let status = signals.get(id).map_or("", |n| crate::signal::display_name(st, *n, id)).to_string();
+                let status = t_opt.map_or("", |t| crate::signal::display_name_of_thread(st, crate::signal::of_thread_ref(st, id, t), id, t)).to_string();
                 let pin_order = if pinned { crate::sidebar::pin_place(st, id) } else { 0 };
                 let swarm = st.swarm_of.get(id).cloned().unwrap_or_default();
                 let speed = st.settings.get(&format!("speed.{id}")).cloned().unwrap_or_default();
@@ -362,7 +386,7 @@ pub(super) fn thread_json_from_snap(hub: &Hub, id: &str, snap: &ThreadSnap, asks
         st.runtime.get(id).cloned().unwrap_or_default(),
         crate::present::keys::plan_mode(st, id),
         crate::present::keys::combo_of(st, id, crate::hub::now_ms() / 1000),
-        crate::signal::index(st).get(id).map_or("", |n| crate::signal::display_name(st, *n, id)).to_string(),
+        crate::signal::of_thread(st, id).map_or("", |n| crate::signal::display_name(st, n, id)).to_string(),
         crate::sidebar::pin_place(st, id),
         st.swarm_of.get(id).cloned().unwrap_or_default(),
     );
@@ -458,8 +482,18 @@ pub(super) fn with_far<R>(hub: &Hub, want: &str, f: impl FnOnce(&machines::Far, 
         let pick = machines::pick_of(want, far);
         // the join stays whatever is picked: a machine picked filters the merged rows (machines::pick_rows), it never splits them
         let join = crate::statehost::policies().and_then(|p| p.with_state(|st| crate::present::screen::join_full(st, far, m))).unwrap_or(crate::present::merged::Join { far: HashMap::new(), rows: HashMap::new() });
-        let marks: HashMap<String, Value> = far.iter().map(|(n, _)| (n.clone(), m.mark(n))).collect();
+        let marks = m.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
         f(far, &crate::present::screen::Unified { far: &join.far, marks: &marks, here: &here, rows: &join.rows }, &pick)
+    })
+}
+/// The machine picked and the switcher's chips alone: `with_far` without the join, for an answer that merges the projects itself.
+fn picked(hub: &Hub, want: &str) -> (String, Value) {
+    let m = hub.mirrors(); let here = m.here(); let none = HashMap::new(); let rows = HashMap::new();
+    m.shown(|far| {
+        let pick = machines::pick_of(want, far);
+        let marks = m.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
+        let chips = machines::chips(far, &crate::present::screen::Unified { far: &none, marks: &marks, here: &here, rows: &rows }, &pick);
+        (pick, chips)
     })
 }
 /// The merged project rows (projects.list, and what is pushed when one moves): one row per project key over every machine (present/merged.rs):
@@ -503,13 +537,11 @@ pub(super) fn thread_rows_batch_from_snaps(hub: &Hub, snaps: &HashMap<String, Th
             (id.clone(), p)
         }).collect();
         hub.mirrors().shown(|fars| {
-            let mut signals: HashMap<String, HashMap<String, u8>> = HashMap::new();
             for id in &far_ids {
                 let Some((mname, st)) = machines::holder(fars, id) else { continue };
                 let Some(t) = st.threads.get(id) else { continue };
-                let sig = signals.entry(mname.clone()).or_insert_with(|| crate::signal::index(st));
                 let preview = previews.get(id).map(String::as_str).unwrap_or("");
-                if let Some(v) = machines::thread_json_with_signals(id, st, &machines::project_shown(&t.project, join), &hub.mirrors().mark(mname), preview, sig) {
+                if let Some(v) = machines::thread_json(id, st, &machines::project_shown(&t.project, join), &hub.mirrors().mark(mname), preview) {
                     out.insert(id.clone(), v);
                 }
             }
@@ -632,7 +664,7 @@ async fn ask_entry_for(hub: &Hub, e: &Value, answered: Option<&str>) -> Value {
     }
     entry
 }
-/// The thread's asks still open, from the log's tail (the kept index: only their own lines are read).
+/// The thread's asks still open (the kept index: only their own lines are read).
 #[cfg(test)]
 fn open_asks(hub: &Hub, thread: &str) -> Vec<Value> {
     open_ask_index(hub).into_iter().filter(|(_, t, _)| t == thread).filter_map(|(_, _, at)| hub.store.get(at).ok()).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).map(|e| ask_entry(&e, None)).collect()
@@ -643,11 +675,19 @@ async fn open_asks_for(hub: &Hub, thread: &str) -> Vec<Value> {
     for e in raw { out.push(ask_entry_for(hub, &e, None).await); }
     out
 }
-/// The AskOpened line for `id`, from the log's tail (an AskClosed names only the ask).
+/// A close names only the ask. Its opening line may be arbitrarily far back.
 fn ask_opened(hub: &Hub, id: &str) -> Option<Value> {
-    let n = hub.store.len();
-    let lines = hub.store.range(n.saturating_sub(ASK_SCAN), n).ok()?;
-    lines.iter().rev().filter(|l| l.contains("\"AskOpened\"") && l.contains(id)).filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| s(e, "id") == id)
+    let mut end = hub.store.len();
+    while end > 0 {
+        let from = end.saturating_sub(ASK_SCAN);
+        let lines = hub.store.range(from, end).ok()?;
+        if let Some(e) = lines.iter().rev().filter(|l| l.contains("\"AskOpened\"") && l.contains(id))
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| s(e, "id") == id) {
+            return Some(e)
+        }
+        end = from;
+    }
+    None
 }
 fn far_entries(f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value, bot: bool) -> Result<Value, Value> {
     let before: u64 = s(p, "before").parse().unwrap_or(0);
@@ -1115,7 +1155,7 @@ async fn send_message(hub: &Arc<Hub>, c: &mut Conn, thread: &str, text: &str, cl
     let has = attachments.as_array().map_or(false, |a| !a.is_empty());
     if text.trim().is_empty() && !has { return Err(err("empty message")) }
     // a command of the composer is never a message: an app that does not know `composer.run` would post a side question to the thread, or a secret to the log
-    if crate::session::composer::word_of(text).is_some() { return Err(err("This app is too old for /btw, /give, /secret, /intent and /settle. Update it. Nothing was sent.")) }
+    if crate::session::composer::word_of(text).is_some() { return Err(err("This app is too old for this composer command. Update it. Nothing was sent.")) }
     if !client_id.is_empty() { if !safe_id(client_id) { return Err(err("clientId: letters, digits and - _ . : only, 64 at most")) } if let Some(e) = recalled(hub, thread, client_id) { return Ok(e) } }
     let far = machines::is_far(thread);
     if far { if !hub.far().map_or(false, |f| f.has(thread)) { return Err(err("unknown thread")) } if has { return Err(err("Images go to threads on this machine only.")) } }
@@ -1232,6 +1272,10 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             let (q, key, done) = (s(p, "query").to_string(), s(p, "page").to_string(), p["pageDone"] == true);
             let want_jump = p["jump"] == true;
             let now = crate::hub::now_ms() / 1000;
+            let bump_on_warm = {
+                let h = Arc::downgrade(hub);
+                move || { if let Some(h) = h.upgrade() { h.bump_views(); } }
+            };
             let roots_due = crate::mirror::roots_cache_due();
             let hw_due = crate::present::sections::hardware_cache_due();
             if let Some((missing_roots, missing_hw, all_roots)) = pol.with_state(|st| {
@@ -1249,22 +1293,25 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
                 (missing, missing_hw, all)
             }) {
                 if !missing_roots.is_empty() {
-                    crate::mirror::warm_missing_roots(&missing_roots);
+                    crate::mirror::warm_missing_roots_async_then(missing_roots, bump_on_warm.clone());
                 }
                 if !missing_hw.is_empty() {
-                    crate::present::sections::warm_hardware_cache(&missing_hw);
+                    crate::present::sections::warm_missing_hardware_async_then(missing_hw, bump_on_warm.clone());
                 }
                 if !all_roots.is_empty() {
                     if roots_due && hw_due {
-                        crate::mirror::warm_project_roots_async(all_roots.clone());
-                        crate::present::sections::warm_hardware_cache_async(all_roots);
+                        crate::mirror::warm_project_roots_async_then(all_roots.clone(), bump_on_warm.clone());
+                        crate::present::sections::warm_hardware_cache_async_then(all_roots, bump_on_warm.clone());
                     } else if roots_due {
-                        crate::mirror::warm_project_roots_async(all_roots);
+                        crate::mirror::warm_project_roots_async_then(all_roots, bump_on_warm.clone());
                     } else {
-                        crate::present::sections::warm_hardware_cache_async(all_roots);
+                        crate::present::sections::warm_hardware_cache_async_then(all_roots, bump_on_warm.clone());
                     }
                 }
             }
+            let _nb_roots = crate::mirror::NonblockingRootsGuard::enter();
+            let _nb_hw = crate::present::sections::NonblockingHwGuard::enter();
+            let (pick, chips) = picked(hub, s(p, "machine"));
             pol.with_state(|st| crate::present::merged::merged_of(st, hub.mirrors(), |rows| {
                 let c = crate::present::sections::Ctx { hub: "", now, query: &q, open: &open, selected: "" };
                 let (sections, jump, groups_to) = crate::present::sections::build_and_jump_cached_with_groups(
@@ -1275,9 +1322,11 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
                     if want_jump { None } else { Some(Value::Null) },
                     None,
                 );
+                // one machine picked (`machine`, as projects.list takes it): its sections; the chips the switcher draws come with them
+                let sections = if pick.is_empty() { sections } else { crate::present::sections::build_picked(st, &rows, &Value::Null, &c, &pick) };
                 // the sidebar's tabs (in the person's saved order, defaulting to Focus, Projects, Crew) with their counts, as the window's `sideTabs`
                 let tabs = crate::present::sections::tabs_for(st, &sections, 0);
-                let mut v = json!({"sections": sections, "groupsTo": groups_to, "tabs": tabs});
+                let mut v = json!({"sections": sections, "groupsTo": groups_to, "tabs": tabs, "machines": chips});
                 if want_jump { v["jump"] = jump; }
                 if !key.is_empty() { v["page"] = crate::present::sections::page(st, &rows, &key, &c, done); }
                 v
@@ -1884,6 +1933,8 @@ fn waits_far(v: &Value) -> bool {
         // Keep input and stop ordered on this connection.
         return matches!(m, "editor.stream.start" | "editor.stream.frame" | "editor.stream.caps" | "editor.stream.video");
     }
+    // A command can name a remote project in the draft itself.
+    if m == "composer.run" && matches!(crate::session::composer::word_of(s(p, "text")), Some(crate::session::composer::Word::Spawn)) { return true }
     if m == "clone.repos" || m == "clone.signin" { return true } // gh may take seconds: answered later, the socket keeps answering meanwhile
     machines::is_far(s(p, "thread")) || machines::is_far(s(p, "project")) || matches!(m, "viewer.info" | "viewer.probe" | "viewer.watch")
 }

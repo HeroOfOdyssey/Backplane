@@ -38,8 +38,9 @@ pub fn head(t: &Target, thread: &str, key: &str, name: &str, len: u64) -> String
     } else {
         /* i18n-ok: HTTP auth header */ format!("Authorization: Bearer {}\r\n", t.token)
     };
-    /* i18n-ok: an HTTP request */ format!("POST /attach?thread={}&key={}&name={} HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        enc(thread), enc(key), enc(name), t.addr, len)
+    let (param,id) = thread.strip_prefix("room:").map_or(("thread",thread), |r| ("room",r));
+    /* i18n-ok: an HTTP request */ format!("POST /attach?{param}={}&key={}&name={} HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        enc(id), enc(key), enc(name), t.addr, len)
 }
 
 /// The body of an HTTP response, de-chunked when the reply is `Transfer-Encoding: chunked`.
@@ -88,6 +89,10 @@ pub type Current = Arc<Mutex<String>>;
 fn upload_blocking(tx: &Sender<Command>, t: &Target, thread: &str, name: &str, body: Body, cap: u64, current: &Current, paths: &Receipts, previews: &Previews) {
     let size = match &body { Body::Bytes(b) => b.len() as u64, Body::File(p) => std::fs::metadata(p).map_or(0, |m| m.len()) };
     if size == 0 { return; }
+    if thread.starts_with("room:") && size > cap {
+        let _ = tx.blocking_send(Command::Action("attach-end".into(), json!({"thread":thread,"upload":true,"text":crate::i18n::tf("upload.cap", &[("mb", (cap >> 20).into())])}).to_string()));
+        return;
+    }
     let _ = tx.blocking_send(Command::Action("attach-up".into(), json!({"name": name, "size": size}).to_string()));
     if size > cap { return; }
     let key = format!("{:08x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u32));
@@ -198,7 +203,11 @@ impl Previews {
     }
 }
 
-/// A thread's own id: what follows the last `|` of a qualified one (no id contains `|`).
+pub fn room_target(bot: &Value) -> Option<String> {
+    let id = bot["id"].as_str()?;
+    (bot["kind"] == "room" && !id.is_empty()).then(|| format!("room:{}",raw_id(id)))
+}
+/// A thread's own id is the part after the last pipe in a qualified one.
 pub fn raw_id(id: &str) -> &str { id.rsplit('|').next().unwrap_or(id) }
 
 pub fn ext_of_name(name: &str) -> String { name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default() }
@@ -320,7 +329,7 @@ pub fn chips(cx: &mut Context<Backplane>, light: bool, attacher: &Attacher, imag
                     }))
                     .child(gpui::img(ImageSource::Image(thumb)).id(("att-img", i)).size_full().object_fit(ObjectFit::Cover)).children(badge)
                     .child(div().absolute().bottom_0().left_0().right_0().invisible().group_hover(group, |s| s.visible())
-                        .bg(gpui::rgba(0x080a0dec)).text_color(gpui::white()).text_size(px(10.)).py_1().flex().justify_center().child(if width < 100. {tip.replace(" · ", "\n")} else {tip})).into_any_element()
+                        .bg(gpui::rgba(0x080a0dec)).text_color(gpui::white()).text_size(crate::scale::tpx(10.)).py_1().flex().justify_center().child(if width < 100. {tip.replace(" · ", "\n")} else {tip})).into_any_element()
             },
             /* i18n-ok: drawn through trs */ None => div().relative().children(badge).size(px(40.)).flex_shrink_0().flex().items_center().justify_center().bg(c("raise")).text_size(crate::scale::tpx(10.)).text_color(c("dim")).child(crate::i18n::trs(if it["image"].as_bool().unwrap_or(false) { "IMG" } else if is_video_ext(&ext_of_name(&label)) { "VIDEO" } else { "FILE" })).into_any_element(),
         };
@@ -337,7 +346,7 @@ pub fn chips(cx: &mut Context<Backplane>, light: bool, attacher: &Attacher, imag
     let arrow = |id: &'static str, label: &'static str, direction: f32| {
         let scroll = scroll.clone();
         div().id(id).flex_none().w(px(24.)).h(px(76.)).flex().justify_center().items_center()
-            .cursor_pointer().bg(c("panel")).text_size(px(20.)).text_color(c("dim"))
+            .cursor_pointer().bg(c("panel")).text_size(px(20.)).text_color(c("dim")) // a mark in a fixed box
             .hover(|s| s.bg(c("raise")).text_color(c("text"))).child(label)
             .on_click(cx.listener(move |_, _, _, cx| {
                 let mut pos = scroll.offset();
@@ -355,7 +364,7 @@ pub fn chips(cx: &mut Context<Backplane>, light: bool, attacher: &Attacher, imag
         tray = tray.child(arrow("att-back", "‹", 1.)).child(center).child(arrow("att-forward", "›", -1.));
     } else { tray = tray.child(center); }
     if pic_n > 1 {
-        tray = tray.child(div().flex_none().px_1().text_size(px(11.)).text_color(c("dim"))
+        tray = tray.child(div().flex_none().px_1().text_size(crate::scale::tpx(11.)).text_color(c("dim"))
             .child(crate::i18n::tf("gpui.editor.images", &[("count", pic_n.into())])));
     }
     Some(tray.into_any_element())
@@ -420,6 +429,7 @@ mod tests {
     #[test] fn the_request_head_is_a_post_with_length_and_an_encoded_name() {
         let t = Target { addr: "127.0.0.1:3799".into(), token: "tok".into(), tls: false };
         let h = head(&t, "t1", "0a0b0c0d", "my pic (1).png", 42);
+        assert!(head(&Target{addr:"hub".into(),token:String::new(),tls:false}, "room:r1","k","x.png",3).starts_with("POST /attach?room=r1&"));
         assert!(h.starts_with("POST /attach?thread=t1&key=0a0b0c0d&name=my%20pic%20%281%29.png HTTP/1.1\r\n"), "{h}");
         assert!(h.contains("Authorization: Bearer tok\r\n") && !h.contains("token="), "{h}");
         assert!(h.contains("Content-Length: 42\r\n") && h.ends_with("\r\n\r\n") && h.contains("Host: 127.0.0.1:3799"));

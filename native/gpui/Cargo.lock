@@ -624,6 +624,7 @@ dependencies = [
  "blade-graphics",
  "blade-macros",
  "bp-media",
+ "bp-plat",
  "bp-prof",
  "bytemuck",
  "cc",
@@ -646,6 +647,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "tempfile",
  "time",
  "tokio",
  "tokio-tungstenite",
@@ -877,6 +879,15 @@ dependencies = [
  "url",
  "webpki-roots",
  "webrtc-util",
+]
+
+[[package]]
+name = "bp-plat"
+version = "0.17.3"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6585,8 +6596,6 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13e5d13f79d558b5d353a98072ca8ca0e99da429467804de959aa8c83c9a004"
 dependencies = [
  "arrayvec",
  "grid",

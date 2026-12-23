@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-/* i18n-ok: labels the settings page draws through tr; font names */ pub const THEMES: [(&str, &str); 6] = [("hub", "Follow the hub"), ("dark", "Dark"), ("light", "Light"), ("night", "Night"), ("daylight", "Daylight"), ("warm", "Warm")];
+/* i18n-ok: labels the settings page draws through tr; font names */ pub const THEMES: [(&str, &str); 6] = [("hub", "Hub"), ("dark", "Dark"), ("light", "Light"), ("night", "Night"), ("daylight", "Daylight"), ("warm", "Warm")];
 /// The 3D viewers' background (Mech and 3D board share it): follow the theme, or light, dark, or a colour of the person's own (docs/VIEWER-BACKGROUND.md).
 /* i18n-ok: labels the settings page draws through tr */ pub const VIEWER_BGS: [(&str, &str); 4] = [("auto", "Auto"), ("light", "Light"), ("dark", "Dark"), ("custom", "Custom")];
 /// Which renderer draws the 3D view: Auto keeps light models on integrated graphics and migrates heavy ones to a dedicated GPU when available.
@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// This device's app's release channels (`update::rel::channel`'s names): stable, beta, or nightly.
 pub const APP_CHANNELS: [&str; 3] = ["stable", "beta", "nightly"];
 pub const TEXT_PCT: (u32, u32, u32) = (80, 160, 5);   // min, max, step (the slider's stops)
+/// Every text size the slider can stop at.
+#[cfg(test)] pub fn text_sizes() -> impl Iterator<Item = u32> { (TEXT_PCT.0..=TEXT_PCT.1).step_by(TEXT_PCT.2 as usize) }
 /// The sidebar's width: Settings steps it by 24 px; a drag of its right edge sets 200 to 480 px (screens/viewer.rs `clamp_side`), kept as it is.
 pub const SIDEBAR_PX: (u32, u32, u32) = (180, 480, 24);
 /// The viewer pane's width: 0 is the default (VIEWER_PX_DEFAULT); a drag on its left edge sets it, a double click puts it back.

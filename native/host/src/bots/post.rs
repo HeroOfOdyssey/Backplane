@@ -9,6 +9,14 @@ pub struct RoomRef { pub id: String, pub name: String, pub members: Vec<String> 
 pub struct Pending { wakes: Vec<(String, String, String, String)>, filing: Option<(Vec<String>, String)>, now: u64, sender: String, room: String, mid: String, text: String, from: String,
     /// the member threads that hear it (batched: `swarm::give`), and those among them it is urgent for (the person's post, a mention)
     pub(super) threads: Vec<String>, pub(super) urgent: Vec<String> }
+impl Pending {
+    /// Only derived deliveries receive instructions, never the person's RoomPosted text.
+    pub(super) fn add_person_hint(&mut self, hint: &str) {
+        if hint.is_empty() { return }
+        for (_, _, _, note) in &mut self.wakes { note.push_str(hint) }
+        self.text.push_str(hint);
+    }
+}
 /// How a post is heard and what it carries beyond its text (docs/SWARM.md): `live` false holds it (a guard, a paused room: nobody is woken);
 /// `fields` are added to the RoomPosted (tags, reply, mentions, files, thread, held, guard)
 pub struct Heard { pub live: bool, pub fields: serde_json::Map<String, Value> }
@@ -28,8 +36,10 @@ impl Bots {
         let mail = w.setting("mail.on", "off") == "on";
         let mut posted = json!({"$":"RoomPosted","id":mid,"room":room.id,"from":fname,"text":text,"hop":hop,"at":now});
         for (k, v) in &heard.fields { posted[k.as_str()] = v.clone() }
+        let mut delivery = text.to_owned();
+        crate::files::room_images::append(&mut delivery, &self.hub.cfg.home, &room.id, &posted["attachments"]);
         let mut ev = before; ev.push(posted);
-        let n = note(fname, &room.id, &room.name, text);
+        let n = note(fname, &room.id, &room.name, &delivery);
         let mut wakes = vec![];
         // the member threads: every one but the sender, batched; the person's post and a mention are urgent
         let mentioned: Vec<String> = heard.fields.get("mentions").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -48,7 +58,7 @@ impl Bots {
         let sender = w.mail_sender(from); let ub = w.uber_bot();
         let mut parts = room_parts(&room.members); if !parts.contains(&sender) { parts.insert(0, sender.clone()) }
         let filing = if mail || (!ub.is_empty() && parts.contains(&format!("bot:{ub}"))) { Some((parts, room.name.clone())) } else { None };
-        (ev, Pending { wakes, filing, now, sender, room: room.id.clone(), mid: mid.into(), text: text.into(), from: from.into(), threads, urgent })
+        (ev, Pending { wakes, filing, now, sender, room: room.id.clone(), mid: mid.into(), text: delivery, from: from.into(), threads, urgent })
     }
     /// Log `before` (a new room), the post, and decide who hears it. The world lock stays held by the caller until this returns.
     /// `from` is the sender's thread ("" for the person), `fname` its name as the room shows it, `me` its bot id.

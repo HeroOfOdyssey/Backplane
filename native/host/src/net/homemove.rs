@@ -872,6 +872,24 @@ fn seen_hashes_from_store(store: &crate::store::Store) -> HashSet<[u8; 32]> {
     }
     seen
 }
+/// O(1) logical byte size + O(threads) projectless-thread provider discovery from `hub.store.archive_stats()`
+/// and `hub.model()`, eliminating the full-archive `store.range` scan that `on_peer_connected` -> `preflight`
+/// triggered for every connected peer on every boot.
+pub async fn providers_and_bytes_fast(hub: &Hub) -> (u64, Vec<String>) {
+    let st = hub.store.archive_stats();
+    let bytes = st.archived_raw_bytes.saturating_add(st.hot_bytes);
+    let m = hub.model().await;
+    let mut v: Vec<String> = m
+        .threads
+        .values()
+        .filter(|t| !t.deleted && t.project.is_empty())
+        .map(|t| if t.provider.is_empty() { "claude".to_string() } else { t.provider.clone() })
+        .collect();
+    v.sort();
+    v.dedup();
+    (bytes, v)
+}
+
 /// Streaming provider discovery + total logical byte size over `store`.
 pub fn providers_and_bytes_from_store(store: &crate::store::Store) -> (u64, Vec<String>) {
     const STEP: usize = 4096;
@@ -1323,13 +1341,18 @@ async fn set_moving(hub: &Arc<Hub>, v: Value) { let _ = hub.commit(&json!({"$":"
 /// A person's message (`turn.start` params `p`) to a local thread: Some(reply) when the home move takes it instead of this hub. During a move a
 /// message to a thread that moves is held (answered ok: not dropped, not an error) and goes to the new home when the move is done, or here if it
 /// failed. After a move, a message to the old copy of a moved thread goes to the new home (a client that still had it open).
-pub async fn intercept(hub: &Arc<Hub>, thread: &str, p: &Value) -> Option<Result<(), String>> {
+pub async fn intercept(hub: &Arc<Hub>, thread: &str, p: &Value, forwarded: bool) -> Option<Result<(), String>> {
+    let bound = || {
+        let mut q = p.clone();
+        crate::session::composer::mention::bind_forward(&mut q, forwarded);
+        q
+    };
     if crate::net::far::is(thread) { return None }
     let held_msg: Option<(String, String)> = {
         let mut g = hub.home_move.moving.lock().unwrap();
         if let Some(m) = g.as_mut() {
             if m.threads.contains(thread) {
-                let mut q = p.clone();
+                let mut q = bound();
                 q["thread"] = json!(thread);
                 let msg_id = if gs(&q, "msg").is_empty() {
                     let id = format!("hm{}", now_ms());
@@ -1355,14 +1378,14 @@ pub async fn intercept(hub: &Arc<Hub>, thread: &str, p: &Value) -> Option<Result
     let project = hub.model().await.threads.get(thread).map(|t| t.project.clone());
     let far = hub.far(); let there = |id: &str| far.as_ref().map_or(false, |f| f.has(id));
     let to = moved_thread(&hub.setting("home.at").await.unwrap_or_default(), thread, project.as_deref(), &there)?;
-    Some(forward(&to, link, p))
+    Some(forward(&to, link, &bound()))
 }
 /// A delivery to a local thread (agents `deliver_k`, every way but the person's own message: another bot, a routine, a room, a webhook, mail, a
 /// launched thread's report; `d` its params as `thread.deliver` takes them): Some(Ok) when a home move takes it. Held during a move of that thread,
 /// sent on to the new home after one (once: the far outbox keys it by its message id, the owner takes an id once).
 pub async fn hold_delivery(hub: &Arc<Hub>, thread: &str, d: &Value) -> Option<Result<(), String>> {
     if crate::net::far::is(thread) { return None }
-    { let mut g = hub.home_move.moving.lock().unwrap(); if let Some(m) = g.as_mut() { if m.threads.contains(thread) { let mut q = d.clone(); q["via"] = json!("deliver"); m.hold(q); return Some(Ok(())) } } }
+    { let mut g = hub.home_move.moving.lock().unwrap(); if let Some(m) = g.as_mut() { if m.threads.contains(thread) { let mut q = d.clone(); crate::session::composer::mention::bind_forward(&mut q, d["machineTargets"].is_object()); q["via"] = json!("deliver"); m.hold(q); return Some(Ok(())) } } }
     let at_s = hub.setting("home.at").await.unwrap_or_default(); if at_s.is_empty() { return None }
     let at: Value = serde_json::from_str(&at_s).ok()?; let link = gs(&at, "link").to_string(); if link.is_empty() { return None }
     let project = hub.model().await.threads.get(thread).map(|t| t.project.clone());
@@ -1372,7 +1395,9 @@ pub async fn hold_delivery(hub: &Arc<Hub>, thread: &str, d: &Value) -> Option<Re
 }
 fn deliver_there(to: &str, link: &str, d: &Value) -> Result<(), String> {
     let Some(out) = crate::net::farsend::global() else { return Err("this hub cannot reach another machine".into()) };
-    let mut q = d.clone(); q["thread"] = json!(crate::net::far::local(to)); if let Some(o) = q.as_object_mut() { o.remove("via"); }
+    let mut q = d.clone();
+    crate::session::composer::mention::bind_forward(&mut q, d["machineTargets"].is_object());
+    q["thread"] = json!(crate::net::far::local(to)); if let Some(o) = q.as_object_mut() { o.remove("via"); }
     let msg = if gs(&q, "msg").is_empty() { format!("hd{}", now_ms()) } else { gs(&q, "msg").to_string() }; q["msg"] = json!(msg);
     out.hold_m(to, link, "home.deliver", &format!("hd:{msg}"), q, crate::net::farsend::now_ms()); Ok(())
 }
@@ -2041,10 +2066,7 @@ pub async fn preflight(hub: &Arc<Hub>, link: &str) -> Result<Value, String> {
     let Some((_, name, _)) = hub.far_machines().into_iter().find(|(id, _, _)| id == link) else {
         return Err("no such machine is linked".into());
     };
-    let store = hub.store.clone();
-    let (bytes, mut need) = tokio::task::spawn_blocking(move || providers_and_bytes_from_store(&store))
-        .await
-        .map_err(|_| "preflight scan".to_string())?;
+    let (bytes, mut need) = providers_and_bytes_fast(hub).await;
     let uber = uber_provider(hub).await;
     if !need.contains(&uber) {
         need.push(uber.clone());
@@ -3277,7 +3299,18 @@ impl RpcHandler for HomeRpc {
                 // the ring's front door (bots/front.rs): `link` (the always-on machine) takes every delivery for this hub's hooks and passes them here while they are here
                 "ring.front.use" => {
                     let Some(l) = hub.far_machines().into_iter().find(|(lid, n, _)| lid == gs(p, "to") || n.eq_ignore_ascii_case(gs(p, "to"))).map(|(lid, _, _)| lid) else { return fail("no machine of yours by that name is linked") };
-                    let hooks: Vec<String> = { let s = hub.store.clone(); tokio::task::spawn_blocking(move || hooks_from_store(&s)).await.unwrap_or_default() };
+                    let hooks: Vec<String> = match crate::bots::api::of(hub) {
+                        Some(bots) => {
+                            let w = bots.world_read().await;
+                            let mut ids: Vec<String> = w.hooks.values().filter(|h| !h.revoked).map(|h| h.id.clone()).collect();
+                            ids.sort();
+                            ids
+                        }
+                        None => {
+                            let s = hub.store.clone();
+                            tokio::task::spawn_blocking(move || hooks_from_store(&s)).await.unwrap_or_default()
+                        }
+                    };
                     let mut base = String::new();
                     for h in &hooks { match far(hub, &l, "ring.front", &json!({"hook": h, "on": true})).await { Ok(v) => base = gs(&v, "base").to_string(), Err(e) => return fail(&e) } }
                     if base.is_empty() { return fail("no webhook here to front") }
@@ -4956,5 +4989,57 @@ mod tests {
 
         conn.abort();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn providers_and_bytes_fast_matches_store_scan_with_zero_range_calls() {
+        let dir = crate::plat::tmp::dir("homemove-fast-pb");
+        let log_path = dir.join("events.jsonl");
+        let mut raw = Vec::new();
+        raw.push(json!({"$":"ProjectCreated","id":"p1","title":"P","root":"/r","at":1}).to_string());
+        raw.push(json!({"$":"ThreadCreated","id":"t-proj","project":"p1","title":"Proj","provider":"grok","at":2}).to_string());
+        raw.push(json!({"$":"ThreadCreated","id":"t-bot-a","project":"","title":"A","provider":"codex","at":3}).to_string());
+        raw.push(json!({"$":"ThreadCreated","id":"t-bot-b","project":"","title":"B","provider":"","at":4}).to_string());
+        raw.push(json!({"$":"ThreadCreated","id":"t-bot-del","project":"","title":"D","provider":"pi","at":5}).to_string());
+        raw.push(json!({"$":"ThreadDeleted","id":"t-bot-del","at":6}).to_string());
+        raw.push(json!({"$":"ProviderSet","id":"t-bot-a","provider":"antigravity","model":"","at":7}).to_string());
+        for i in 0..8_500usize {
+            raw.push(json!({"$":"MessagePosted","thread":"t-proj","msg":format!("m{i}"),"role":"assistant","text":"payload ".repeat(20),"at":10 + i as u64}).to_string());
+        }
+        std::fs::write(&log_path, format!("{}\n", raw.join("\n"))).unwrap();
+        let store = crate::store::Store::open(&log_path).unwrap();
+        let rep = store.compact(&crate::store::CompactConfig {
+            trigger_bytes: 1024,
+            hot_target_bytes: 4096,
+            segment_bytes: 64 * 1024,
+            frame_bytes: 8 * 1024,
+            min_archive_bytes: 1024,
+        }).unwrap();
+        assert!(rep.compacted && store.archived_lines() > 4000, "must have zstd archive segments");
+        drop(store);
+
+        let hub = Hub::start(
+            crate::hub::Cfg { home: dir.to_path_buf(), version: "0.17.3".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        ).await.unwrap();
+
+        hub.store.reset_range_calls();
+        let t_old = std::time::Instant::now();
+        let (old_bytes, old_provs) = providers_and_bytes_from_store(&hub.store);
+        let old_dur = t_old.elapsed();
+        let old_ranges = hub.store.range_calls();
+        assert!(old_ranges >= 2, "old scan must hit store.range across chunks (got {old_ranges})");
+
+        hub.store.reset_range_calls();
+        let t_new = std::time::Instant::now();
+        let (new_bytes, new_provs) = providers_and_bytes_fast(&hub).await;
+        let new_dur = t_new.elapsed();
+        let new_ranges = hub.store.range_calls();
+
+        assert_eq!(new_ranges, 0, "providers_and_bytes_fast must make zero store.range calls");
+        assert_eq!(new_bytes, old_bytes, "logical byte count must match exactly across archive + hot tail");
+        assert_eq!(new_provs, old_provs, "provider set must match exactly");
+        assert_eq!(new_provs, vec!["antigravity".to_string(), "claude".to_string()]);
+        eprintln!("BENCH homemove providers_and_bytes (8.5k archived lines): old={old_dur:?} ({old_ranges} range calls) vs fast={new_dur:?} ({new_ranges} range calls)");
     }
 }

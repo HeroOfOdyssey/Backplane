@@ -4,7 +4,7 @@
 #[path = "../../json_budget.rs"] mod json_budget;
 mod retained;
 #[macro_use] mod devprof_macros; #[cfg(feature = "dev-profile")] mod devprof; #[cfg(test)] mod devprof_gate_tests;
-mod agents; mod memscope; mod scopeprobe; mod api; mod enterprise; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; use bp_plat::copy; mod delta; mod files; mod guard; mod hub; use bp_md as md; mod mcpx; mod skillx; mod mirror; mod model; mod mouse; mod net; use bp_plat::plat; mod present;
+mod agents; mod memscope; mod scopeprobe; mod api; mod enterprise; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; use bp_plat::copy; mod delta; mod files; mod guard; mod hub; use bp_md as md; mod mcpx; mod skillx; mod machine_label; mod mirror; mod model; mod mouse; mod net; use bp_plat::plat; mod present;
 mod editor_stream;
 mod presenter; use bp_plat::proc; mod restarting; mod push; mod session; mod settings; mod shelf; mod sidebar; mod signal; mod solidcraft; mod stamp; mod state; #[path = "state/host.rs"] mod statehost; mod status_api; mod ckpt; mod ckptrun; #[cfg(test)] mod fold_inputs; /* the build scripts it runs are the Linux and macOS build machines' (dev-build.sh), not the Windows hub's */ #[cfg(all(test, unix))] mod oneshot_script_tests; #[cfg(all(test, unix))] mod codex_apikey_tests; mod startup; mod store; mod term; mod tray; mod update; mod voice; mod wire; mod window;
 
@@ -270,6 +270,7 @@ async fn run(a: Args) -> Result<()> {
     session::composer::mention::set_models(settings::models::all);
     session::composer::mention::set_models_value(settings::models::all_value);
     let hub = Hub::start(hub::Cfg { home: a.home.clone(), version: a.version, commit: a.commit, listen: listen.clone(), os: match std::env::consts::OS { "macos" => "darwin", o => o }.into(), arch: match std::env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", a => a }.into() }, presenter).await?;
+    session::composer::mention::set_machines(vec![bots::mesh::local_row(&hub)]);
     startup::mark("hub started");
     prof_only! { devprof::start(&hub); }
     restarting::start(&hub).await;

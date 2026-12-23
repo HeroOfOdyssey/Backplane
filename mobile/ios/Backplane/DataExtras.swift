@@ -337,9 +337,19 @@ struct DataMentionBar: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: sigilIcon(m.sigil)).font(.system(size: 14)).foregroundStyle(BackplaneDesign.accent).frame(width: 20)
-                                Text(m.label.hasPrefix(m.sigil) ? m.label : m.sigil + m.label).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1)
-                                Spacer(minLength: 8)
-                                Text(Tr.t(m.detail)).dui(12).foregroundStyle(BackplaneDesign.faint).lineLimit(1)
+                                if m.sigil == "~", let online = m.online {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(m.written).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                                        Text(m.detail).dui(12).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text(m.local ? Tr.t("Local") : (online ? Tr.t("Online") : Tr.t("Offline")))
+                                        .dui(12).foregroundStyle(online ? BackplaneDesign.ok : BackplaneDesign.dim).fixedSize()
+                                } else {
+                                    Text(m.label.hasPrefix(m.sigil) ? m.label : m.sigil + m.label).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Text(Tr.t(m.detail)).dui(12).foregroundStyle(BackplaneDesign.faint).lineLimit(1)
+                                }
                             }.padding(.horizontal, 14).frame(minHeight: 44).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -361,7 +371,7 @@ struct DataMentionBar: View {
         .accessibilityIdentifier("data.mentions")
         .task(id: "\(thread)|\(selection?.location ?? -1)|\(client.has("mentions"))|\(text)|\(tail?.sigil ?? "")|\(tail?.query ?? "")") {
             guard client.has("mentions"), let t = tail, let anchor else { items = []; resultAnchor = nil; return }
-            let matches = await client.mentions(t.query, kind: t.sigil, thread: thread)
+            let matches = await client.mentions(t.query, kind: t.sigil, thread: thread, before: String(text[..<t.range.lowerBound]))
             if !Task.isCancelled { items = matches; resultAnchor = anchor }
         }
     }
@@ -372,7 +382,6 @@ struct DataRoomView: View {
     let client: DataClient
     let room: DRoom
     @State private var posts: [DPost] = []
-    @State private var draft = ""
     @State private var deleting: DPost?   // Delete post (feature `delete`), pressed: its confirm is up
     var body: some View {
         VStack(spacing: 0) {
@@ -384,7 +393,7 @@ struct DataRoomView: View {
                                 HStack {
                                     Spacer(minLength: 32)
                                     VStack(alignment: .trailing, spacing: 3) {
-                                        DataMarkdown(text: p.text, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false, fillWidth: false)
+                                        DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false, fillWidth: false)
                                             .padding(.horizontal, 10).padding(.vertical, 8)
                                             .dbox(fill: BackplaneDesign.raised, radius: DRadius.card)
                                         if p.at > 0 { Text(dAgo(Swarm.ms(p.at))).dmono(10).foregroundStyle(BackplaneDesign.faint).dChromeCap() }
@@ -397,7 +406,7 @@ struct DataRoomView: View {
                                         Spacer(minLength: 0)
                                         if p.at > 0 { Text(dAgo(Swarm.ms(p.at))).dmono(10).foregroundStyle(BackplaneDesign.faint) }
                                     }
-                                    DataMarkdown(text: p.text, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false)
+                                    DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }.contentShape(Rectangle())
@@ -411,11 +420,10 @@ struct DataRoomView: View {
                 }.padding()
             }
             DLine()
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(Tr.ios_room_post_to(room: room.name), text: $draft, axis: .vertical).dmono(13).padding(10).dbox(BackplaneDesign.accent).accessibilityIdentifier("data.room.composer")
-                Button(Tr.t("Post")) { let t = draft; draft = ""; Task { try? await client.roomPost(room.id, t); posts = await client.roomPosts(room.id) } }
-                    .buttonStyle(DButton(primary: true)).disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("data.room.post")
-            }.padding(12)
+            RoomComposer(hint: Tr.ios_room_post_to(room: room.name), tag: "room") { text, images in
+                try await client.roomPost(room.id, text, images: images)
+                posts = await client.roomPosts(room.id)
+            }.id(room.id)
         }
         .background(BackplaneDesign.background)
         .dataBar("#" + room.name)
@@ -423,7 +431,7 @@ struct DataRoomView: View {
         .environment(\.runInTerminal, dRunIn(client, chat: ChatTerm.key(room: room.id), title: "#" + room.name))
         .toolbar { ToolbarItem(placement: .topBarTrailing) { DChatTermButton(client: client, chat: ChatTerm.key(room: room.id), title: "#" + room.name) } }
         .task(id: room.id) { while !Task.isCancelled { posts = await client.roomPosts(room.id); try? await Task.sleep(for: .seconds(2.5)) } }
-        .onChange(of: room.id) { _, _ in draft = ""; posts = []; deleting = nil }
+        .onChange(of: room.id) { _, _ in posts = []; deleting = nil }
         // a post deleted, here or on another device (`room.post.removed`): the posts are read again at once
         .onChange(of: client.roomPostsMoved) { Task { posts = await client.roomPosts(room.id) } }
         .confirmationDialog(Tr.t("Delete this post?"), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { p in
@@ -538,5 +546,43 @@ struct DCamera: UIViewControllerRepresentable {
             done((info[.originalImage] as? UIImage)?.jpegData(compressionQuality: 0.85))
         }
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { done(nil) }
+    }
+}
+
+struct CommandBar: View {
+    let menu: CommandMenu
+    let selected: Int
+    let pick: (Int) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !menu.items.isEmpty {
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(menu.items.indices, id: \.self) { i in
+                                let row = menu.items[i]
+                                Button { pick(i) } label: {
+                                    HStack {
+                                        Text(row.label).dmono(13).foregroundStyle(i == selected ? BackplaneDesign.accent : BackplaneDesign.text)
+                                        Spacer()
+                                        Text(row.desc).dui(12).foregroundStyle(BackplaneDesign.faint)
+                                    }.lineLimit(1).frame(height: 44).contentShape(Rectangle())
+                                }.buttonStyle(.plain).id(i)
+                            }
+                        }
+                    }.frame(height: CGFloat(min(4, menu.items.count)) * 44)
+                    .onChange(of: selected) { _, i in reader.scrollTo(i) }
+                }
+            }
+            if menu.showError == true, let error = menu.error {
+                Text(error).dui(12).foregroundStyle(.red)
+            } else if !menu.hint.isEmpty {
+                let first = menu.hint.prefix { $0 != ">" && $0 != "]" }.count + 1
+                HStack(spacing: 0) {
+                    Text(String(menu.hint.prefix(first))).dmono(12).foregroundStyle(BackplaneDesign.accent)
+                    Text(String(menu.hint.dropFirst(first))).dmono(12).foregroundStyle(BackplaneDesign.faint)
+                }
+            }
+        }.padding(.horizontal, 14).frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -14,7 +14,7 @@ function catalog(lang: string): Record<string, string> {
 }
 const CATALOGS = { en: catalog("en"), es: catalog("es"), ja: catalog("ja") };
 mock.module("virtual:i18n", () => ({ CATALOGS }));
-const { presenceBannerState, presenceVars, botMoodWord, fleetBannerState, fleetLineText } = await import("../src/sidebar");
+const { presenceBannerState, presenceVars, botMoodWord, fleetLineText, fleetMachineLines } = await import("../src/sidebar");
 const { setLocale } = await import("../src/i18n");
 import type { PresenceInfo } from "../src/ws";
 
@@ -67,20 +67,27 @@ describe("presence banner", () => {
     expect(botMoodWord("error", "failed").word).toBe("failed");
   });
 
-  test("the fleet bar says the hub's key in the page's language, hides calm all-aligned state, and hides one machine or a line with a hole", () => {
+  test("the fleet line (Settings, Machines) says the hub's key in the page's language, and nothing for one machine or a line with a hole", () => {
     setLocale("en");
-    expect(fleetBannerState(null)).toBeNull();
-    const aligned = { label_key: "fleet.current", tone: "neutral", calm: true, args: [{ k: "current", v: 2 }, { k: "total", v: 2 }, { k: "version", v: "0.16.4" }] };
-    expect(fleetBannerState(aligned)).toBeNull();
-    const alignedLegacy = { label_key: "fleet.current", tone: "neutral", args: [{ k: "current", v: 2 }, { k: "total", v: 2 }, { k: "version", v: "0.16.4" }] };
-    expect(fleetBannerState(alignedLegacy)).toBeNull();
+    expect(fleetLineText(null)).toBeNull();
     const rolling = { label_key: "fleet.rolling", tone: "neutral", calm: false, args: [{ k: "current", v: 2 }, { k: "total", v: 3 }, { k: "version", v: "0.18.2" }, { k: "next", v: "Laptop" }] };
-    expect(fleetBannerState(rolling)).toEqual({ text: "2 of 3 machines on 0.18.2 · Laptop is on an older version", attention: false });
+    expect(fleetLineText(rolling)).toBe("2 of 3 machines on 0.18.2 · Laptop is on an older version");
     setLocale("ja");
-    expect(fleetBannerState(rolling)?.text).toBe("3 台中 2 台が 0.18.2 · Laptop は古いバージョンです");
+    expect(fleetLineText(rolling)).toBe("3 台中 2 台が 0.18.2 · Laptop は古いバージョンです");
     setLocale("en");
-    expect(fleetBannerState({ label_key: "fleet.away.behind", tone: "neutral", args: [{ k: "machine", v: "Laptop" }] })).toBeNull();
-    expect(fleetBannerState({ label_key: "fleet.refused.log.too.new.generic", tone: "attention", args: [{ k: "this", v: "0.18.1" }] })?.attention).toBe(true);
+    expect(fleetLineText({ label_key: "fleet.away.behind", tone: "neutral", args: [{ k: "machine", v: "Laptop" }] })).toBeNull();
+  });
+
+  test("Settings, Machines says every machine's version, the ones behind marked", () => {
+    setLocale("en");
+    const m = (name: string, version: string, state: string) => ({ mid: name, name, version, state, label_key: `fleet.machine.${state}` });
+    const machines = [m("alex-mac", "0.16.3", "older"), m("desk", "0.16.4", "current"), m("win01", "0.16.4", "away")];
+    expect(fleetMachineLines({ label_key: "fleet.rolling", tone: "neutral", args: [], machines })).toEqual([
+      { text: "alex-mac · 0.16.3 · update waiting", behind: true },
+      { text: "desk · 0.16.4", behind: false },
+      { text: "win01 · 0.16.4 · off", behind: false },
+    ]);
+    expect(fleetMachineLines(null)).toEqual([]);
   });
 
   test("every fleet key is said whole in each language", () => {

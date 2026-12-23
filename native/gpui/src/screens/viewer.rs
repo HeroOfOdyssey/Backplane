@@ -297,7 +297,7 @@ fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: 
         d.border_color(gpui::transparent_black()).text_color(c("dim")).hover(|s| s.bg(c("raise")).text_color(c("text")))
     };
     let cmd = std::cell::RefCell::new(Some(cmd));
-    d.child(label).on_click(cx.listener(move |this, _, _, cx| { if let Some(Command::Action(a, v)) = cmd.borrow().as_ref().map(|c| match c { Command::Action(a, v) => Command::Action(a.clone(), v.clone()), _ => Command::Page(String::new()) }) { let _ = this.tx.try_send(Command::Action(a, v)); } cx.notify(); })).into_any_element()
+    d.child(label).on_click(cx.listener(move |this, _, _, cx| { if let Some(Command::Action(a, v)) = cmd.borrow().as_ref().map(|c| match c { Command::Action(a, v) => Command::Action(a.clone(), v.clone()), _ => Command::Page(String::new()) }) { if a == "studio-png" { this.studio_action("png",cx); return; } let _ = this.tx.try_send(Command::Action(a, v)); } cx.notify(); })).into_any_element()
 }
 
 /// Mech: a chip per part over the part's 3D; the bar stays on the header's line, and empty/loading states sit centred in the pane body below it.
@@ -400,7 +400,7 @@ pub(super) fn toggle_parts(app: &mut Backplane, w: &mut Window, cx: &mut Context
     use super::composer::{Composer, ComposerEvent};
     if app.screens.plots[0].part_search.take().is_some() || super::popover::just_shut("mech-picker") { cx.notify(); return }
     app.screens.plots[0].mech_all = false;
-    let field = cx.new(|cx| Composer::with_context(cx, "AskInput"));
+    let field = cx.new(|cx| Composer::one_row(cx, "AskInput"));
     field.update(cx, |f, _| f.set_placeholder(&trs("Name or path")));
     cx.observe(&field, |_, _, cx| cx.notify()).detach();
     cx.subscribe(&field, |app, field, event: &ComposerEvent, cx| {
@@ -772,6 +772,11 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
         }
     }
     let offer = kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, editing, crate::viewers::kicad_pane::can_embed(target.map(|t| t.addr.as_str()), thread));
+    if !gerbers && !diff_on && matches!(open_page, "board" | "3d" | "split") && page_document(viewer, open_page).unwrap_or_else(|| has_design(viewer)) { // i18n-ok: rail page kinds
+        if has_leading { row = row.child(toolbar_divider(light).mx(px(2.))); }
+        has_leading = true;
+        row = row.child(btn(cx, light, "studio-png".into(), format!("{} PNG",t("native.image.render")), false, Command::Action("studio-png".into(), String::new()))); // i18n-ok: product name
+    }
     if offer == KicadOffer::Pane {
         if has_leading { row = row.child(toolbar_divider(light).mx(px(2.))); }
         has_leading = true;
@@ -879,6 +884,9 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
             tools.push(status("follow-line", say, if paused { "warn" } else { "dim" }));
             if paused { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
         }
+    }
+    if !gerbers && !diff_on && matches!(open_page, "board" | "3d" | "split") && page_document(viewer, open_page).unwrap_or_else(|| has_design(viewer)) { // i18n-ok: rail page kinds
+        tools.push(hint(button(cx, "studio-png", format!("{} PNG", t("native.image.render")), Press::StudioPng), format!("SexyRendr · {} PNG",t("native.image.render")), "")); // i18n-ok: product name
     }
     match kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, false, crate::viewers::kicad_pane::can_embed(addr, thread)) {
         KicadOffer::Pane => {
@@ -1009,7 +1017,7 @@ pub(super) fn diff_body(cx: &mut Context<Backplane>, reg: &Reg, light: bool, dif
             let mut row = div().flex().gap_2().px_3().font(crate::art::mono_font());
             if let Some(mut b) = bg { b.a = 0.14; row = row.bg(b); }
             if l.k == 4 { row = row.text_color(c("accent")); }
-            files = files.child(row.child(div().w(px(34.)).flex_none().text_color(c("faint")).child(if l.k == 2 { l.old.clone() } else { l.new.clone() })).child(div().w(px(10.)).flex_none().child(diff_sign(l.k))).child(div().flex_none().whitespace_nowrap().child(timeline::line_text(reg, light, l.t.clone(), ""))));
+            files = files.child(row.child(div().w(crate::scale::tpx(34.)).flex_none().text_color(c("faint")).child(if l.k == 2 { l.old.clone() } else { l.new.clone() })).child(div().w(crate::scale::tpx(10.)).flex_none().child(diff_sign(l.k))).child(div().flex_none().whitespace_nowrap().child(timeline::line_text(reg, light, l.t.clone(), ""))));
         }
     }
     // Only the code scrolls sideways. The summary and revert actions keep
@@ -1490,7 +1498,7 @@ pub fn probe_words(card: &super::plot::Card) -> Vec<String> {
 /// Split (0.14's combined view): the schematic beside the board and its 3D model (stacked the other way on a pane taller than wide), each under a head that
 /// names it and puts it away, the bar's toggles bring each back, and the dividers between them resize them (kept on this device). Every pane is a page of
 /// `viewer.panes` (key, camera), all watched at once; a tap in the schematic or the board lights the part or net in both.
-fn split_page(cx: &mut Context<Backplane>, light: bool, viewer: &Value, plot: &super::plot::Store, pvs: [&mut super::plotview::PlotView; 2], clock: &mut super::panestate::LoadingClock, last_retry: Option<std::time::Instant>, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, have: &str, boards: Option<Tool>, actions: Header) -> AnyElement {
+fn split_page(cx: &mut Context<Backplane>, light: bool, studio: Option<AnyElement>, fallback: bool, viewer: &Value, plot: &super::plot::Store, pvs: [&mut super::plotview::PlotView; 2], clock: &mut super::panestate::LoadingClock, last_retry: Option<std::time::Instant>, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, have: &str, boards: Option<Tool>, actions: Header) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let panes: Vec<&Value> = viewer["panes"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     if panes.len() < 3 {
@@ -1513,17 +1521,17 @@ fn split_page(cx: &mut Context<Backplane>, light: bool, viewer: &Value, plot: &s
         let want3 = string(panes[2], "key");
         let empty3 = string(panes[2], "empty");
         if let Some(s) = solid {
-            if empty3.is_empty() && !want3.is_empty() && s.read(cx).shown_key() != want3 { s.update(cx, |p, cx| p.want(&want3, cx)); }
+            if studio.is_none() && empty3.is_empty() && !want3.is_empty() && s.read(cx).shown_key() != want3 { s.update(cx, |p, cx| p.want(&want3, cx)); }
             if !s.read(cx).inline_controls { s.update(cx, |p, cx| { p.inline_controls = true; cx.notify(); }); }
         }
         let have = solid.map(|s| s.read(cx).shown_key().to_string()).unwrap_or_else(|| have.to_string());
-        let model: AnyElement = if !empty3.is_empty() {
+        let model: AnyElement = if let Some(el)=studio { el } else if !empty3.is_empty() {
             let st = super::panestate::PaneState::empty(trs(&empty3), trs(&string(panes[2], "emptyNext")));
             super::panestate::view_on_backdrop(crate::viewers::raster::Backdrop::current(), &st, None)
         } else {
             match solid { Some(s) if solid_ready(&want3, &have) && !have.is_empty() => div().size_full().child(s.clone()).into_any_element(), _ => model_loading(clock, &format!("split-3d:{want3}"), &super::panestate::loading_for("3d", false)) }
         };
-        let h = split_head(cx, light, "3d", "3D", None); pane("3d", h, model)
+        let more = fallback.then(|| crate::viewers::studio::retry(cx)); let h = split_head(cx, light, "3d", "3D", more); pane("3d", h, model)
     });
     // the side group: the board and the 3D, one beside (or over) the other with the divider between them
     let side_row = !wide;
@@ -1581,7 +1589,7 @@ pub(super) fn review_body(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut t
         for t in arr(&review["checks"], "tasks") {
             let (done, idx) = (t["done"] == true, t["index"].as_u64().unwrap_or(0));
             col = col.child(div().id(SharedString::from(format!("rv-task-{idx}"))).flex().gap_2().items_center().cursor_pointer().hover(|s| s.bg(c("raise")))
-                .child(div().w(px(24.)).font(crate::art::mono_font()).text_color(c(if done { "ok" } else { "dim" })).child(if done { "[x]" } else { "[ ]" })).child(div().flex_1().child(string(t, "text")))
+                .child(div().w(crate::scale::tpx(24.)).font(crate::art::mono_font()).text_color(c(if done { "ok" } else { "dim" })).child(if done { "[x]" } else { "[ ]" })).child(div().flex_1().child(string(t, "text")))
                 .on_click(cx.listener(move |this, _, _, cx| { let _ = this.tx.try_send(Command::Action("rv-tick".into(), idx.to_string())); cx.notify(); })));
         }
     }
@@ -1668,7 +1676,7 @@ pub(super) fn solidcraft_full_tool(cx: &Context<Backplane>, full: bool) -> Tool 
 }
 
 /// The panel (None while nothing is open). 520 px wide, between the thread and the rail.
-pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::ParseCache, light: bool, files_ui: &super::filesui::FilesUi, images: &super::images::Images, target: Option<&super::attach::Target>, thread: &Value, plot: &super::plot::Store, pv: &mut super::plotview::PlotView, split_pv: Option<[&mut super::plotview::PlotView; 2]>, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, editor: Option<&Entity<crate::viewers::kicad_pane::KicadPane>>, solidcraft: Option<&Entity<crate::viewers::solidcraft_pane::SolidCraftPane>>, editor_stream: Option<&Entity<crate::viewers::editor_stream::EditorStream>>, editor_menu: Option<AnyElement>, update: Option<AnyElement>, review_panel: Option<AnyElement>, checks: &super::mgmt_checks::State, tile_menu: &super::tile_menu::State) -> AnyElement {
+pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::ParseCache, light: bool, files_ui: &super::filesui::FilesUi, media: &super::media_copy::State, images: &super::images::Images, target: Option<&super::attach::Target>, thread: &Value, plot: &super::plot::Store, pv: &mut super::plotview::PlotView, split_pv: Option<[&mut super::plotview::PlotView; 2]>, studio: Option<AnyElement>, fallback: bool, solid: Option<&Entity<crate::viewers::solid::SolidPage>>, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, editor: Option<&Entity<crate::viewers::kicad_pane::KicadPane>>, solidcraft: Option<&Entity<crate::viewers::solidcraft_pane::SolidCraftPane>>, editor_stream: Option<&Entity<crate::viewers::editor_stream::EditorStream>>, editor_menu: Option<AnyElement>, update: Option<AnyElement>, review_panel: Option<AnyElement>, checks: &super::mgmt_checks::State, tile_menu: &super::tile_menu::State) -> AnyElement {
     let shared_scroll = review_panel.is_some();
     // KiCad itself in the pane (its Board, Schematic or 3D): its frames switch at once, and it stays until the hub moves the pane (kicad_pane.rs)
     let local = editor.is_some() && editor_local(thread);
@@ -1782,7 +1790,7 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::Parse
             let overlay=plot_pane_inner(cx,light,0,open,viewer,Some(f),pv,true,&plot.sheets,&plot.sheet_refs,None,false,None,None,None,None);
             div().flex_1().min_h_0().relative().child(div().absolute().inset_0().child(e))
                 .child(div().id("markup-editor").absolute().inset_0().occlude().flex().flex_col().bg(theme::color(light,"bg"))
-                    .child(div().px_2().text_size(px(11.)).text_color(theme::color(light,"faint")).child(trs("Marking the saved design · Save in KiCad to include edits")))
+                    .child(div().px_2().text_size(crate::scale::tpx(11.)).text_color(theme::color(light,"faint")).child(trs("Marking the saved design · Save in KiCad to include edits")))
                     .child(div().flex_1().min_h_0().child(overlay))).into_any_element()
         } else if e.read(cx).handoff() && matches!(open, "board" | "schematic") {
             // a warm first Edit: the viewer's picture under the pane until KiCad's frame is up and painted (KicadPane::handoff), never a frame of
@@ -1821,12 +1829,12 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::Parse
         }
     }
     else if diff_on { let a = header(cx); diff_page(cx, reg, light, &thread["diff"], a) }
-        else if open == "files" && viewer["files"].is_object() && files_ui.video.is_some() { let a = acts(cx); super::filesui::video::page(cx, light, files_ui.video.as_ref().unwrap(), images, target, &files_ui.video_box, a) }
+        else if open == "files" && viewer["files"].is_object() && files_ui.video.is_some() { let a = acts(cx); super::filesui::video::page(cx, light, files_ui.video.as_ref().unwrap(), images, target, &files_ui.video_box, media, a) }
         else if open == "files" && viewer["files"].is_object() { let a = header(cx); super::filesui::files_page(cx, light, &viewer["files"], files_ui, a) }
-        else if matches!(open, "image" | "pdf" | "text") && viewer["file"].is_object() { let a = acts(cx); super::filesui::preview_page(cx, reg, parsed, light, open, viewer, files_ui, images, target, a) }
+        else if matches!(open, "image" | "pdf" | "text") && viewer["file"].is_object() { let a = acts(cx); super::filesui::preview_page(cx, reg, parsed, light, open, viewer, files_ui, media, images, target, a) }
         else if open == "review" && viewer["review"].is_object() { let a = header(cx); review_page(cx, reg, parsed, light, &viewer["review"], &mut pv.loading, a, review_panel) }
         else if matches!(open, "board" | "schematic") { let a = header(cx); plot_page(cx, Some(reg), light, open, viewer, plot, pv, a) }
-        else if open == "split" { let have = solid.map(|s| s.read(cx).shown_key().to_string()).unwrap_or_default(); let a = header(cx); let b = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards); let lr = pv.last_retry; split_page(cx, light, viewer, plot, split_pv.unwrap(), &mut pv.loading, lr, solid, &have, b, a) }
+        else if open == "split" { let have = solid.map(|s| s.read(cx).shown_key().to_string()).unwrap_or_default(); let a = header(cx); let b = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards); let lr = pv.last_retry; split_page(cx, light, studio, fallback, viewer, plot, split_pv.unwrap(), &mut pv.loading, lr, solid, &have, b, a) }
         else if open == "mech" && !mech_native(thread) {
             let h = header(cx);
             let mut tools = vec![mech_view_tool(cx, false)];
@@ -1882,6 +1890,11 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::Parse
             div().size_full().flex().flex_col().child(bar).child(measured_body(body)).into_any_element()
         }
         else if matches!(open, "3d" | "mech") { // Mech here: Backplane's own viewer (mech_native), the part's model as the 3D page draws it
+            if let Some(model) = studio {
+                let h = header(cx);
+                let tools = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards).into_iter().collect();
+                div().size_full().flex().flex_col().child(pane_header(light, h.identity, tools, h.controls)).child(measured_body(model)).into_any_element()
+            } else {
             let key_empty = string(viewer, "key").is_empty();
             let want = string(viewer, "key");
             // what the page HOLDS, not what was queued for it: a big model's decode, a frame that fails or is replaced in the worker's slot
@@ -1919,7 +1932,8 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, parsed: &mut timeline::Parse
             } else {
                 model
             };
-            div().size_full().flex().flex_col().child(bar).child(measured_body(model)).into_any_element()
+            div().size_full().flex().flex_col().child(bar).children((fallback && open=="3d").then(||crate::viewers::studio::retry(cx))).child(measured_body(model)).into_any_element()
+            }
         }
         else if open == "browser" { match browser { Some(b) => div().size_full().child(b.clone()).into_any_element(), None => { let h = header(cx); pane_body_state(light, &super::panestate::PaneState::empty(trs("The browser page needs a connected hub."), String::new()), Some(pane_header(light, h.identity, vec![], h.controls)), None) } } }
         else { let a = if migrated { let h = header(cx); pane_header(light, h.identity, vec![], h.controls) } else { bar(light).child(div().flex_1()).child(acts(cx)).into_any_element() }; let secs = pv.loading.track_now(&format!("open:{open}")); pane_body_state(light, &super::panestate::PaneState::loading(super::panestate::loading_line(&trs("Opening…"), secs, 0)), Some(a), None) };

@@ -601,7 +601,7 @@ impl crate::Backplane {
 /// The lightbox: the picture over a dimmed page, fitted to it at first. Pinch, Cmd/Ctrl + scroll and Cmd/Ctrl + = / - zoom, a drag moves a
 /// zoomed picture (a plain scroll too), a double click or Cmd/Ctrl + 0 fits it again; the bar has Fit, 100%, - and +, its size in pixels and
 /// Save image as…. Esc or a press on the dimmed page puts it away, never one on the picture.
-pub fn lightbox(cx: &mut Context<crate::Backplane>, lb: Option<&Lightbox>, scale_factor: f32) -> Option<AnyElement> {
+pub fn lightbox(cx: &mut Context<crate::Backplane>, lb: Option<&Lightbox>, media: &super::media_copy::State, scale_factor: f32) -> Option<AnyElement> {
     let lb = lb?;
     let g = lb.geom(scale_factor);
     let fg = gpui::rgb(0xc8ccd4);
@@ -684,12 +684,15 @@ pub fn lightbox(cx: &mut Context<crate::Backplane>, lb: Option<&Lightbox>, scale
         .child(btn("lightbox-100", actual_label).on_click(cx.listener(|this, _, window, cx| this.lightbox_zoom(window, cx, |z, _, g| z.actual((0., 0.), g)))))
         .child(btn("lightbox-out", "\u{2212}".into()).on_click(cx.listener(|this, _, window, cx| this.lightbox_zoom(window, cx, |z, _, g| z.step(false, (0., 0.), g)))))
         .child(btn("lightbox-in", "+".into()).on_click(cx.listener(|this, _, window, cx| this.lightbox_zoom(window, cx, |z, _, g| z.step(true, (0., 0.), g)))))
+        .child(btn("lightbox-copy", super::media_copy::label(media, "lightbox")).on_click(cx.listener(|this, _, _, cx| {
+            if let Some(s) = this.screens.lightbox.as_ref().map(|lb| lb.save()) { this.copy_saved_image(s, cx); }
+        })))
         .child(btn("lightbox-save", crate::i18n::trs("Save image as…")).on_click(cx.listener(|this, _, _, cx| { if let Some(s) = this.screens.lightbox.as_ref().map(|lb| lb.save()) { this.save_image(s, cx); } })))
         .children(state.map(|s| div().text_color(gpui::rgb(0x9aa0aa)).child(s)))
         .children((!lb.note.is_empty()).then(|| div().text_color(gpui::rgb(0x9aa0aa)).child(lb.note.clone())))
         .child(div().text_color(gpui::rgb(0x9aa0aa)).child(crate::i18n::trs("Esc to close")));
     let close = btn("lightbox-close", "×".into()).absolute().top(px(12.)).right(px(12.))
-        .bg(gpui::rgb(0x16191e)).text_size(px(20.))
+        .bg(gpui::rgb(0x16191e)).text_size(px(20.)) // a mark in a fixed box
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, window, cx| { this.lightbox_close(window, cx); }));
     Some(div().id("lightbox").absolute().inset_0().occlude().track_focus(&lb.focus).key_context("Lightbox").flex().flex_col().bg(gpui::hsla(0., 0., 0., 0.88))

@@ -15,7 +15,7 @@ impl RpcHandler for Fake {
             let n = h.store.len();
             match m {
                 "project.add" => { let root = s(p, "path"); h.commit(&json!({"$":"ProjectCreated","id":format!("p{n}"),"title":root.rsplit('/').next().unwrap_or(""),"root":root,"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
-                "thread.create" => { let t = format!("t{n}"); h.commit(&json!({"$":"ThreadCreated","id":t,"project":s(p,"project"),"title":if s(p,"title").is_empty(){"New thread"}else{s(p,"title")},"env":if s(p,"env").is_empty(){"(setting)"}else{s(p,"env")},"branch":"","worktree":"","provider":"claude","model":"","at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true,"thread":t})] }
+                "thread.create" => { let t = format!("t{n}"); h.commit(&json!({"$":"ThreadCreated","id":t,"project":s(p,"project"),"title":if s(p,"title").is_empty(){"New thread"}else{s(p,"title")},"env":if s(p,"env").is_empty(){"(setting)"}else{s(p,"env")},"branch":"","worktree":"","provider":p["provider"].as_str().unwrap_or("claude"),"model":s(p,"model"),"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true,"thread":t})] }
                 "thread.move_project" => { h.commit(&json!({"$":"ThreadProjectSet","id":s(p,"thread"),"project":s(p,"project"),"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
                 // /project's request: a folder named "full" holds something, any other is made with its first thread
                 "project.new" => if s(p, "path") == "full" { vec![json!({"t":"reply","id":id,"ok":false,"error":"/h/full is there and is not empty.","result":{"error":"/h/full is there and is not empty.","exists":"/h/full"}})] }
@@ -1011,6 +1011,9 @@ impl RpcHandler for FakeStar {
     // the viewer's files carry the picker's boards: none for a folder with no second board
     let r = ask(&mut ws, 3, "viewer.files", json!({"thread":"t1"})).await;
     if r["ok"] == true { assert_eq!(r["result"]["boards"], json!([]), "{r}"); }
+    if r["ok"] == true { assert_eq!(r["result"]["sexcrandr"], true); }
+    let missing = ask(&mut ws, 7, "sexcrandr.pane", json!({"thread":"t1","action":"poll","job":"missing"})).await;
+    assert_eq!(missing["error"], "Unknown capture", "{missing}");
     // Split takes a picked board only from the thread's own folder
     let r = ask(&mut ws, 4, "viewer.watch", json!({"thread":"t1","kind":"split","board":"/etc/x.kicad_pcb"})).await; assert_eq!(r["ok"], false, "{r}");
 }
@@ -1818,11 +1821,11 @@ async fn viewer_layout_over_a_socket_is_per_device_pushed_and_refuses_in_code_ke
 
 #[path = "budget_tests.rs"] mod budget;
 
-/// The kept ask index answers what a pass over the log's last ASK_SCAN lines answers, as the log grows and the tail moves on; a thread's preview follows its newest message.
+/// Pending cards survive unrelated traffic and a fresh index. Previews follow the newest message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn kept_asks_and_previews_answer_as_a_fresh_read() {
     let (h, _port) = up("keptasks").await;
     let pass = |hub: &Hub| -> HashMap<String, u64> {
-        let n = hub.store.len(); let lines = hub.store.range(n.saturating_sub(ASK_SCAN), n).unwrap();
+        let lines = hub.store.all();
         let (mut opened, mut closed) = (vec![], HashSet::new());
         for l in lines { let e: Value = serde_json::from_str(&l).unwrap(); match s(&e, "$") { "AskOpened" => opened.push((s(&e, "id").to_string(), s(&e, "thread").to_string())), "AskClosed" => { closed.insert(s(&e, "id").to_string()); } _ => {} } }
         let mut m = HashMap::new(); for (id, th) in opened { if !closed.contains(&id) { *m.entry(th).or_insert(0) += 1 } } m
@@ -1832,11 +1835,18 @@ async fn viewer_layout_over_a_socket_is_per_device_pushed_and_refuses_in_code_ke
     h.commit_many(&[ask("q2", "t2"), ask("q3", "t2"), json!({"$":"AskClosed","id":"q2","answer":"yes","at":1700000101})]).await.unwrap();
     assert_eq!(open_ask_counts(&h), pass(&h)); assert_eq!((open_ask_counts(&h)["t2"], ask_thread(&h, "q3"), ask_thread(&h, "q2")), (1, Some("t2".into()), None));
     assert_eq!(open_asks(&h, "t2").len(), 1, "the thread's own open asks, from their lines");
-    // the tail moves past q1 and q3: they were opened before it, so neither counts any more, as a pass over the tail says
+    // A busy unrelated thread must not evict a pending question.
     let filler: Vec<Value> = (0..ASK_SCAN).map(|i| json!({"$":"SettingSet","key":format!("k{}", i % 7),"value":format!("{i}"),"at":1700000200})).collect();
     for c in filler.chunks(500) { h.commit_many(c).await.unwrap(); assert_eq!(open_ask_counts(&h), pass(&h)); }
-    assert!(open_ask_counts(&h).is_empty() && ask_thread(&h, "q3").is_none());
-    h.commit_many(&[ask("q4", "t1")]).await.unwrap(); assert_eq!(open_ask_counts(&h), pass(&h)); assert_eq!(open_ask_counts(&h)["t1"], 1);
+    assert_eq!(open_ask_total(&h), 2);
+    *h.ask_index.lock().unwrap() = AskIndex::default();
+    assert_eq!(open_asks_for(&h, "t2").await.len(), 1);
+    assert_eq!(quick_approval(&h, "t2", "q3").as_deref(), Some("Bash: x"));
+    h.commit_many(&[json!({"$":"AskClosed","id":"q3","answer":"accept","at":1700000300})]).await.unwrap();
+    assert_eq!(ask_opened(&h, "q3").unwrap()["thread"], "t2");
+    assert_eq!(open_ask_total(&h), 1);
+    assert!(ask_thread(&h, "q3").is_none());
+    h.commit_many(&[ask("q4", "t1")]).await.unwrap(); assert_eq!(open_ask_counts(&h), pass(&h)); assert_eq!(open_ask_counts(&h)["t1"], 2);
     // previews: kept while the thread has no new entry, read again once it has
     let g = h.model().await; assert_eq!(preview_of(&h, &g, "t1"), "hi, how can I help with this long reply that goes on"); assert_eq!(preview_of(&h, &g, "t2"), ""); drop(g);
     h.commit_many(&[json!({"$":"MessagePosted","thread":"t1","msg":"m9","role":"assistant","text":"a newer\nreply","at":1700000300})]).await.unwrap();
@@ -3104,4 +3114,115 @@ async fn editor_stream_crosses_data_socket_with_the_providers_reply_shape() {
     let refused = ask(&mut other, 3, "editor.stream.frame", params).await;
     assert_eq!(refused["ok"], false);
     assert_eq!(refused["error"], "Wrong connection");
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn room_images_data_post_replay_and_snapshot() {
+    let (hub,port)=up_with("room-images", "{\"$\":\"RoomSet\",\"id\":\"r1\",\"name\":\"test\",\"members\":\"\",\"at\":1}\n").await;
+    let _bots=crate::bots::start_recording(hub.hub.clone()).await;
+    let mut ws=open(port,"&enc=json").await; next(&mut ws).await;
+    let img=json!({"mime":"image/png","name":"../a.png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="});
+    for (method,caption) in [("room.post",""),("swarm.post","look")] {
+        let r=ask(&mut ws,1,method,json!({"room":"r1","clientId":method,"text":caption,"attachments":[img]})).await;
+        assert_eq!(r["ok"],true,"{r}");
+        let r=ask(&mut ws,2,"room.posts",json!({"room":"r1"})).await;
+        let post=r["result"]["posts"].as_array().unwrap().last().unwrap();
+        assert_eq!(post["text"],caption);
+        assert!(post["attachments"][0]["data"].is_null());
+        let pic=ask(&mut ws,3,"message.image",json!({"entry":post["id"],"path":post["images"][0]})).await;
+        assert_eq!(pic["result"]["data"],img["data"],"{pic}");
+    }
+    let mut world=crate::bots::world::World::default();
+    world.sync(&hub.store).unwrap();
+    assert_eq!(world.room_lines["r1"].len(),2);
+    for &line in &world.room_lines["r1"] {
+        let event: Value = serde_json::from_str(&hub.store.get(line - 1).unwrap()).unwrap();
+        let id = event["attachments"][0]["id"].as_str().unwrap();
+        let bytes = crate::files::room_images::read(&hub.cfg.home, "r1", id).unwrap();
+        assert_eq!(crate::agents::inputs::b64(&bytes), img["data"]);
+        assert!(crate::files::room_images::read(&hub.cfg.home, "another-room", id).is_err());
+        assert!(event["attachments"][0]["data"].is_null());
+    }
+    for list in [json!([]),json!([{"id":"../x.png"}]),json!([{"data":"YmFk","mime":"image/png"}]),
+        json!([{"data":img["data"],"mime":"image/jpeg"}]),json!(vec![img;9])] {
+        assert_eq!(ask(&mut ws,4,"room.post",json!({"room":"r1","text":"","attachments":list})).await["ok"],false);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads=2)]
+async fn positional_completion_and_spawn_over_data_socket() {
+    let (h,port)=up_with("spawn","{\"$\":\"ProjectCreated\",\"id\":\"p4\",\"title\":\"Open 3D Scanner\",\"root\":\"/work/test\",\"at\":1}\n").await;
+    let mut ws=open(port,"&enc=json").await;
+    let hello=next(&mut ws).await;
+    let cmd=hello["commands"].as_array().unwrap().iter().find(|v|v["word"]=="/spawn").unwrap();
+    assert_eq!(cmd["args"][2]["kind"],"greedyText");
+    let before=h.store.len();
+    for (t,hint) in [("/sp",""),("/spawn o3s","<project> <model> <request>"),("/spawn \"Open 3D Scanner\" op","<model> <request>"),("/spawn p4 opus ","<request>"),("/btw ","<question>"),("/give %al","<target> [note]")] {
+        let r=ask(&mut ws,1,"composer.complete",json!({"thread":"t1","text":t})).await;
+        assert_eq!(r["result"]["hint"],hint,"{r}");
+        let insert=match t {"/sp"=>"/spawn ","/spawn o3s"=>"\"Open 3D Scanner\" ","/give %al"=>"%alpha ",_ if t.ends_with("op")=>"claude/opus ",_=>continue};
+        assert_eq!(r["result"]["items"][0]["insert"],insert,"{r}");
+    }
+    for t in ["/spawn","/spawn no-such-project opus go","/spawn p4 nope go","/spawn p4 opus","/spawn \"open"] {
+        for m in ["composer.run","message.send"] {assert_eq!(ask(&mut ws,2,m,json!({"thread":"t1","text":t})).await["ok"],false,"{t}")}
+    }
+    let t="/spawn \"Open opus Fix the mount";
+    let edit=ask(&mut ws,2,"composer.complete",json!({"thread":"t1","text":t,"caret":12})).await;
+    let edit=&edit["result"];
+    assert_eq!(format!("{}{}{}", &t[..edit["start"].as_u64().unwrap() as usize],edit["items"][0]["insert"].as_str().unwrap(),&t[edit["end"].as_u64().unwrap() as usize..]),"/spawn \"Open 3D Scanner\" opus Fix the mount");
+    assert_eq!(h.store.len(),before);
+    let r=ask(&mut ws,3,"composer.run",json!({"thread":"t1","text":"/spawn \"Open 3D Scanner\" opus first  words\n/intent literal"})).await;
+    assert_eq!(r["result"]["kind"],"made","{r}");
+    let th=s(&r["result"],"thread");
+    let e=ask(&mut ws,4,"thread.entries",json!({"thread":th})).await;
+    assert_eq!(e["result"]["entries"][0]["text"],"first  words\n/intent literal");
+    let g=h.model().await;
+    let made=&g.threads[th];
+    assert_eq!((&*made.project,&*made.provider,&*made.model),("p4","claude","opus"));
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn positional_remote_catalog_and_desktop_launch() {
+    struct Remote(std::sync::Mutex<Vec<(String,Value)>>);
+    impl crate::api::FarRouter for Remote {
+        fn wants(&self,_:&str,p:&Value)->bool{[s(p,"thread"),s(p,"project")].iter().any(|v|v.starts_with("peer~"))}
+        fn call<'a>(&'a self,_:&'a Arc<Hub>,_:u64,_:&'a Value,_:&'a str,_:&'a Value)->Fut<'a,Vec<Value>>{panic!("use ask for synchronous replies")}
+        fn ask<'a>(&'a self,_:&'a Arc<Hub>,_:u64,_:&'a Value,m:&'a str,p:&'a Value)->Fut<'a,Option<Value>>{
+            Box::pin(async move{
+                assert!(self.wants(m,p));
+                self.0.lock().unwrap().push((m.into(),p.clone()));
+                if p["text"]=="try again" {return Some(json!({"ok":false,"error":"peer refused"}))}
+                Some(json!({"ok":true,"thread":"peer~made"}))
+            })
+        }
+    }
+    let (h,port)=up("remote-spawn").await;
+    h.register_rpc(Arc::new(crate::session::ComposerPopup));
+    let remote=Arc::new(Remote(Default::default()));
+    h.set_far_router(remote.clone());
+    h.mirrors().set_names(Arc::new(||vec![("peer".into(),"Lab".into())]));
+    h.mirrors().fold("peer",&[json!({"$":"ProjectCreated","id":"peer~p3","title":"Sensor","root":"/work/sensor","at":1})]);
+    h.mirrors().set_models("peer",&json!({"codex":["gpt-6.3-astra"],"about":{"codex":{"cli":"codex"}}}).to_string());
+    let (mut c,_)=h.connect(false);
+    let t="/spawn Lab~Sensor ";
+    let r=positional::popup(&h.hub,"t1",t,t.len()).await.unwrap();
+    assert_eq!(r["items"][0]["insert"],"codex/gpt-6.3-astra ");
+    let mut out=h.attach(c.client);
+    let r=h.request(&mut c,&json!({"m":"composer.spawn","id":7,"p":{"text":"/spawn Lab~Sensor astra check this"}})).await;
+    assert!(r.is_empty(), "the desktop socket must not wait for a peer");
+    let Some(crate::hub::Out::Value(r))=tokio::time::timeout(std::time::Duration::from_secs(5),out.recv()).await.unwrap() else {panic!()};
+    assert_eq!(r["result"]["thread"],"peer~made","{r:?}");
+    let mut ws=open(port,"&enc=json").await;
+    next(&mut ws).await;
+    let params=json!({"thread":"t1","text":"/spawn Lab~Sensor astra try again"});
+    assert!(waits_far(&json!({"m":"composer.run","p":params})));
+    let r=ask(&mut ws,8,"composer.run",params).await;
+    assert_eq!(r["result"]["thread"],"peer~made","{r:?}");
+    assert_eq!(r["result"]["unsent"],"try again","{r:?}");
+    let calls=remote.0.lock().unwrap();
+    assert_eq!(calls.len(),5);
+    assert_eq!(calls[3],("thread.modes".into(),json!({"thread":"peer~made","runtime":"approval-required"})));
+    assert_eq!(calls[4].0,"turn.start");
+    assert_eq!(calls[0],("thread.create".into(),json!({"project":"peer~p3","provider":"codex","model":"gpt-6.3-astra","preflightSend":true})));
+    assert_eq!((calls[1].0.as_str(),s(&calls[1].1,"thread"),s(&calls[1].1,"text")),("turn.start","peer~made","check this"));
 }

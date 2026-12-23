@@ -214,17 +214,24 @@ pub(crate) const RAIL_TOOL_ROOM: f32 = 116.;
 fn rail_tools_only(groups: &[&str]) -> bool { !groups.is_empty() && groups.iter().all(|g| *g == "tools") }
 /// A badge's colour token: the hub's tone when it is one of the theme's, else dim.
 fn rail_badge_tone(tone: &str) -> &'static str { match tone { "accent" => "accent", "bad" => "bad", "warn" => "warn", "ok" => "ok", _ => "dim" } }
+/// Where a rail badge of `chars` characters starts and its scale at the text size `s`. It sits at the icon's top right corner (the icon is
+/// the row's middle 18 px at every text size, 3 px down): beside it, not over its strokes. The rail's width does not grow with the text, so
+/// the badge stops growing where two digits still end inside the rail, and a longer count moves left over the icon rather than out of the window.
+fn rail_badge_fit(chars: usize, s: f32) -> (f32, f32) {
+    let k = s.min(1.2);
+    let w = chars as f32 * 9. * k * 0.62 + 6. * k + 2.;
+    (45f32.min(crate::screens::viewer::RAIL_W - 4. - w), k)
+}
 /// A rail row's live signal at the icon's top right: a count in a small box, or a dot when the hub sends no text. Tone is never the only
 /// cue: an error's box is filled, a warning's is an outline, a plain count's is tinted, so they differ in greyscale too.
 fn rail_badge(light: bool, text: &str, tone: &str) -> Div {
     let tone = rail_badge_tone(tone);
     let ink = theme::color(light, tone);
-    // at the icon's top right corner (the icon is the row's middle 18 px, 3 px down): beside it, never over its strokes, and a count of
-    // two digits still ends 8 px inside the rail's edge
-    let at = div().absolute().top(px(0.)).left(crate::scale::tpx(45.));
-    if text.is_empty() { return at.size(crate::scale::tpx(6.)).bg(ink); }
-    let at = at.h(crate::scale::tpx(13.)).min_w(crate::scale::tpx(13.)).px(crate::scale::tpx(3.)).flex().items_center().justify_center()
-        .border_1().border_color(ink).text_size(crate::scale::tpx(9.)).line_height(crate::scale::tpx(11.)).font_weight(FontWeight::BOLD);
+    let (left, k) = rail_badge_fit(text.chars().count(), crate::scale::s());
+    let at = div().absolute().top(px(0.)).left(px(left));
+    if text.is_empty() { return at.size(px(6. * k)).bg(ink); }
+    let at = at.h(px(13. * k)).min_w(px(13. * k)).px(px(3. * k)).flex().items_center().justify_center()
+        .border_1().border_color(ink).text_size(px(9. * k)).line_height(px(11. * k)).font_weight(FontWeight::BOLD);
     match tone {
         "bad" => at.bg(ink).text_color(theme::color(light, "bg")),
         "warn" => at.bg(theme::color(light, "panel")).text_color(ink),
@@ -388,7 +395,9 @@ fn run_row(e: &Value) -> bool { e["run"].as_str().is_some_and(|r| !r.is_empty())
         for t in ["info", "", "tool"] { assert!(!super::act_whole(t), "{t}") }
     }
 }
-// Fit all labels to the 72 px rail, less the separator and reserved selection stripe.
+/// The widest a rail label is drawn: the 72 px rail less its separator, the selection stripe and 2 px of air on each side.
+const RAIL_LABEL_W: f32 = 65.;
+// Fit all labels to that width.
 fn rail_label_fit(target: f32, fits: impl Fn(f32) -> bool) -> (f32, bool) {
     const FLOOR: f32 = 9.5;
     let target = target.max(FLOOR);
@@ -418,7 +427,7 @@ impl RailLabels {
             self.fit = rail_label_fit(target, |size| labels.iter().all(|label| {
                 let run = TextRun { len: label.len(), font: font.clone(), color: Hsla::default(),
                     background_color: None, underline: None, strikethrough: None };
-                window.text_system().shape_line(SharedString::from(label.clone()), px(size), &[run], None).width <= px(69.)
+                window.text_system().shape_line(SharedString::from(label.clone()), px(size), &[run], None).width <= px(RAIL_LABEL_W)
             }));
             self.labels = labels.to_vec();
             self.font = family.to_owned();
@@ -462,6 +471,9 @@ pub(crate) fn bubble_frame(wide: bool) -> Div {
     let frame = if wide { bubble_column() } else { div().min_w_0().max_w_full() };
     frame.px_3().py_2().border_1()
 }
+
+/// "In reply to: <first line>" over a person's reply: one line, cut at the bubble's edge.
+pub(crate) fn bubble_quote() -> Div { div().mb_1().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis() }
 
 pub(crate) fn bubble_footer() -> Div { div().min_w_0().flex().flex_wrap().justify_end().items_center() }
 fn message_actions() -> Div { action_row().max_w_full().whitespace_nowrap().gap_2() }
@@ -665,7 +677,8 @@ impl Backplane {
                     .children(crate::screens::badge::machine_mark(light, &t["mark"], false, &id)) // (another machine's thread: its name, dim; none for this machine's)
                     // under its project: the label before its age (both give their place to the hover actions under the pointer)
                     .children((labelled && !inbox).then(|| pill.clone_el()).flatten().map(|p| { let g = pin_group.clone(); div().flex_shrink_0().group_hover(g, |s| s.invisible()).child(p) }))
-                    .children((!inbox).then(|| { let g = pin_group.clone(); let want = if labelled { String::new() } else { string(t, "want") }; // a red row says what it wants where its age goes (0.14 Side.want, r01); the label says it now
+                    // (no room for all three in a narrow sidebar: the title keeps the age's place beside a machine's name)
+                    .children((!inbox && (t["mark"].is_null() || !string(t, "want").is_empty() || !crate::screens::machines::narrow(self.local.sidebar_px, crate::scale::s()))).then(|| { let g = pin_group.clone(); let want = if labelled { String::new() } else { string(t, "want") }; // a red row says what it wants where its age goes (0.14 Side.want, r01); the label says it now
                         if want.is_empty() { div().group_hover(g, |s| s.invisible()).text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(if kids > 0 && !under && string(t, "agents").is_empty() { format!("{kids}") } else { trs(&string(t, "ago")) }) }
                         else { div().group_hover(g, |s| s.invisible()).text_size(crate::scale::tpx(11.)).text_color(c(if want == "failed" { "dim" } else { "bad" })).child(trs(&want)) } }))
                     // (last, so it is drawn over the label and age it lies on)
@@ -716,7 +729,7 @@ impl Backplane {
                 let pills: Vec<crate::screens::md::RefChip> = e["refs"].as_array().into_iter().flatten().filter_map(crate::screens::md::RefChip::of).collect();
                 let (body, has_pills) = crate::screens::timeline::user_text_with_pills_cached(&mut self.screens.parsed, &id, &reg, light, text, &pills, allow_rel);
                 let wide = crate::screens::timeline::bubble_full_width_with_chips(text, &e["attachments"], has_pills);
-                let atts = crate::screens::timeline::attachments(cx, light, &e["attachments"], &id, self.screens.attacher.target.as_ref(), &self.screens.images);
+                let atts = crate::screens::timeline::attachments(cx, light, &e["attachments"], &id, &self.screens.media_copy, self.screens.attacher.target.as_ref(), &self.screens.images);
                 // Local delivery state for un-ACKed optimistic/outbox bubbles ("sending" | "queued" | "failed").
                 // Any `local-echo-*` without a hub stamp also falls back to "sending" so an un-ACKed bubble never looks silently delivered.
                 let local_state = {
@@ -781,18 +794,18 @@ impl Backplane {
                 } else {
                     flex_label().when(unread, |d| d.text_color(c("queued"))).child(crate::i18n::trs(&stamp)).into_any_element()
                 };
-                let stamp_row = bubble_footer().gap_3().text_size(crate::scale::tpx(11.)).text_color(c("faint")).children(restore).children(spoken).child(tools).child(status_el);
+                let stamp_row = bubble_footer().id(SharedString::from(format!("bubble-foot-{}", string(e, "id")))).gap_3().text_size(crate::scale::tpx(11.)).text_color(c("faint")).children(restore).children(spoken).child(tools).child(status_el);
                 let body = div().w_full().min_w_0().when(unread || is_queued, |d| d.opacity(0.75)).child(body);
                 let reply_to = e["replyTo"].is_object().then(|| {
                     let (target, quote) = (string(&e["replyTo"], "id"), string(&e["replyTo"], "quote"));
-                    div().id(SharedString::from(format!("rt-{id}"))).mb_1().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(11.)).text_color(c("dim")).cursor_pointer().hover(|s| s.text_color(c("text")))
+                    bubble_quote().id(SharedString::from(format!("rt-{id}"))).text_size(crate::scale::tpx(11.)).text_color(c("dim")).cursor_pointer().hover(|s| s.text_color(c("text")))
                         .child(tf("gpui.b.in.reply.to", &[("quote", quote.into())])).on_click(cx.listener(move |this, _, _, cx| { this.timeline_goto(&target); cx.notify(); }))
                 });
                 let border_col = if is_failed { c("bad") } else { c("line") };
                 let row = div().id(SharedString::from(format!("e-{id}"))).w_full().py_2().group(group);
                 // A text that may wrap sits in block layout like a reply's (a shrink-to-fit flex bubble measured it at one width and painted it at another);
                 // a message of short lines keeps the snug flex bubble.
-                let bubble = bubble_frame(wide).bg(c("raise")).border_color(border_col).children(reply_to).child(body)
+                let bubble = bubble_frame(wide).id(SharedString::from(format!("bubble-{id}"))).bg(c("raise")).border_color(border_col).children(reply_to).child(body)
                     .children(atts.into_iter().map(|a| div().mt_1().child(a))).child(div().mt_1().child(stamp_row));
                 if wide {
                     row.child(bubble).children(confirm.map(|k| bubble_column().mt_1().child(k))).into_any_element()
@@ -835,6 +848,10 @@ impl Backplane {
                 match self.screens.parsed.row(&id, text, e) {
                     Some(parsed) => { for el in crate::screens::timeline::chat_blocks(cx, &reg, light, &parsed, &id, &self.screens.images, self.screens.attacher.target.as_ref()) { col = col.child(el); } }
                     _ => { col = col.child(crate::screens::timeline::user_text_scoped(&reg, light, text, &[], allow_rel)); }
+                }
+                let files = crate::screens::timeline::reply_files(e);
+                if !files.is_empty() {
+                    col = col.children(crate::screens::timeline::attachments(cx, light, &Value::Array(files), &id, &self.screens.media_copy, self.screens.attacher.target.as_ref(), &self.screens.images));
                 }
                 if let Some(im) = crate::screens::timeline::images(cx, light, &e["images"], &id, self.screens.attacher.target.as_ref(), &self.screens.images) { col = col.child(im); }
                 let del = crate::screens::msgdel::deletable(&self.selected, kind, &id, false, false).then(|| delete_tool(cx, light, &self.screens.delete_ask, crate::screens::msgdel::Target::Message { thread: self.selected.clone(), id: id.clone() }, SharedString::from(format!("msg-{id}"))));
@@ -1238,17 +1255,10 @@ impl Backplane {
             }
             rows.push(row.into_any_element());
         }
-        // the fleet's versions, one quiet line under it while there is something to know (an update rolling, a machine restarting or behind, a refusal);
-        // hidden when all machines are already on the same version (`calm: true` / `fleet.current`).
-        if let Some((line, attention)) = fleet_sidebar_line(&self.data["fleet"]) {
-            rows.push(/* i18n-ok: a ui: id the drivers read */ with_rect(div().id("fleet-bar-row"), || "ui:Fleet versions".to_string())
-                .px_3().py_1().border_b_1().border_color(c("line")).bg(c("panel"))
-                .text_size(crate::scale::tpx(11.)).text_color(if attention { c("warn") } else { c("dim") })
-                .child(div().min_w_0().child(line)).into_any_element());
-        }
         let mut ctl: Vec<CtlEntry> = Vec::new();
         let panes = self.side_panes();
-        let mut stack = div().flex_1().min_h_0().flex().flex_col();
+        // a window too short for every open pane at this text size: the stack scrolls, no pane is drawn over what is under the sidebar's list
+        let mut stack = div().id("side-stack").flex_1().min_h_0().flex().flex_col().overflow_y_scroll();
         // the open pane over the one being drawn: the divider on a header's top edge is between those two
         let mut above: Option<String> = None;
         for (i, p) in panes.iter().enumerate() {
@@ -1263,7 +1273,7 @@ impl Backplane {
             }
             above = Some(p.id.clone());
             // the open panes share the height left by the headers in proportion to their sizes
-            let mut st = StyleRefinement::default().min_h(px(crate::screens::sidetabs::PANE_LEAST.min(40.)));
+            let mut st = StyleRefinement::default().min_h(crate::scale::tpx(crate::screens::sidetabs::PANE_LEAST.min(40.)));
             st.flex_grow = Some(p.size.max(1.));
             st.flex_shrink = Some(1.);
             st.flex_basis = Some(relative(0.).into());
@@ -1336,14 +1346,20 @@ impl Backplane {
         let review_panel = crate::screens::mgmt::review_panel(self, cx);
         let (editor_stream, editor_menu) = self.editor_stream_view(if docked { "" } else { &open }, light, window, cx);
         let el = if docked {
-            crate::screens::tiles::page(self, cx, light, review_panel)
+            crate::screens::tiles::page(self, window, cx, light, review_panel)
         } else {
             let thread = &self.data["thread"];
             let editor = self.kicad_for(thread, cx);
+            let studio = if editor_stream.is_none() && editor.is_none() && !thread["diff"].is_object() { self.studio_view(None,window,cx) } else { None };
+            let fallback = self.screens.studio.fallback;
+            let thread = &self.data["thread"];
             let solidcraft = self.solidcraft_for(thread, cx);
             let solid = self.screens.active_solid().cloned();
+            if studio.is_some() && let Some(page) = &solid {
+                page.update(cx, |page, _| page.put_away());
+            }
             let (pv, split) = self.screens.plots.views();
-            crate::screens::viewer::page(cx, &reg, &mut self.screens.parsed, light, &self.screens.files, &self.screens.images, self.screens.attacher.target.as_ref(), thread, &self.screens.plot, pv, split, solid.as_ref(), self.screens.browser.as_ref().map(|(_, b)| b), editor.as_ref(), solidcraft.as_ref(), editor_stream.as_ref(), editor_menu, update, review_panel, &self.screens.mgmt.checks, &self.screens.tile_menu)
+            crate::screens::viewer::page(cx, &reg, &mut self.screens.parsed, light, &self.screens.files, &self.screens.media_copy, &self.screens.images, self.screens.attacher.target.as_ref(), thread, &self.screens.plot, pv, split, studio, fallback, solid.as_ref(), self.screens.browser.as_ref().map(|(_, b)| b), editor.as_ref(), solidcraft.as_ref(), editor_stream.as_ref(), editor_menu, update, review_panel, &self.screens.mgmt.checks, &self.screens.tile_menu)
         };
         let el = if protected {
             div().size_full().flex().flex_col().child(div().id("streamer-hide-viewer").cursor_pointer()
@@ -1578,6 +1594,8 @@ impl Render for Backplane {
         let pane_up = crate::screens::viewer::is_open(thread) && !crate::screens::projects::page_foreign(&self.data, self.project_page.as_deref(), &self.selected) && !self.screens.detach.out();
         if !self.screens.detach.out() { self.editor_stream_visibility(pane_up && window.is_window_active(), cx); }
         let (win_w, viewer_open) = (f32::from(window.viewport_size().width), pane_up);
+        // a window too narrow for the top bar's words at this text size: Improvements is its icon, Jump gives up its width
+        let compact = win_w < 760. * crate::scale::s();
         if crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, false, viewer_open).0 { self.screens.side_force = false; } // room again: "anyway" is over
         let (side_shown, thread_least, pane_least, share) = crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, self.screens.side_force, viewer_open);
         // the embedded editor at full size: the sidebar folds and the thread gives all its room (screens/viewer.rs pane)
@@ -1663,7 +1681,7 @@ impl Render for Backplane {
         self.screens.popup_shut = self.screens.popup_off.is_some() || skills.is_none();
         let skills = skills.filter(|_| !self.screens.popup_shut);
         // the highlighted row starts at the first for each new set of rows; the composer is told so Up/Down/Tab drive the popup while it shows
-        { let key = self.popup_rows().join("\u{1f}"); if key != self.screens.popup_key { self.screens.popup_key = key; self.screens.popup_ix = 0; self.screens.popup_scroll.scroll_to_item(0); } }
+        { let key = self.popup_rows(cx).join("\u{1f}"); if key != self.screens.popup_key { self.screens.popup_key = key; self.screens.popup_ix = 0; self.screens.popup_scroll.scroll_to_item(0); } }
         let popup_ix = self.screens.popup_ix.min(skills.map_or(0, |s| s.len()).saturating_sub(1));
         // eight rows show; the rest scroll, and the highlighted row is kept in view (glue.rs)
         let mut popup = div().id("popup-list").track_scroll(&self.screens.popup_scroll).max_h(px(8. * 28.)).overflow_y_scroll().flex().flex_col().py_1();
@@ -1672,23 +1690,37 @@ impl Render for Backplane {
             // a source's rows sit under its name (the hub groups them; rows without one draw as before); the name is drawn in its first row's box,
             // so the list keeps one child per row and scroll_to_item(popup_ix) lands on the highlighted row
             let g = skill.get("group").and_then(Value::as_str).unwrap_or("").to_string();
-            let head = (!g.is_empty() && g != group).then(|| div().px_3().pt_1().text_xs().text_color(c("dim")).child(trs(&g)));
+            let head = (!g.is_empty() && g != group).then(|| div().px_3().pt_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(trs(&g)));
             group = g;
             let word = skill.get("word").or_else(|| skill.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-            let label = skill.get("label").and_then(Value::as_str).unwrap_or(&word).to_string();
+            let machine = skill.get("online").and_then(Value::as_bool).filter(|_| word.starts_with('~'));
+            let label = if machine.is_some() { word.clone() } else { skill.get("label").and_then(Value::as_str).unwrap_or(&word).to_string() };
+            let badge = machine.map(|online| {
+                let status = if skill["local"] == true { trs("Local") } else if online { trs("Online") } else { trs("Offline") };
+                div().flex_shrink_0().px_1().text_size(crate::scale::tpx(12.)).border_1().border_color(c("line"))
+                    .text_color(c(if online { "ok" } else { "dim" })).child(status)
+            });
             let desc = ["text", "hint", "desc", "detail", "about"].iter().find_map(|k| skill.get(*k).and_then(Value::as_str)).unwrap_or("").to_string();
             /* i18n-ok: brackets round the hub's note, drawn through trs */ let desc = match skill.get("note").and_then(Value::as_str) { Some(n) if !n.is_empty() => format!("[{}] {desc}", trs(n)), _ => desc };
             ctl.push(CtlEntry { id: format!("skill:{word}"), label: label.clone(), ctl: Ctl::Skill(word.clone()) });
             popup = popup.child(div().flex().flex_col().children(head).child(with_rect(div().id(("skill", index)), || format!("skill:{word}")).flex().gap_3().px_3().py_1().cursor_pointer().when(index == popup_ix, |d| d.bg(c("raise"))).hover(|s| s.bg(c("raise")))
-                .child(icon_label().max_w(relative(0.6)).font_weight(FontWeight::BOLD).child(label)).child(div().flex_1().w_0().overflow_hidden().whitespace_nowrap().text_color(c("dim")).child(desc))
+                .child(icon_label().max_w(relative(0.6)).overflow_hidden().whitespace_nowrap().font_weight(FontWeight::BOLD).child(label)).children(badge).child(div().flex_1().w_0().overflow_hidden().whitespace_nowrap().text_color(c("dim")).child(desc))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.flush_pending_draft();
-                    this.screens.popup_off = None;
-                    let _ = this.tx.try_send(Command::Action("skill".into(), word.clone())); this.await_completion(cx);
-                    this.solidcraft_reclaim_to(window, cx);
+                    this.pick_word(word.clone(),cx);
+                    this.screens.studio.reclaim(window); this.solidcraft_reclaim_to(window, cx);
                     this.input.focus_handle(cx).focus(window); cx.notify();
                 }))));
         }
+        let signature = self.screens.popup_fast.as_ref().filter(|f| f.thread == box_th && f.draft == text && f.caret == caret && !self.screens.popup_shut)
+            .and_then(|f| {
+                let p = &f.position;
+                let hint = p["hint"].as_str().unwrap_or("");
+                if p["showError"] == true { return Some(div().text_size(crate::scale::tpx(12.)).text_color(c("bad")).child(string(p,"error"))) }
+                if hint.is_empty() { return None }
+                let (active,rest) = hint.split_at(hint.find(['>',']']).map_or(hint.len(),|i|i+1));
+                Some(div().flex().gap_1().text_size(crate::scale::tpx(12.)).text_color(c("dim"))
+                    .child(div().text_color(c("accent")).child(active.to_owned())).child(rest.to_owned()))
+            });
         // the draft's reference words as the hub knows them (`draftRefs`: every sigil): the box draws each as a pill in the word's place; a word the
         // popup offers is a reference too (a row just picked is a pill before the hub's next answer)
         { if self.screens.draft_skills.0 != self.selected { self.screens.draft_skills = (self.selected.clone(), vec![]); }
@@ -1838,7 +1870,7 @@ impl Render for Backplane {
             }
             if let Some((text, tone)) = row.badge.filter(|_| !disabled) {
                 let text = text.to_owned();
-                button = button.child(rail_badge(light, &text, tone).when(tools_only, |d| d.top(crate::scale::tpx(2.)).left(crate::scale::tpx(20.))).when(art::rects_on(), |d| d.child(art::probe_rect(format!("rail-badge:{id}:{text}")))));
+                button = button.child(rail_badge(light, &text, tone).when(tools_only, |d| d.top(px(2.)).left(px(20.))).when(art::rects_on(), |d| d.child(art::probe_rect(format!("rail-badge:{id}:{text}")))));
             }
             if disabled {
                 button = button.tooltip(crate::keys::tip_left_of(&crate::i18n::tr(row.why), light, at.clone()));
@@ -2042,7 +2074,7 @@ impl Render for Backplane {
         let floating_editor_notice = if pane_full || crate::screens::settings::is_open(self) {
             editor_notice.take().map(|notice| notice.absolute().bottom(px(96.)).right(px(80.)))
         } else { None };
-        let el = crate::keys::attach(div().size_full().flex().flex_col().bg(c("bg")).capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| { crate::keys::tip_pressed(e.position); crate::screens::kicad_update::person_acted(this); crate::screens::desk::note_interaction(&this.tx); this.solidcraft_reclaim_to(window, cx); })).capture_key_down(cx.listener(|this, _, _, _| { crate::screens::desk::note_interaction(&this.tx); })).on_scroll_wheel(cx.listener(|this, _, _, _| { crate::screens::desk::note_interaction(&this.tx); }))
+        let el = crate::keys::attach(div().size_full().flex().flex_col().bg(c("bg")).capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| { crate::keys::tip_pressed(e.position); crate::screens::kicad_update::person_acted(this); crate::screens::desk::note_interaction(&this.tx); this.screens.studio.reclaim(window); this.solidcraft_reclaim_to(window, cx); })).capture_key_down(cx.listener(|this, _, _, _| { crate::screens::desk::note_interaction(&this.tx); })).on_scroll_wheel(cx.listener(|this, _, _, _| { crate::screens::desk::note_interaction(&this.tx); }))
             // a mouse's Back and Forward buttons, wherever no web page took them (viewers/browser.rs): screens/navhist.rs
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, e: &MouseDownEvent, _, cx| if let MouseButton::Navigate(d) = e.button { this.nav_button(d, cx) }))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, e: &MouseDownEvent, _, cx| if let MouseButton::Navigate(d) = e.button { this.nav_button(d, cx) })),self.picker_keys(),self.screens.ctx.is_some(),cx)
@@ -2078,19 +2110,6 @@ impl Render for Backplane {
                     .child(div().relative().size(px(18.)).child(art::logo(light, 18., "logo"))
                         .child(div().absolute().right(px(-2.)).bottom(px(-1.)).size(px(6.)).bg(if waiting { c("accent") } else if connected { c("ok") } else { c("bad") })))
                     .when(win_w >= 930., |d| d.child(div().font_weight(FontWeight::BOLD).child("Backplane")))
-                    .child(div().id("app-menu").flex().flex_none().items_center().gap_1().h(crate::scale::tpx(24.)).px_2()
-                        .border_1().border_color(c("line")).cursor_pointer().hover(|s| s.bg(c("raise")))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if this.screens.ctx.as_ref().is_some_and(|m| m.items.first().is_some_and(|i| i.action == "local:new-project")) {
-                                this.ctx_close(cx);
-                                return;
-                            }
-                            let target = crate::keys::new_target(&this.data, &this.selected, this.project_page.as_deref());
-                            let items = crate::keys::creation_items(&this.local, !target.is_empty());
-                            this.ctx_open(point((e.position.x - px(32.)).max(px(6.)), crate::scale::tpx(35.)), items, cx);
-                        }))
-                        .child(ic(light, "plus", 13., "accent")).child(crate::i18n::t("project.create.group")).child(ic(light, "chevron-down", 12., "dim")))
                     /* i18n-ok: UI automation identifier */ .when(self.screens.streamer.why.is_none(), |d| d.child(with_rect(div().id("streamer-off"), || "ui:Streamer mode".to_string())
                         .flex().items_center().justify_center().size(px(22.)).cursor_pointer().hover(|h| h.bg(c("raise")))
                         .tooltip(crate::keys::tip("Streamer mode: hide emails, paths and machine names", &crate::keys::hint(&self.local, "streamer"), light))
@@ -2144,11 +2163,13 @@ impl Render for Backplane {
                 .child(div().relative().min_w_0().flex().items_center().gap_3().child(crate::screens::head::measure(cx, self.screens.head.right.clone()))
                     // the crew: Bub and the switcher (screens/crewbar.rs), first in the group so the command bar gives up room before it does
                     .children(top_crew)
-                    /* i18n-ok: ui: ids (tips go through keys::tip, words through trs) */ .child(with_rect(div().id("palette-bar").cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.palette_open(cx))).tooltip(crate::keys::tip("Jump or run a command", &crate::keys::hint(&self.local, "palette"), light)), || "ui:Jump or run a command".to_string()).w(crate::scale::tpx(320.)).min_w(px(120.)).flex_shrink().overflow_hidden().px_2().flex().items_center().gap_2().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("faint")).child(ic(light, "chevron-right", 13., "faint")).child(trs("Jump or run a command"))
+                    /* i18n-ok: ui: ids (tips go through keys::tip, words through trs) */ .child(with_rect(div().id("palette-bar").cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.palette_open(cx))).tooltip(crate::keys::tip("Jump or run a command", &crate::keys::hint(&self.local, "palette"), light)), || "ui:Jump or run a command".to_string()).w(crate::scale::tpx(if compact { 160. } else { 320. })).min_w(px(if compact { 32. } else { 120. })).flex_shrink().overflow_hidden().px_2().flex().items_center().gap_2().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("faint")).child(div().flex_none().child(ic(light, "chevron-right", 13., "faint"))).child(icon_label().child(trs("Jump or run a command")))
                         // held Ctrl: its key at the end of the bar (0.14's "Ctrl K"), in room the bar always has
                         .when(self.screens.held == crate::keys::Held::Threads, |d| d.child(div().flex_1()).child(div().flex().gap(px(2.)).children(crate::keys::caps(&crate::keys::hint(&self.local, "palette")).iter().map(|k| crate::screens::hints::cap(light, k, false))))))
                     .children(crate::screens::focus::top_button(self, cx, light))
-                    .child(with_rect(div().id("improvements-btn"), || "ui:Improvements".to_string()).cursor_pointer().on_click(cx.listener(|this, _, _, cx| crate::screens::improvements::toggle(this, cx))).px_2().flex().items_center().gap_2().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(ic(light, "message-square", 15., "dim")).child(trs("Improvements")))
+                    .child(with_rect(div().id("improvements-btn"), || "ui:Improvements".to_string()).cursor_pointer().on_click(cx.listener(|this, _, _, cx| crate::screens::improvements::toggle(this, cx))).px_2().flex().items_center().gap_2().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("dim")).flex_none().child(ic(light, "message-square", 15., "dim"))
+                        // a window with no room for the word: the icon, its word in the tip
+                        .map(|d| if compact { d.py(px(3.)).tooltip(crate::keys::tip("Improvements", "", light)) } else { d.child(trs("Improvements")) }))
                     .child(with_rect(div().id("gear"), || "ui:Settings".to_string()).cursor_pointer().on_click(cx.listener(|this, _, _, cx| { this.open_settings(cx); })).child(ic(light, "settings", 15., "dim")))))
             .children(if kscreen || sc_full { None } else { crate::screens::strip::view(light, &self.data) })
             .child(div().flex_1().min_h_0().flex()
@@ -2156,16 +2177,13 @@ impl Render for Backplane {
                 // folded: the 44 px strip, its unfold chevron where the fold chevron is (screens/siderow.rs)
                 .when(!side_shown && !kscreen && !sc_full, |d| d.child(div().id("side-strip").w(px(44.)).h_full().flex_shrink_0().overflow_hidden().bg(c("bg")).border_r_1().border_color(c("rule")).flex().flex_col().children(self.side_strip(cx, light))))
                 .child(div().w(px(if side_shown { self.local.sidebar_px as f32 } else { 0. })).overflow_hidden().h_full().flex_shrink_0().relative().child(art::probe("sidebar")).children(crate::perf::mark("sidebar")).bg(c("bg")).when(side_shown, |d| d.border_r_1()).border_color(c("rule")).flex().flex_col()
-                    // the first row: fold, the machine (the hub picker), New chat (a thread in no project; its key is in the tip) and the New project action below;
-                    // under it the search box, the sidebar's whole width
+                    // two rows over the list: fold, which machines it shows (and the hub, screens/machines.rs) and New; then the search box
                     .child({
-                        /* i18n-ok: ctl labels and ui: ids the drivers press */ let lead = with_rect(div().id("fold-sidebar"), || "ui:Fold sidebar".to_string()).cursor_pointer().tooltip(crate::keys::tip("Fold the sidebar", &crate::keys::hint(&self.local, "sidebar"), light)).child(ic(light, "chevron-left", 16., "dim")).on_click(cx.listener(|this, _, _, cx| this.side_flip(cx))).into_any_element();
-                        /* i18n-ok: a ui: id the drivers press; the tip is drawn through tr */ let chat = with_rect(div().id("new-chat"), || "ui:New chat".to_string()).cursor_pointer().tooltip(crate::keys::tip("New chat (no project)", &crate::keys::hint(&self.local, "new-chat"), light)).on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))).child(ic(light, "message-square", 15., "dim")).into_any_element();
-                        crate::screens::hubpick::picker(self, cx, light, &mut ctl, lead, vec![chat]) })
-                    .child(self.create_actions(cx, light))
-                    .child(div().flex().items_center().h(crate::scale::tpx(crate::screens::siderow::FOLD_ROW)).px(px(10.)).child(crate::screens::projects::search_box(cx, light, &self.screens.projects, &self.data, &mut ctl)))
-                    // linked machines: All, this one, each other one (the hub filters the list below)
-                    .children(crate::screens::machines::switch(cx, light, &self.data["machines"], &mut ctl))
+                        /* i18n-ok: a ui: id the drivers press */ let fold = with_rect(div().id("fold-sidebar"), || "ui:Fold sidebar".to_string()).flex_none().cursor_pointer().tooltip(crate::keys::tip("Fold the sidebar", &crate::keys::hint(&self.local, "sidebar"), light)).child(ic(light, "chevron-left", 16., "dim")).on_click(cx.listener(|this, _, _, cx| this.side_flip(cx)));
+                        let machines = crate::screens::machines::switcher(self, cx, light, &mut ctl);
+                        div().flex().items_center().gap(px(4.)).pl(px(8.)).pr(px(10.)).h(crate::scale::tpx(crate::screens::siderow::HOST_ROW)).child(fold).child(machines).child(self.create_button(cx, light, false))
+                    })
+                    .child(div().flex().items_center().px(px(10.)).pb(px(8.)).child(crate::screens::projects::search_box(cx, light, &self.screens.projects, &self.data, &mut ctl)))
                     .child(div().flex_1().min_h_0().child(sidebar_el))
                     // this app beside its hub: a newer build waiting (Restart to update), or the two versions apart (selfupdate.rs)
                     .children(crate::selfupdate::notice(cx, light))
@@ -2221,7 +2239,8 @@ impl Render for Backplane {
                         .when(chrome, |d| d.children(crate::screens::attach::chips(cx, light, &self.screens.attacher, &self.screens.images, thread)))
                         // the messages waiting for the agent (screens/queue.rs)
                         .when(chrome, |d| d.children(crate::screens::queue::strip(cx, light, thread, &self.screens.unsent.rows(thread["id"].as_str().unwrap_or("")))))
-                        .child(div().id("composer-box").relative().child(canvas({ let at = self.screens.box_at.clone(); move |b, _, _| at.set(b) }, |_, _, _, _| {}).absolute().size_full()).border_1().border_color(c(crate::screens::planmode::composer_border(box_thread, composer_focused))).bg(c("view")).px_3().py_2().min_h(px(60.)).cursor(CursorStyle::IBeam).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.solidcraft_reclaim_to(window, cx); this.input.focus_handle(cx).focus(window); })).child(self.input.clone()))
+                        .children(signature)
+                        .child(div().id("composer-box").relative().child(canvas({ let at = self.screens.box_at.clone(); move |b, _, _| at.set(b) }, |_, _, _, _| {}).absolute().size_full()).border_1().border_color(c(crate::screens::planmode::composer_border(box_thread, composer_focused))).bg(c("view")).px_3().py_2().min_h(px(60.)).cursor(CursorStyle::IBeam).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.screens.studio.reclaim(window); this.solidcraft_reclaim_to(window, cx); this.input.focus_handle(cx).focus(window); })).child(self.input.clone()))
                         // another machine's thread: where an agent sent from here runs
                         .children(if self.project_page.is_some() { None } else { crate::screens::badge::runs_text(&thread["mark"]).map(|r| div().id("runs-on").flex().items_center().gap(px(3.)).text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(ic(light, "link", 11., "dim")).child(r)) })
                         // a project's page: what the hub said when it would not do what the page asked (a New thread refused), one line by the box
@@ -2282,13 +2301,13 @@ impl Render for Backplane {
                             .child({ let (lbl, bg) = crate::screens::planmode::send_button(box_thread, crate::screens::voice::flashing(&self.screens.voice));
                                 crate::screens::bar::fit(with_rect(div().id("send"), || "send".to_string())).flex_shrink_0().px_4().py_1().bg(c(bg)).text_color(c("on-accent")).cursor_pointer().child(crate::i18n::trs(&lbl)).on_click(cx.listener(|this, _, window, cx| this.send(&Send, window, cx))) }))))
                     .when(has_swarm && shows_bot_overlay(has_home), |d| d.child(self.screens.parts.el(Backplane::swarm_part, StyleRefinement::default().absolute().inset_0(), cx)))
-                    .children(shows_bot_overlay(has_home).then(|| { let reg = self.screens.reg.clone(); crate::screens::bots::page(cx, light, &self.screens.fields, &self.data["bot"], self.screens.browser.as_ref().map(|(_, b)| b), &reg, &mut self.screens.parsed, &self.screens.images, self.screens.attacher.target.as_ref(), &self.screens.delete_ask.clone()) }).flatten())
+                    .children(shows_bot_overlay(has_home).then(|| { let reg = self.screens.reg.clone(); crate::screens::bots::page(cx, light, &self.screens.fields, &self.data["bot"], self.screens.browser.as_ref().map(|(_, b)| b), &reg, &mut self.screens.parsed, &self.screens.images, &self.screens.attacher, &self.screens.delete_ask.clone()) }).flatten())
                     .children(crate::screens::tools::questions(cx, light, &self.screens.fields, &self.data, side_shown))
                     .children(crate::screens::projects::view(cx, light, &self.screens.projects, &self.data))
                     .children(crate::screens::bots::forms(cx, light, &self.screens.fields, &self.data))
                     .children(crate::screens::swarm::form(cx, light, &self.screens.fields, &self.data))
                     .children((!self.screens.detach.palette_here).then(|| crate::screens::palette::view(cx, light, &self.data, &self.screens.palette, &self.local, &self.selected)).flatten())
-                    .children(crate::screens::images::lightbox(cx, self.screens.lightbox.as_ref(), window.scale_factor()))
+                    .children(crate::screens::images::lightbox(cx, self.screens.lightbox.as_ref(), &self.screens.media_copy, window.scale_factor()))
                 )
                 .children(crate::perf::mark("viewer"))
                 .children(pane_up.then(|| self.screens.parts.el(Backplane::viewer_part, StyleRefinement::default().flex_1().min_h_0(), cx)).and_then(|page| crate::screens::viewer::pane(cx, light, thread, page)))
@@ -2301,11 +2320,11 @@ impl Render for Backplane {
             // the one-time notice that the hub no longer pushes on its own (#1171)
             .children({ let n = self.screens.gp_notice.clone(); crate::screens::tmnotice::gp_strip(cx, n.as_ref(), light) })
             // downloads from the hub (screens/dlbar.rs)
-            .children({ let l = self.screens.downloads.list.clone(); crate::screens::dlbar::strip(cx, &l, light) })
+            .children({ let l = self.screens.downloads.list.clone(); crate::screens::dlbar::strip(cx, &l, light, &self.screens.media_copy) })
             .children(crate::perf::mark("over"))
             // Settings over the whole window: its dialog is sized from the window (settings::fit), so it must not sit in the thread column
             // (its words selectable: `with_sel`)
-            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "settings", || crate::screens::settings::view(cx, light, &self.screens.fields, &self.data["settings"], &self.screens.settings_focus, &self.screens.settings_ui, &self.local, &self.screens.acct, &self.screens.term, crate::screens::settings::fit(f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)),&self.hubs,self.screens.offers.on_home.as_deref())) })
+            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "settings", || crate::screens::settings::view(cx, light, &self.screens.fields, &self.data["settings"], &self.screens.settings_focus, &self.screens.settings_ui, &self.local, &self.screens.acct, &self.screens.term, crate::screens::settings::fit(f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)),&self.hubs,self.screens.offers.on_home.as_deref(),&self.data["fleet"])) })
             .children(crate::screens::thread_context::view(&self.screens.thread_context, cx, light, window.viewport_size()))
             .children(crate::screens::improvements::view(cx, light, &self.screens.imp))
             .children(crate::screens::focus::view(cx, light, &self.screens.focus))
@@ -2326,8 +2345,7 @@ impl Render for Backplane {
             .children(self.screens.ctx.clone().filter(|m|m.probe != "preview" || !self.screens.detach.out()).map(|m| { for it in &m.items { ctl.push(CtlEntry { id: format!("ctx:{}", it.label), label: it.label.clone(), ctl: Ctl::Node(it.action.clone(), it.value.clone()) }); } crate::screens::ctxmenu::render(cx, light, &m) }))
             .children(crate::perf::on().then(|| crate::perf::overlay(light, &crate::keys::hint(&self.local, "perf")))).children(crate::perf::dev_elements(light))
             .children({
-                let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                proposal_open.then(|| crate::screens::proposal_modal::view(cx, light, &thread["asks"], &self.screens.proposal_modal, now_s, &self.screens.proposal_focus)).flatten().map(|el| {
+                proposal_open.then(|| crate::screens::proposal_modal::view(cx, light, &thread["asks"], &self.screens.proposal_modal, &self.screens.proposal_focus)).flatten().map(|el| {
                     div().absolute().inset_0()
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             window.focus(&this.screens.proposal_focus);
@@ -2513,12 +2531,23 @@ fn emit_rail_inventory_if_changed(started: std::time::Instant, data: &Value, can
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_rail_badge_ends_inside_the_rail_at_every_text_size() {
+        for pct in crate::local::text_sizes() {
+            for n in 0..=3 {
+                let (left, k) = super::rail_badge_fit(n, pct as f32 / 100.);
+                let w = if n == 0 { 6. * k } else { (n as f32 * 9. * k * 0.6 + 6. * k + 2.).max(13. * k) }; // the mono font's advance
+                assert!(left + w <= crate::screens::viewer::RAIL_W - 2. && left >= 28., "{n} characters at {pct}%: {left} + {w}");
+                if n < 3 { assert_eq!(left, 45., "beside the icon"); }
+            }
+        }
+    }
+    #[test]
     fn translated_rail_labels_fit_as_a_group_at_both_text_scales() {
         // Fixed test font advances in em, independent of the machine's font installation.
         for (label, advance) in [("Simulation", 0.5_f32), ("Esquemático", 0.55), ("シミュレーション", 1.)] {
             let em = label.chars().count() as f32 * advance;
             for target in [11., 13.75] {
-                let fits = |size| em * size <= 69.;
+                let fits = |size| em * size <= super::RAIL_LABEL_W;
                 let (size, ellipsis) = super::rail_label_fit(target, fits);
                 assert!((9.5..=target).contains(&size));
                 assert_eq!(ellipsis, !fits(9.5));
@@ -2866,17 +2895,18 @@ fn line_values(key: &str) -> Option<Vec<String>> {
     }
     Some(names)
 }
-/// The fleet bar (the hub's `fleet`, present/fleet.rs): one line on which version the person's machines are, and whether it asks for a look
-/// (a refused downgrade). None for one machine (the hub sends none) or a key this build cannot say.
+/// The hub's `fleet` (present/fleet.rs) in one line, for Settings → Machines: which version the person's machines are on, and whether it asks for
+/// a look (a refused downgrade). None for one machine (the hub sends none) or a key this build cannot say.
 pub(crate) fn fleet_line(f: &Value) -> Option<(String, bool)> {
     if !f.is_object() { return None; }
     Some((keyed_text(f)?, f["tone"] == "attention"))
 }
-/// The sidebar fleet bar: hidden when all machines are already on the same version (`calm: true` or `fleet.current`), and shown for any
-/// active rollout, version mismatch, restart, soak, probation, or downgrade refusal.
-pub(crate) fn fleet_sidebar_line(f: &Value) -> Option<(String, bool)> {
-    if !f.is_object() || f["calm"] == true || f["label_key"] == "fleet.current" { return None; }
-    fleet_line(f)
+/// Each machine with its version, as the hub words it ("bot-home · 0.17.3 · update waiting"), and whether it is behind the newest.
+pub(crate) fn fleet_machines(f: &Value) -> Vec<(String, bool)> {
+    f["machines"].as_array().into_iter().flatten().filter_map(|m| {
+        let line = keyed_text(&serde_json::json!({"label_key": m["label_key"], "args": [{"k": "machine", "v": m["name"]}, {"k": "version", "v": m["version"]}]}))?;
+        Some((line, m["state"] == "older"))
+    }).collect()
 }
 /// Whether the hub offers this action on the presence now (`allowed_actions`): the client draws what is offered and decides nothing.
 pub(crate) fn presence_offers(p: &Value, id: &str) -> bool { p["allowed_actions"].as_array().into_iter().flatten().any(|a| a["id"] == id) }
@@ -2982,20 +3012,17 @@ mod home_tests {
     }
     #[test]
     fn fleet_line_says_the_hubs_key_and_nothing_for_one_machine_or_a_line_with_a_hole() {
-        use super::{fleet_line, fleet_sidebar_line};
+        use super::fleet_line;
         assert_eq!(fleet_line(&Value::Null), None, "one machine: the hub sends none, and no bar is drawn");
-        assert_eq!(fleet_sidebar_line(&Value::Null), None);
+        let m = |n: &str, v: &str, s: &str| json!({"name": n, "version": v, "state": s, "label_key": format!("fleet.machine.{s}")});
+        /* i18n-ok: test */ assert_eq!(super::fleet_machines(&json!({"machines": [m("alex-mac", "0.16.3", "older"), m("desk", "0.16.4", "current"), m("win01", "0.16.4", "away")]})),
+            [("alex-mac \u{b7} 0.16.3 \u{b7} update waiting".to_string(), true), ("desk \u{b7} 0.16.4".into(), false), ("win01 \u{b7} 0.16.4 \u{b7} off".into(), false)], "every machine's version is said");
         let calm = json!({"label_key":"fleet.current","tone":"neutral","calm":true,"args":[{"k":"current","v":2},{"k":"total","v":2},{"k":"version","v":"0.16.4"}]});
-        assert_eq!(fleet_sidebar_line(&calm), None, "all machines on the same version: sidebar bar is hidden");
-        let calm_legacy = json!({"label_key":"fleet.current","tone":"neutral","args":[{"k":"current","v":2},{"k":"total","v":2},{"k":"version","v":"0.16.4"}]});
-        assert_eq!(fleet_sidebar_line(&calm_legacy), None, "fleet.current without calm flag from an older hub: sidebar bar is still hidden");
-        let f = json!({"label_key":"fleet.rolling","tone":"neutral","calm":false,"args":[{"k":"current","v":1},{"k":"total","v":2},{"k":"version","v":"0.18.2"},{"k":"next","v":"Laptop"}]});
-        /* i18n-ok: test */ assert_eq!(fleet_sidebar_line(&f), Some(("1 of 2 machines on 0.18.2 \u{b7} Laptop is on an older version".into(), false)));
+        /* i18n-ok: test */ assert_eq!(fleet_line(&calm), Some(("2 of 2 machines on 0.16.4".into(), false)), "Settings says the calm count too");
         let f = json!({"label_key":"fleet.rolling","tone":"neutral","args":[{"k":"current","v":2},{"k":"total","v":3},{"k":"version","v":"0.18.2"},{"k":"next","v":"Laptop"}]});
         /* i18n-ok: test */ assert_eq!(fleet_line(&f), Some(("2 of 3 machines on 0.18.2 \u{b7} Laptop is on an older version".into(), false)));
         let f = json!({"label_key":"fleet.refused.log.too.new.generic","tone":"attention","args":[{"k":"this","v":"0.18.1"}]});
         /* i18n-ok: test */ assert_eq!(fleet_line(&f), Some(("This computer cannot go back to 0.18.1: its data was already upgraded.".into(), true)));
-        /* i18n-ok: test */ assert_eq!(fleet_sidebar_line(&f), Some(("This computer cannot go back to 0.18.1: its data was already upgraded.".into(), true)));
         assert_eq!(fleet_line(&json!({"label_key":"fleet.away.behind","args":[{"k":"machine","v":"Laptop"}]})), None, "a value the line needs is missing: nothing, never a brace on screen");
     }
     #[test]
@@ -3590,8 +3617,11 @@ mod text_bounds {
 
     // Like TextLayout, report the entire line for intrinsic sizes and wrap only at a
     // definite width. Fixed advances keep these tests independent of platform fonts.
-    fn text(name: &str, value: &str) -> TestLayoutNode {
+    fn text(name: &str, value: &str) -> TestLayoutNode { sized_text(name, value, 13.) }
+    /// `text` at a font size: a 7 px advance and an 18 px line at 13 px, in proportion at another.
+    fn sized_text(name: &str, value: &str, font: f32) -> TestLayoutNode {
         let chars = value.chars().count() as f32;
+        let (adv, line) = (7. * font / 13., 18. * font / 13.);
         TestLayoutNode::Leaf {
             tag: Some(name.into()), style: Style::default(),
             measure: Box::new(move |known, available| {
@@ -3599,10 +3629,21 @@ mod text_bounds {
                     AvailableSpace::Definite(w) => Some(w),
                     _ => None,
                 });
-                let columns = width.map_or(chars, |w| (f32::from(w) / 7.).floor().max(1.));
-                size(width.unwrap_or(px(chars * 7.)).min(px(chars * 7.)), px((chars / columns).ceil() * 18.))
+                let columns = width.map_or(chars, |w| (f32::from(w) / adv).floor().max(1.));
+                size(width.unwrap_or(px(chars * adv)).min(px(chars * adv)), px((chars / columns).ceil() * line))
             }),
         }
+    }
+
+    /// One line that ends in an ellipsis, as TextLayout measures it: whole for an intrinsic size, cut at a definite width, one line tall in both.
+    fn cut_text(name: &str, value: &str, font: f32) -> TestLayoutNode {
+        let (whole, line) = (value.chars().count() as f32 * 7. * font / 13., 18. * font / 13.);
+        let mut style = Style::default();
+        style.min_size.width = px(0.).into();
+        TestLayoutNode::Leaf { tag: Some(name.into()), style, measure: Box::new(move |known, available| {
+            let width = known.width.or(match available.width { AvailableSpace::Definite(w) => Some(w), _ => None });
+            size(width.map_or(px(whole), |w| w.min(px(whole))), px(line))
+        }) }
     }
 
     fn check(root: TestLayoutNode, width: f32, parent: &str, children: &[&str], wrapped: &str) {
@@ -3640,6 +3681,58 @@ mod text_bounds {
                 }
             }
         }
+    }
+
+    /// A reply to a message ("In reply to: <first line>") with one short line: the bubble ends right under its footer, whatever the text size and the
+    /// column's width. Its one-line quote is wider than the bubble's 640 px, so the bubble's min-content width and its final width are the same 640 px:
+    /// Taffy's size cache answered the final height with the min-content one, where the footer's Copy, Reply, trash and time each had a row of their own.
+    #[test]
+    fn a_short_reply_hugs_its_content_at_every_text_size_and_width() {
+        let mut bad = Vec::new();
+        for pct in crate::local::text_sizes() {
+            let k = pct as f32 / 100.;
+            for width in [210., 283., 360., 480., 640., 641., 740., 898., 1280., 3840.] {
+                for quote in ["ok", "Here is every change made to the board in this session and how far along each one of them is today:", &"q".repeat(900)] {
+                    for body in ["which of these still waits for a decision?", "ok", "a\nb"] {
+                        let line = |tag: &str, s: &str, n: f32| sized_text(tag, s, n * k);
+                        let actions = node("tools", message_actions(), ["Copy", "Reply", "x"].into_iter()
+                            .map(|l| node(l, div().px_1(), vec![line(&format!("{l}-t"), l, 11.)])).collect());
+                        let footer = node("footer", bubble_footer().gap_3(), vec![
+                            node("restore", flex_label().px_1(), vec![line("restore-t", "Restore to before this", 11.)]), actions,
+                            node("status", flex_label(), vec![line("time", "00:38", 11.)])]);
+                        let label = cut_text("quote-t", quote, 11. * k);
+                        let bubble = node("bubble", bubble_frame(false), vec![
+                            node("quote", bubble_quote(), vec![label]),
+                            node("body", div().w_full().min_w_0(), vec![line("body-t", body, 13.)]),
+                            node("foot", div().mt_1(), vec![footer])]);
+                        let row = node("row", div().w_full().py_2(), vec![node("column", snug_bubble_column(), vec![bubble])]);
+                        let list = node("center", timeline_center_shell(), vec![node("shell", timeline_row_shell(false, true), vec![row])]);
+                        let (_, l) = compute_test_layout(list, size(px(width).into(), AvailableSpace::MinContent), px(16.));
+                        let (b, foot) = (l["bubble"].bounds, l["footer"].bounds);
+                        let last = ["restore", "tools", "status"].iter().map(|n| l[*n].bounds.bottom()).max().unwrap();
+                        let void = b.bottom() - last - px(9.);   // py_2 and the border
+                        if void > px(1.) || foot.bottom() > b.bottom() || b.left() < px(0.) || b.right() > px(width) {
+                            bad.push(format!("{pct}% at {width} px, quote of {}: {void:?} empty under the footer, bubble {b:?}", quote.len()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of the cases, first:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+    }
+
+    /// The other half of the size cache's patch: a paragraph wider than its column's cap was given its one-line height, measured at its natural
+    /// width, and ran out under the row.
+    #[test]
+    fn a_paragraph_in_a_capped_column_is_as_tall_as_its_lines() {
+        for wrap in [false, true] { for n in [20, 60, 200] {
+            let row = if wrap { div().w_full().flex().flex_wrap() } else { div().w_full().flex() };
+            let column = node("column", div().flex().flex_col().items_end().max_w(px(200.)), vec![text("words", &"w".repeat(n))]);
+            let (_, l) = compute_test_layout(node("row", row.items_center(), vec![column]), size(px(640.).into(), AvailableSpace::MinContent), px(16.));
+            let lines = (n as f32 / (200f32 / 7.).floor()).ceil();
+            assert_eq!(l["words"].bounds.size.height, px(lines * 18.), "{n} letters, wrap {wrap}");
+            assert!(l["row"].bounds.size.height >= px(lines * 18.), "{n} letters, wrap {wrap}: the row is {:?}", l["row"].bounds.size.height);
+        } }
     }
 
     #[test]

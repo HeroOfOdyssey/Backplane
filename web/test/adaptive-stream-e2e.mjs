@@ -50,7 +50,16 @@ try {
       onFrame: () => () => {},
       async rpc(method, args) {
         window.calls.push({ method, ...args });
-        if (method === "viewer.files") return { root: "/example", pcb: "/example/board.kicad_pcb" };
+        if (method === "viewer.files") return { root: "/example", pcb: "/example/board.kicad_pcb", sexcrandr: true };
+        if (method === "mech.list") return { parts: ["bracket.step"], primary: "bracket.step" };
+        if (method === "sexcrandr.pane") {
+          if (args.action === "status") return { phase: window.noRenderer ? "unavailable" : "ready", shots: ["hero"] };
+          if (args.action === "start") return new Promise(resolve => {
+            window.finishStart = () => resolve({ job: "late", phase: "prepare" });
+          });
+          if (args.action === "poll") return { phase: "unavailable" };
+          return { phase: "cancelled" };
+        }
         if (method === "editor.stream.video") throw new Error("video route unavailable for fixture");
         if (method === "editor.stream.caps") return { available: true };
         if (method === "editor.stream.start") return { session: "fixture" };
@@ -80,8 +89,30 @@ try {
   await page.waitForFunction(() => window.calls.some(c => c.method === "editor.stream.frame" && c.session === "fixture"));
   await page.evaluate(() => window.viewer.close());
   await page.waitForFunction(() => window.calls.some(c => c.method === "editor.stream.stop" && c.session === "fixture"));
+  // A late Studio reply must not tear down a deliberately selected stream.
+  await page.evaluate(() => window.viewer.open("3d", "fixture"));
+  await page.waitForFunction(() => !!window.finishStart);
+  const toggle = page.getByRole("button", { name: "KiCad ▾" });
+  await toggle.click();
+  await page.evaluate(() => window.finishStart());
+  await page.waitForFunction(() => window.calls.some(c => c.action === "cancel" && c.job === "late"), null, { timeout: 3000 });
+  assert(await page.locator(".bp-editor-stream").isVisible());
+  await page.evaluate(() => { window.noRenderer = true; window.calls.length = 0; });
+  await toggle.click();
+  await page.waitForFunction(() => window.calls.some(c => c.method === "viewer.watch" && c.kind === "3d"));
+  assert(await page.evaluate(() => window.calls.some(c => c.method === "sexcrandr.pane" && c.action === "status")));
+  // An available PCB renderer must not claim an unrelated STEP model.
+  await page.evaluate(() => {
+    window.noRenderer = false;
+    window.calls.length = 0;
+    window.viewer.open("mech", "fixture", { path: "bracket.step" });
+  });
+  await page.waitForFunction(() => window.calls.some(c =>
+    c.method === "viewer.watch" && c.kind === "3d" && c.path === "bracket.step"));
+  assert(!await page.evaluate(() => window.calls.some(c => c.method === "sexcrandr.pane")));
+  await page.evaluate(() => window.viewer.close());
   assert.deepEqual(errors, []);
-  console.log("PASS stream options, video offer and JPEG fallback, hidden pause, editor session lifecycle");
+  console.log("PASS stream options, video offer and JPEG fallback, hidden pause, editor lifecycle, Studio precedence, mesh fallback and STEP selection");
 } finally {
   await browser.close();
 }

@@ -184,6 +184,7 @@ dependencies = [
  "bp-kicad-core",
  "bp-md",
  "bp-media",
+ "bp-placement",
  "bp-plat",
  "bp-prof",
  "cc",
@@ -312,6 +313,16 @@ dependencies = [
  "openh264",
  "serde_json",
  "str0m",
+]
+
+[[package]]
+name = "bp-placement"
+version = "0.1.0"
+dependencies = [
+ "bp-kicad-core",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

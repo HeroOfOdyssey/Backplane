@@ -94,8 +94,12 @@ impl LinuxClient for HeadlessClient {
     fn open_window(
         &self,
         _handle: AnyWindowHandle,
-        _params: WindowParams,
+        params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        // Backplane: layout tests (headless/window.rs)
+        if super::window::enabled() {
+            return Ok(Box::new(super::window::HeadlessWindow::new(params)));
+        }
         anyhow::bail!("neither DISPLAY nor WAYLAND_DISPLAY is set. You can run in headless mode");
     }
 
@@ -111,7 +115,7 @@ impl LinuxClient for HeadlessClient {
 
     fn write_to_primary(&self, _item: crate::ClipboardItem) {}
 
-    fn write_to_clipboard(&self, _item: crate::ClipboardItem) {}
+    fn write_to_clipboard(&self, _item: crate::ClipboardItem) -> bool { false }
 
     fn read_from_primary(&self) -> Option<crate::ClipboardItem> {
         None

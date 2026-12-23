@@ -39,7 +39,8 @@ pub const POST: &str = "bots.swarm_post";
 pub const STATE: &str = "bots.swarm_state";
 pub const ACT: &str = "bots.swarm_act";
 pub const TELL: &str = "bots.swarm_tell";
-pub const METHODS: [&str; 6] = [JOIN, SYNC, POST, STATE, ACT, TELL];
+const IMAGE: &str = "bots.swarm_image";
+pub const METHODS: [&str; 7] = [IMAGE, JOIN, SYNC, POST, STATE, ACT, TELL];
 
 /// In a forwarded `add`: the member is to run on the machine that asks.
 pub const CALLER: &str = "=caller";
@@ -111,6 +112,17 @@ pub fn digest(ids: impl Iterator<Item = impl AsRef<str>>) -> (u64, u64) {
 pub fn backoff(fails: u32) -> u64 { (1u64 << fails.clamp(1, 5)).min(30) }
 /// The id a forwarded post is logged under on the home: the same for every try of one `msg` from one machine.
 pub fn post_id(link: &str, msg: &str) -> String { format!("p{link}.{msg}") }
+
+fn synthesis(post: &Value) -> Option<(&str, &str)> {
+    post["tags"].as_array()?.iter().any(|tag| tag == "synthesis")
+        .then(|| (gs(post, "from"), gs(post, "text")))
+}
+
+fn end_synthesis<'a>(payload: &'a Value, fresh: &'a [Value]) -> Option<(&'a str, &'a str)> {
+    let summary = &payload["synthesis"];
+    fresh.iter().rev().find_map(synthesis)
+        .or_else(|| Some((summary["from"].as_str()?, summary["text"].as_str()?)))
+}
 /// `name@machine`, the way a member elsewhere is written everywhere (a member here is its bare name).
 /// A line the home wrote about the members (a join, a guard's pause, a lapse), as a copy reads it: the home names its own members bare and
 /// this machine's `name@<this machine>`; here it is the other way round. `mine`: the members that run here; `theirs`: the home's own; `me`: this
@@ -260,6 +272,35 @@ impl Bots {
     }
     /// One request to a linked machine: its answer when it took it (200), Err(true) when it could not be reached (try again), Err(false) when it refused.
     async fn x_send(&self, link: &str, m: &str, p: Value) -> Result<Value, (bool, String)> {
+        // Bytes precede the post, including on an outbox retry. Keep both the
+        // event and the durable queue small and never forward a local path.
+        if m == POST || m == SYNC {
+            let posts = p["posts"].as_array().into_iter().flatten().chain(p.get("args"));
+            for post in posts {
+                self.send_room_images(link, gs(&p,"room"), &post["attachments"]).await?;
+            }
+        }
+        self.x_request(link,m,p).await
+    }
+    pub(crate) async fn send_room_images(&self, link: &str, room: &str, list: &Value) -> Result<(), (bool,String)> {
+        use crate::files::room_images;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut sent = HashSet::new();
+        for a in list.as_array().into_iter().flatten() {
+            let id = gs(a,"id");
+            if !sent.insert(id) { continue }
+            let (home, r, i) = (self.hub.cfg.home.clone(),room.to_owned(),id.to_owned());
+            let bytes = tokio::task::spawn_blocking(move || room_images::read(&home,&r,&i)).await
+                .map_err(|e| (true,e.to_string()))?.map_err(|e| (false,e.to_string()))?;
+            for (n, part) in bytes.chunks(room_images::CHUNK).enumerate() {
+                let offset = n * room_images::CHUNK;
+                self.x_request(link, IMAGE, json!({"room":far::local(room),"mirror":far::is(room),"id":id,"offset":offset,
+                    "last":offset + part.len() == bytes.len(),"data":STANDARD.encode(part)})).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn x_request(&self, link: &str, m: &str, p: Value) -> Result<Value, (bool, String)> {
         let r = self.far_send(link, m, p).await; let now = now_s();
         match r {
             Some((200, t)) => { self.x_heard(link, now); Ok(serde_json::from_str(&t).unwrap_or(Value::Null)) }
@@ -398,6 +439,15 @@ impl Bots {
         }
         let mut p = json!({"room":room,"mid":self.my_mid(),"name":r.name,"goal":r.goal,"state":r.state,"reason":r.reason,"budget":r.budget,"used":used,"members":members,"claims":claims,"need":need,
             "probe":have.is_none(),"after":after,"posts":posts,"n":ids.n,"digest":format!("{:016x}", ids.digest),"t":now,"you":self.x_machine(link)});
+        // A reconnect probe carries room state ahead of the posts. The replica
+        // sends its one completion notice on that transition, even if the
+        // synthesis was already delivered or is still in a later batch.
+        if r.state == "done" && !posts.iter().any(|post| synthesis(post).is_some()) {
+            let recent = self.read_room_events(&lines, 2, "");
+            if let Some((by, text)) = recent.iter().rev().find_map(|(_, post)| synthesis(post)) {
+                p["synthesis"] = json!({"from":by,"text":text});
+            }
+        }
         if with_ids && !more { let skip = ids.all.len().saturating_sub(IDS_MAX); p["ids"] = json!(ids.all[skip..]); p["ids_all"] = json!(skip == 0) }
         Some((p, false, more, (ids.n, ids.digest)))
     }
@@ -443,6 +493,7 @@ impl Bots {
         if p["person"] == true {
             { let w = self.world_read().await; let ok = w.room(room).map_or(false, |r| r.swarm() && home_of(&w, room).is_none() && links_of(r).iter().any(|l| l == link)); if !ok { return (200, json!({"ok":false,"gone":true,"error":"no swarm of this machine has a member there"}).to_string()) } }
             a["msg"] = json!(mid);
+            a["machineTargets"] = crate::session::composer::mention::received_targets(&p["args"]);
             return match self.post_person(&a).await { Ok(()) => (200, json!({"ok":true,"body":{"ok":true,"room":room,"post":mid}}).to_string()), Err(e) => (200, json!({"ok":false,"error":e}).to_string()) }
         }
         let th = far::id(link, gs(p, "thread")); let member = format!("{THREAD}{th}");
@@ -615,6 +666,16 @@ impl Bots {
         { let w = self.world_read().await; let known = w.rooms.get(&room).map_or(false, |r| !r.deleted);
             if !known || home_of(&w, &room).as_deref() != Some(link) { return if known { (409, "that room is not a copy of yours".into()) } else { (200, json!({"ok":true,"gone":true}).to_string()) } } }
         if p["gone"] == true { self.x_replica_drop(&room, "you were removed, or it was deleted").await; return (200, json!({"ok":true,"gone":true}).to_string()) }
+        for post in p["posts"].as_array().into_iter().flatten().filter(|e| e["attachments"].is_array()) {
+            let (home, r, post) = (self.hub.cfg.home.clone(), room.clone(), post.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                use crate::files::room_images;
+                let meta = room_images::prepare(&home,&r,&post["attachments"])?;
+                if post["attachments"] != Value::Array(meta) { return Err("Invalid image metadata") }
+                room_images::snapshot(&home,&r,gs(&post,"id"),&post["attachments"])
+            }).await;
+            if !matches!(result, Ok(Ok(()))) { return (400,"Invalid swarm image".into()) }
+        }
         let tin = |t: &str| thread_in(t, link, |m| self.link_of_mid(m));
         let _tx = self.tx_lock().await;
         let plan = {
@@ -694,7 +755,7 @@ impl Bots {
         if live && !next.ended() { self.give_later(&room, &threads, &urgent, now).await }
         for (th, post, files) in granted { let _ = self.inbox_ride(&th, &format!("room:{room}:granted:{post}"), &format!("[#{}] Your claim {post} is yours now: {files}. Edit away, and post done (reply: {post}) when it is finished.", next.name)).await; }
         for th in removed { let _ = self.inbox_note(&th, &format!("room:{room}:removed"), &format!("[#{}] You were removed from the swarm: nothing more is needed from you there.", next.name)).await; }
-        if ended_now { let syn = fresh.iter().rev().find(|e| e["tags"].as_array().map_or(false, |t| t.iter().any(|x| x == "synthesis"))).map(|e| (gs(e, "from").to_string(), gs(e, "text").to_string()));
+        if ended_now { let syn = end_synthesis(p, &fresh);
             let note = match (&next.state[..], syn) { ("done", Some((by, text))) => format!("[#{}] The swarm is done: {by} posted the synthesis. Nothing more is needed from you here.\n\n{text}", next.name),
                 ("done", None) => format!("[#{}] The swarm is done. Nothing more is needed from you here.", next.name),
                 _ => format!("[#{}] The swarm was stopped. Nothing more is needed from you here; let go of anything you claimed.", next.name) };
@@ -719,7 +780,12 @@ impl Bots {
     pub(super) async fn x_post_send(self: &Arc<Self>, thread: &str, room: &str, link: &str, a: &Value) -> (bool, Value) {
         let now = now_s(); let msg = self.id("x", now);
         let mut args = json!({"text":gs(a, "text")}); for k in ["tags", "reply", "files"] { if let Some(v) = a.get(k) { args[k] = v.clone() } }
-        if gs(a, "text").trim().is_empty() { return (false, json!({"error":"a post needs text"})) }
+        if thread.is_empty() && a["attachments"].as_array().is_some_and(|a| !a.is_empty()) { args["attachments"] = a["attachments"].clone() }
+        else if gs(a, "text").trim().is_empty() { return (false, json!({"error":"a post needs text"})) }
+        if thread.is_empty() {
+            args["machineTargets"] = a["machineTargets"].clone();
+            crate::session::composer::mention::bind_forward(&mut args, a["machineTargets"].is_object());
+        }
         let (empty, n, name, ended) = { let w = self.world_read().await; let o = outbox(&w, room); (o.is_empty(), o.len() as u64, w.room(room).map(|r| r.name.clone()).unwrap_or_default(), w.room(room).map_or(true, |r| r.ended())) };
         if ended { return (false, json!({"error":format!("the swarm #{name} is over: its members are not woken any more")})) }
         let p = json!({"room":room,"thread":thread,"person":thread.is_empty(),"msg":msg,"args":args});
@@ -730,6 +796,11 @@ impl Bots {
         } }
         // the home is away (or older posts wait): this one waits behind them, durably
         if n >= 200 { return (false, json!({"error":format!("{} has been away too long: 200 posts already wait for it. Stop posting until it is back.", self.x_machine(link))})) }
+        if args["attachments"].is_array() {
+            let (home, room, msg, list) = (self.hub.cfg.home.clone(), room.to_owned(), msg.clone(), args["attachments"].clone());
+            let saved = tokio::task::spawn_blocking(move || crate::files::room_images::snapshot(&home, &room, &msg, &list)).await;
+            if !matches!(saved, Ok(Ok(()))) { return (false, json!({"error":"Room image unavailable"})) }
+        }
         let rec = json!({"thread":thread,"person":thread.is_empty(),"args":args,"at":now,"n":n});
         if let Err(e) = self.hub.commit(&set(&format!("{}{msg}", out_prefix(room)), &rec.to_string(), now)).await { return (false, json!({"error":format!("{e:#}")})) }
         self.x_drain_kick(room);
@@ -806,6 +877,28 @@ impl Bots {
     pub(super) async fn x_received(self: &Arc<Self>, link: &str, m: &str, p: &Value) -> (u16, String) {
         self.x_heard(link, now_s());
         match m {
+            IMAGE => {
+                let room = gs(p,"room").to_owned();
+                let allowed = {
+                    let w = self.world_read().await;
+                    w.room(&room).is_some_and(|r| {
+                        // An owner posting from the synced room list is not a member.
+                        // The signed route already requires one of the owner's machines.
+                        if p["mirror"] == true { return !room.starts_with("dm:") && !far::is(&room) }
+                        if !r.swarm() { return self.remote_link(&r.members).iter().any(|l| l == link) }
+                        match home_of(&w,&room) {
+                            Some(home) => home == link,
+                            None => links_of(r).iter().any(|l| l==link),
+                        }
+                    })
+                };
+                if !allowed { return (403,"Not a linked swarm".into()) }
+                let (home, p) = (self.hub.cfg.home.clone(), p.clone());
+                match tokio::task::spawn_blocking(move || crate::files::room_images::receive(&home,&room,&p)).await {
+                    Ok(Ok(())) => (200,json!({"ok":true}).to_string()),
+                    _ => (400,"Invalid swarm image".into())
+                }
+            }
             JOIN => self.x_join_recv(link, p).await,
             SYNC => self.x_sync_recv(link, p).await,
             POST => self.x_post_recv(link, p).await,
@@ -902,6 +995,13 @@ impl crate::api::Observer for XOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn done_probe_and_post_batch_give_the_same_completion_notice() {
+        let post = json!({"from":"critic","text":"final result","tags":["synthesis"]});
+        let probe = json!({"probe":true,"synthesis":{"from":"critic","text":"final result"}});
+        assert_eq!(end_synthesis(&probe, &[]), Some(("critic", "final result")));
+        assert_eq!(end_synthesis(&json!({}), &[post]), Some(("critic", "final result")));
+        assert_eq!(end_synthesis(&json!({}), &[]), None);
+    }
     #[test] fn a_line_the_home_wrote_about_members_is_read_from_the_copys_side() {
         let (mine, theirs) = (vec!["critic".to_string(), "scribe".to_string(), "minutes".to_string()], vec!["builder".to_string(), "layout".to_string()]);
         let r = |t: &str| relabel(t, "Desk", "Bench", &mine, &theirs);

@@ -18,6 +18,7 @@ pub struct Item { pub label: String, pub place: String, pub kind: &'static str, 
 pub fn shortcut(it: &Item, current: &str, l: &crate::local::Local) -> String {
     let id = match &it.what {
         Do::Rail(id, key) => return crate::ui::rail_hint(l, id, key),
+        Do::Action(a, _) if a=="studio-open" || a=="studio-png" => a.as_str(),
         Do::Action(a, v) => crate::keys::id_for(a, v, current),
         Do::AddProject => "new-project", Do::Sidebar => "sidebar", Do::Models => "models", Do::Prev => "prev", Do::Next => "next", Do::Back => "back", Do::Forward => "forward", Do::Uber => "uber", Do::FindAll => "search", Do::Viewer(a) if a == "dock" || a == "popout" => "viewer-window", _ => "",
     };
@@ -250,6 +251,17 @@ pub fn listed(data: &Value, p: &Palette) -> Vec<Item> {
     if p.find_all { let mut v = hits; if answered { v.extend(p.titles.iter().take(6).cloned()); } return v }
     // the sidebar's rows, then the hub's title hits for threads it does not hold (settled, older pages)
     let mut all = items(data, p.can_embed);
+    if data["thread"].is_object() {
+        let title = crate::viewers::studio::BRAND;
+        let render = format!("{title} · {} PNG", crate::i18n::t("native.image.render")); // i18n-ok: file format
+        for (label,id) in [(crate::i18n::t("sexcrandr.open"),"studio-open"), (render,"studio-png")] {
+            all.push(Item {label,place:trs("viewer"),kind:"action",what:Do::Action(id.into(),String::new()),row:Value::Null});
+        }
+        if matches!(data["thread"]["viewer"]["open"].as_str(),Some("3d"|"split")) {
+            let (act,label)=if p.viewer_out {("dock",trs("Dock back"))} else {("popout",trs("Pop out"))};
+            all.push(Item {label:format!("{} · {}", title, label),place:trs("viewer"),kind:"action",what:Do::Viewer(act.into()),row:Value::Null});
+        }
+    }
     if p.solidcraft_open {
         if !p.solidcraft_popped {
             let label = if p.solidcraft_full { trs("SolidCraft: Exit full screen") } else { trs("SolidCraft: Full screen") };
@@ -320,7 +332,7 @@ impl Backplane {
         self.kicad_lend(cx);
         self.solidcraft_lend(cx);
         if self.screens.palette.input.is_none() {
-            let input = cx.new(|cx| Composer::with_context(cx, "PickInput"));
+            let input = cx.new(|cx| Composer::one_row(cx, "PickInput"));
             /* i18n-ok: hints, drawn through trs by the composer */ input.update(cx, |i, _| { i.set_placeholder("Jump to a thread or run a command"); });
             cx.observe(&input, |this, input, cx| { let q = input.read(cx).content.to_string(); if q != this.screens.palette.q { this.screens.palette.q = q; this.screens.palette.ix = 0; this.palette_search(cx); } cx.notify(); }).detach();
             cx.subscribe(&input, |this, _, ev: &ComposerEvent, cx| match ev {
@@ -397,6 +409,7 @@ impl Backplane {
                 "settings" => self.go("link-open", "backplane://settings/cad".into(), cx),
                 _ => {}
             },
+            Do::Action(a, _) if a=="studio-open" || a=="studio-png" => self.studio_action(if a=="studio-open" {"open"} else {"png"},cx),
             Do::Action(a, v) => {
                 if super::tools::makes_thread(&a) { self.arm_new(); }
                 // a project from the jump list: its page opens here too (the hub fills its lists)

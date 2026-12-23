@@ -184,7 +184,7 @@ pub fn canvas_bg(light: bool, frame_key: &str) -> Rgba {
 
 /// Resolve the rendered color for a chunk in `frame_key` under `light` polarity.
 ///
-/// - Custom tint chunks (`own == true`) and diff markers (layers 26..=28 on diff frames) keep
+/// - File colors and custom tints (`own == true`) and diff markers (layers 26..=28 on diff frames) keep
 ///   their chunk-specific color.
 /// - Profiles replace PCB RGB values only. Visibility, dimming and layer opacity stay intact.
 pub fn chunk_color(

@@ -24,6 +24,8 @@ pub fn linux_clipboard_bytes_for<'a>(offers: &'a [(&'static str, Vec<u8>)], mime
 
 /// Pure X11 RandR monitor-matching and scale-factor resolution helpers (Backplane patch, PATCH.md).
 /// Re-exported so the client can unit-test them deterministically without an X server.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub use linux::enable_headless_windows;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
 pub use linux::scale::{
     X11EnvScale, X11Monitor, X11Rect, X11ScalePolicy, fallback_x11_randr_scale, match_x11_monitor,
@@ -296,6 +298,10 @@ pub(crate) trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
     fn write_to_clipboard(&self, item: ClipboardItem);
+    fn try_write_image(&self, image: &Image) -> bool {
+        self.write_to_clipboard(ClipboardItem::new_image(image));
+        true
+    }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
@@ -1546,9 +1552,11 @@ pub struct ClipboardItem {
     entries: Vec<ClipboardEntry>,
 }
 
-/// Either a ClipboardString or a ClipboardImage
+/// Text, bitmap, or a file reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardEntry {
+    /// A readable absolute file path, offered as a file, never as plain text.
+    File(PathBuf),
     /// A string entry
     String(ClipboardString),
     /// An image entry

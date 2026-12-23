@@ -501,7 +501,7 @@ impl Backplane {
             Goal::Changed(epoch) => self.ui_epoch != *epoch,
             Goal::Reconnected => self.reconnected,
             Goal::Home => self.data["projectHome"].is_object() || self.project_page.is_some(),
-            Goal::Popup => !self.popup_rows().is_empty(), // the hub's rows (fast composer.popup or thread.skills), nothing local
+            Goal::Popup => !self.popup_rows(cx).is_empty(), // the hub's rows (fast composer.popup or thread.skills), nothing local
             Goal::Typed(text) => self.input.read(cx).content.as_ref() == text,
             Goal::Sent(before) => self.user_entries() > *before,
             Goal::Sleep => false,
@@ -869,7 +869,10 @@ impl Backplane {
                 self.m("viewer_window", json!({"step": a})); cx.notify(); self.begin(format!("viewer_window:{a}"), Goal::Frame, cx);
             }
             /* i18n-ok: scripted e2e input and its metrics, not drawn */ Step::Escape => { self.win_op = Some("escape"); cx.notify(); self.begin("escape".into(), Goal::Frame, cx); }
-            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Step::Audit(name) => { let frame: Value = serde_json::from_str(&gpui::audit::take()).unwrap_or(Value::Null); self.m("audit", json!({"name": name, "text_pct": self.local.text_pct, "frame": frame})); self.pump(cx); }
+            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Step::Audit(name) => { let frame: Value = serde_json::from_str(&gpui::audit::take()).unwrap_or(Value::Null); let mut m = json!({"name": name, "text_pct": self.local.text_pct, "frame": frame});
+                // BACKPLANE_GPUI_PICTURES=1: with the hub's picture the screen drew (matrix.py --pictures: the merge gate's fixture, screens/size_matrix.rs)
+                if std::env::var_os("BACKPLANE_GPUI_PICTURES").is_some() { m["data"] = self.data.clone(); }
+                self.m("audit", m); self.pump(cx); }
             Step::Mark(name) => { self.m("mark", json!({"name": name})); self.pump(cx); }
             Step::Shot { name, settle, timeout_ms } => {
                 let dir = std::env::var_os("BACKPLANE_GPUI_SHOT_DIR").map(std::path::PathBuf::from).filter(|p| !p.as_os_str().is_empty());
@@ -1201,7 +1204,7 @@ impl Backplane {
             /* i18n-ok: scripted e2e input and its metrics */ Ctl::Fold(v) => { self.fold_click(v.clone()); "view.action fold".into() }
             /* i18n-ok: scripted e2e input and its metrics */ Ctl::Sub(k) => { if k.is_empty() { self.sub_back(cx); "sub back".into() } else { self.sub_open(k.clone(), cx); "sub open".into() } }
             Ctl::Send => { self.do_send(cx); self.ui_epoch += 1; "send".into() }
-            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::Skill(w) => { let _ = self.tx.try_send(Command::Action("skill".into(), w.clone())); self.await_completion(cx); self.ui_epoch += 1; "view.action skill".into() }
+            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::Skill(w) => { self.pick_word(w.clone(),cx); self.ui_epoch += 1; "view.action skill".into() }
             /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::Page(v) => { let _ = self.tx.try_send(Command::Page(v.clone())); "view.action native-sidebar-page".into() }
             /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::SettingsPage(p) => { crate::screens::settings::open_nav(self, p, cx); self.ui_epoch += 1; cx.notify(); format!("settings page {p}") }
             /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::SettingsHit(p, n) => { let f = crate::screens::settings::results(self).into_iter().filter(|(q, _, _)| q == p).nth(*n); if let Some((_, _, f)) = f { crate::screens::settings::open_hit(self, p, &f, cx); } self.ui_epoch += 1; cx.notify(); format!("settings hit {p} {n}") }

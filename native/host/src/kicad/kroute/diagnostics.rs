@@ -8,7 +8,7 @@ pub(super) fn obstacle(b: &Board, i: usize, layer: usize) -> Value {
         Kind::Pad => "pad",
         Kind::Via => "via",
         Kind::Track => "track",
-        Kind::Hole => "hole",
+        Kind::Hole | Kind::LaserHole => "hole",
         Kind::Edge => "edge",
         Kind::KeepVias | Kind::KeepTracks => "keepout",
     };
@@ -109,7 +109,7 @@ pub(super) fn failure(
                         continue;
                     }
                     let p = gr.at(c);
-                    let deficit = need - it.shape.dist(p);
+                    let deficit = need - it.shape.dist_on(p, 1 << l);
                     let d = estimate(p);
                     if deficit > -0.75 * gr.g && d < best {
                         best = d;

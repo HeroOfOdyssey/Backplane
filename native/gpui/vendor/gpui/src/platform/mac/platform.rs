@@ -1063,6 +1063,10 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn try_write_image(&self, image: &Image) -> bool {
+        unsafe { self.write_image_to_clipboard(image) }
+    }
+
     fn write_to_clipboard(&self, item: ClipboardItem) {
         use crate::ClipboardEntry;
 
@@ -1071,6 +1075,15 @@ impl Platform for MacPlatform {
             if item.entries.len() <= 1 {
                 match item.entries.first() {
                     Some(entry) => match entry {
+                        ClipboardEntry::File(path) => {
+                            if let Some(path) = path.to_str() {
+                                let url = NSURL::fileURLWithPath_(nil, ns_string(path));
+                                let urls: id = msg_send![class!(NSArray), arrayWithObject: url];
+                                let state = self.0.lock();
+                                state.pasteboard.clearContents();
+                                let _: BOOL = msg_send![state.pasteboard, writeObjects: urls];
+                            }
+                        }
                         ClipboardEntry::String(string) => {
                             self.write_plaintext_to_clipboard(string);
                         }
@@ -1347,7 +1360,7 @@ impl MacPlatform {
         }
     }
 
-    unsafe fn write_image_to_clipboard(&self, image: &Image) {
+    unsafe fn write_image_to_clipboard(&self, image: &Image) -> bool {
         unsafe {
             let state = self.0.lock();
             state.pasteboard.clearContents();
@@ -1360,7 +1373,7 @@ impl MacPlatform {
 
             state
                 .pasteboard
-                .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut());
+                .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut()) == YES
         }
     }
 }

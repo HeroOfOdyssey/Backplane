@@ -413,7 +413,7 @@ struct DataThreadsView: View {
             DataNoProviderBanner(client: client)
             if showBanner && !client.hasCachedSidebar { DataConnectionBanner(client: client) }
             // the tabs keep the list's whole height: Search is a button of the bar, its field here only while it is used; Add project is on the Bench
-            if searching || (!sectioned && (client.conn == .online || !client.projects.isEmpty)) {
+            if searching || (!sectioned && client.has("search") && (client.conn == .online || !client.projects.isEmpty)) {
                 HStack(spacing: 8) {
                     if client.has("search") {
                         TextField(Tr.t("Search projects and threads"), text: $query).dui(15).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -422,13 +422,9 @@ struct DataThreadsView: View {
                     if sectioned || searching {
                         Button { query = ""; searching = false; searchFocus = false } label: { Image(systemName: "xmark").frame(width: 44, height: 40).foregroundStyle(BackplaneDesign.dim) }
                             .accessibilityLabel(Tr.t("Cancel")).accessibilityIdentifier("data.search.cancel")
-                    } else {
-                        Button { addingProject = true } label: { Text(Tr.t("New project")).dui(14, weight: .medium).foregroundStyle(BackplaneDesign.accent).frame(minHeight: 44).fixedSize(horizontal: true, vertical: false) }
-                            .accessibilityLabel(Tr.t("New project")).accessibilityIdentifier("data.project.add")
                     }
                 }.padding(.horizontal, 10).padding(.vertical, 8)
             }
-            DataMachineChips(client: client)
             DLine()
             if !client.locks.isEmpty && !sectioned { DataLocksStrip(client: client, path: $path) } // (the sections leave the hub's locks out: backend work)
             if client.has("search"), !query.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -449,11 +445,13 @@ struct DataThreadsView: View {
             ToolbarItem(placement: .topBarLeading) {
                 HStack(spacing: 4) {
                     Menu {
-                        Button { addingProject = true } label: {
-                            Label(Tr.t("New project"), systemImage: "folder.badge.plus")
-                        }.accessibilityIdentifier("data.hub.newProject")
-                        ForEach(client.links.dropFirst().compactMap { Pairing.key($0) }, id: \.self) { k in
-                            Button(streamed(k)) { client.useHub(k) }.accessibilityIdentifier("data.hub.use.\(k)")
+                        DataMachineItems(client: client)
+                        if client.links.count > 1 {
+                            Section(Tr.t("Connect to")) {
+                                ForEach(client.links.dropFirst().compactMap { Pairing.key($0) }, id: \.self) { k in
+                                    Button(streamed(k)) { client.useHub(k) }.accessibilityIdentifier("data.hub.use.\(k)")
+                                }
+                            }
                         }
                         if client.has("terms") { Button(Tr.t("Terminals")) { path.append(DTermsRoute(project: "")) }.accessibilityIdentifier("data.hub.terms") }
                         if sectioned {
@@ -463,16 +461,16 @@ struct DataThreadsView: View {
                                 Button(streamed(projectsTabTitle)) { Task { await client.sidebarAct("tabs-order", "projects,focus,crew") } }
                             }
                         }
-                        Button(Tr.t("Add a hub")) { client.pairingError = ""; client.adding = true }.accessibilityIdentifier("data.hub.add")
+                        Button(Tr.t("Add a hub…")) { client.pairingError = ""; client.adding = true }.accessibilityIdentifier("data.hub.add")
                     } label: {
                         HStack(spacing: 6) {
                             BrandMark(size: 20, conn: client.conn == .online)
                             if !client.streamer {
-                                Text(client.hubDisplayName).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
+                                Text(client.shownMachine).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
                             }
                             Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(BackplaneDesign.dim)
-                        }.frame(width: client.streamer ? 44 : 120, height: 44, alignment: .leading)
-                    }.accessibilityLabel(streamed(client.hubDisplayName)).accessibilityIdentifier("data.hub")
+                        }.frame(width: client.streamer ? 44 : 136, height: 44, alignment: .leading)
+                    }.accessibilityLabel(streamed(client.shownMachine)).accessibilityIdentifier("data.hub")
                     if client.streamer { StreamerBadge(compact: true) }
                 }
             }.dflat()
@@ -484,9 +482,15 @@ struct DataThreadsView: View {
                     Button { searching = true; searchFocus = true } label: { Image(systemName: "magnifyingglass").foregroundStyle(client.has("search") ? BackplaneDesign.dim : BackplaneDesign.faint).frame(width: 44, height: 44) }
                         .disabled(!client.has("search"))
                         .accessibilityLabel(Tr.t("Search")).accessibilityIdentifier("data.home.search")
-                    // New chat: a thread in no project, from every tab (the hub keeps it under Chats until it is settled or moved to a project)
-                    Button { newThread = Home.chats } label: { Image(systemName: "square.and.pencil").foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44) }
-                        .accessibilityLabel(Tr.t("New chat")).accessibilityIdentifier("data.home.chat.new")
+                    // the one create control, from every tab
+                    Menu {
+                        if let p = client.projects.first(where: { $0.id != Home.chats }) {
+                            Button { newThread = p.id } label: { Label(Tr.t("New thread"), systemImage: "text.badge.plus") }.accessibilityIdentifier("data.new.thread")
+                        }
+                        Button { addingProject = true } label: { Label(Tr.t("New project…"), systemImage: "folder.badge.plus") }.accessibilityIdentifier("data.project.add")
+                        Button { newThread = Home.chats } label: { Label(Tr.t("New chat (no project)"), systemImage: "square.and.pencil") }.accessibilityIdentifier("data.home.chat.new")
+                    } label: { Image(systemName: "plus").foregroundStyle(BackplaneDesign.accent).frame(width: 44, height: 44) }
+                        .accessibilityLabel(Tr.t("New")).accessibilityIdentifier("data.new")
                     Button { path.append(DPage(name: "settings")) } label: { Image(systemName: "gearshape").foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44) }
                         .accessibilityLabel(Tr.t("Settings")).accessibilityIdentifier("data.settings")
                 }.buttonStyle(.plain)
@@ -602,7 +606,6 @@ struct DataThreadsView: View {
             noProjects
             bubRows
             awayRow
-            fleetRow
             // an older hub, with no sections: every project with its threads
             ForEach(client.projects) { p in
                 projectHeader(p)
@@ -737,7 +740,6 @@ struct DataThreadsView: View {
                     DataStarBanner(client: client).dataRow(BackplaneDesign.background)
                 }
                 awayRow
-                fleetRow
                 ForEach(orderedTabIds, id: \.self) { id in
                     paneHeader(id)
                     if isPaneOpen(id) {
@@ -888,12 +890,6 @@ struct DataThreadsView: View {
     /// Projects pane rows: Pinned, Recent, groups, All projects and Quiet as the hub sections them.
     @ViewBuilder private var projectsPaneRows: some View {
         noProjects
-        if !client.projects.isEmpty || !client.listsLoaded {
-            Button { addingProject = true } label: {
-                HStack(spacing: 8) { Image(systemName: "folder.badge.plus").font(.system(size: 14, weight: .medium)).frame(width: 20); Text(Tr.t("New project")).dui(15, weight: .medium); Spacer(minLength: 0) }
-                    .foregroundStyle(BackplaneDesign.accent).padding(.leading, 14).padding(.trailing, 12).frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.project.add")
-        }
         ForEach(benchSections) { s in
             DataSectionHead(s: s, onHeadAct: { act in Task { await client.sidebarAct(act.action, act.value) } }) { client.toggleSection(s.toggle) }.dataRow(BackplaneDesign.background)
                 .contextMenu { if s.rename { Button(Tr.t("Rename group"), systemImage: "pencil") { groupTitle = s.title; renamingGroup = s.group } } }
@@ -975,18 +971,6 @@ struct DataThreadsView: View {
             .overlay(Rectangle().frame(height: 1).foregroundStyle(BackplaneDesign.line), alignment: .bottom)
             // a container for accessibility: the row keeps its id and the × keeps its own (an id on a plain stack replaces its children's)
             .dataRow().accessibilityElement(children: .contain).accessibilityIdentifier("data.home.away")
-        }
-    }
-    /// The fleet's versions, one quiet line under the presence row (nothing for one machine).
-    @ViewBuilder private var fleetRow: some View {
-        // (the calm count, every machine on one version, is in Settings, Home machine, and takes no row here)
-        if let f = client.fleet?.bannerLine() {
-            Text(f.text).dmono(11).foregroundStyle(f.attention ? BackplaneDesign.warn : BackplaneDesign.dim)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
-                .background(BackplaneDesign.panel)
-                .overlay(Rectangle().frame(height: 1).foregroundStyle(BackplaneDesign.line), alignment: .bottom)
-                .dataRow().accessibilityIdentifier("data.fleet.bar")
         }
     }
     /// Conversation history: the old Scratch chats. Its row opens or shuts the list; a chat that wants attention always has its row; nothing starts here
@@ -1271,21 +1255,20 @@ struct DataConnectionBanner: View {
     }
 }
 
-/// The machine switcher over the lists: a chip each for every machine, this one and each linked one, in the hub's words (nothing with no linked machine).
-struct DataMachineChips: View {
+/// The title menu's machines: which one's work the lists show, in the hub's own labels (none with no linked machine).
+struct DataMachineItems: View {
     let client: DataClient
     var body: some View {
         if !client.chips.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(client.chips) { c in
-                        Button { client.pickMachine(c.value) } label: {
-                            Text(dAway(c.displayLabel, c.away)).dmono(11).foregroundStyle(c.on ? BackplaneDesign.accent : BackplaneDesign.dim).padding(.horizontal, 10).frame(height: 28)
-                                .overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(c.on ? BackplaneDesign.accent : BackplaneDesign.faint.opacity(0.5), lineWidth: 1)).contentShape(RoundedRectangle(cornerRadius: DRadius.control)).opacity(c.away && !c.on ? 0.55 : 1)
-                        }.buttonStyle(.plain).accessibilityLabel(streamed(c.displayHint)).accessibilityIdentifier("data.machine." + (c.value.isEmpty ? "all" : c.value))
-                    }
-                }.padding(.horizontal, 10).padding(.bottom, 8)
-            }.accessibilityIdentifier("data.machines")
+            Section(Tr.t("Show work on")) {
+                ForEach(client.chips) { c in
+                    Button { client.pickMachine(c.value) } label: {
+                        // a menu row says its second line in words: a machine that does not answer, or the hub's own
+                        if c.on { Label(streamed(c.displayLabel), systemImage: "checkmark") } else { Text(streamed(c.displayLabel)) }
+                        if c.away { Text(Tr.t("Offline")) } else if c.value == "@here" { Text(Tr.t("This hub")) }
+                    }.accessibilityLabel(streamed(c.displayHint)).accessibilityIdentifier("data.machine." + (c.value.isEmpty ? "all" : c.value))
+                }
+            }
         }
     }
 }
@@ -1757,6 +1740,31 @@ struct DataThreadView: View {
     private let onOpenProject: ((DProjectRoute) -> Void)?
     @State private var hintsDismissed = false
     @State private var mentionSelection: NSRange?
+    @State private var completion: (String, CommandMenu)?
+    @State private var commandIndex = 0
+    @State private var runningCommand = false
+    private var commandKey: String {
+        guard !hintsDismissed, text.drop(while: { $0.isWhitespace }).first == "/", (mentionSelection?.length ?? 0) == 0 else { return "" }
+        return "\(id)|\(mentionSelection?.location ?? text.utf16.count)|\(text)"
+    }
+    private var currentMenu: CommandMenu? {
+        guard let completion, completion.0 == commandKey else { return nil }
+        return completion.1
+    }
+    private func pickCommand(_ index: Int) {
+        guard let (next, at) = currentMenu?.pick(text, index) else { return }
+        text = next
+        client.setDraft(id, next)
+        mentionSelection = NSRange(location: at, length: 0)
+        pickRev += 1
+        caret = (at, 1_000_000_000 + pickRev)
+    }
+    private func commandKeyPress(_ delta: Int) -> Bool {
+        guard let menu = currentMenu, !menu.items.isEmpty else { return false }
+        if delta == 0 { pickCommand(commandIndex) }
+        else { commandIndex = (commandIndex + delta + menu.items.count) % menu.items.count }
+        return true
+    }
     @State private var caret: (at: Int, rev: Int)?
     @State private var prependAnchor: String?
     @State private var prependPosition = DPrependPosition()
@@ -1765,6 +1773,7 @@ struct DataThreadView: View {
     // and the words asked about since this thread opened or the hub came back (a word asked and not known has no ref: it stays text)
     @State private var refKnown: [String: DWordRef] = [:]
     @State private var refAsked: Set<String> = []
+    @State private var resolvedScope = ""
     @State private var pickRev = 0
     @Environment(\.dismiss) private var dismiss
 
@@ -1826,7 +1835,11 @@ struct DataThreadView: View {
     /// The draft's reference words the hub has not been asked about, in one line: what mentions.resolve is asked next ("" for nothing to ask).
     private var refAsk: String {
         guard client.has("skillrefs"), client.conn == .online, !id.isEmpty else { return "" }
-        return SkillPills.unknown(text, known: refAsked.contains).joined(separator: " ")
+        let changed = resolvedScope != SkillPills.machineScope(text)
+        return SkillPills.unknown(text) { word in
+            if changed && (word.hasPrefix("%") || word.hasPrefix(">")) { return false }
+            return refAsked.contains(word)
+        }.joined(separator: " ")
     }
     private var chip: String { guard let t = thread else { return "" }; return t.chip.isEmpty ? "\(t.provider) / \(t.model.isEmpty ? Tr.t("default") : t.model)" : t.chip }
     @ViewBuilder private var threadConnStatus: some View {
@@ -2072,7 +2085,8 @@ struct DataThreadView: View {
                 }).id(id)
             }
             if let m = thread?.mark { Text(dAway(SidebarText.machineLine(m.runs), m.away)).dmono(11).foregroundStyle(BackplaneDesign.faint).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.top, 4).accessibilityIdentifier("data.thread.runs") }
-            if !hintsDismissed { DataMentionBar(client: client, text: text, selection: mentionSelection, thread: id, dismiss: { hintsDismissed = true }) { new, at, m in
+            if let menu = currentMenu { CommandBar(menu: menu, selected: commandIndex, pick: pickCommand) }
+            if !hintsDismissed && currentMenu?.mentions != false { DataMentionBar(client: client, text: text, selection: mentionSelection, thread: id, dismiss: { hintsDismissed = true }) { new, at, m in
                 text = new; client.setDraft(id, new)
                 // a picked word of any sigil is known at once (it is a pill as it lands); the caret goes after the word (its own revs, far from dictation's)
                 if let r = m.picked { refKnown[r.word] = r; if r.isSkill { refAsked.insert(r.word) } else { refAsked.remove(r.word) } }
@@ -2097,6 +2111,15 @@ struct DataThreadView: View {
         threadContent
         // Edit in the strip, or a refusal: the text is back in the draft
         // (the caret goes to its end; negative revs, so they never meet dictation's)
+        .task(id: commandKey) {
+            let key = commandKey
+            guard !key.isEmpty else { completion = nil; return }
+            let params: [String: Any] = ["thread": id, "text": text, "caret": mentionSelection?.location ?? text.utf16.count]
+            if let menu: CommandMenu = try? await client.call("composer.complete", params), !Task.isCancelled {
+                commandIndex = 0
+                completion = (key, menu)
+            }
+        }
         .onChange(of: text) { _, _ in hintsDismissed = false }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in hintsDismissed = true }
         .onChange(of: mentionSelection) { _, _ in hintsDismissed = false }
@@ -2112,13 +2135,15 @@ struct DataThreadView: View {
             caret = (VoiceEdit.utf16(new, caret: c.at), rev)
         }
         // the draft's reference words the hub has said nothing about yet: asked once the typing has paused (a new word restarts the wait)
-        .task(id: refAsk) {
+        .task(id: [refAsk, SkillPills.machineScope(text)]) {
             let ask = refAsk
+            let scope = SkillPills.machineScope(text)
             guard !ask.isEmpty else { return }
             try? await Task.sleep(for: .milliseconds(150))
             // (a `%project` or `>thread` after a `~machine` is that machine's: such a draft is asked whole, as it will be read when sent)
-            let whole = text.contains("~") && text.utf8.count <= 4096
-            guard !Task.isCancelled, let refs = await client.resolveRefs(id, whole ? text : ask), !Task.isCancelled else { return }
+            let query = scope.isEmpty ? ask : SkillPills.pillTokens(text).map(\.word).joined(separator: " ")
+            guard !Task.isCancelled, let refs = await client.resolveRefs(id, query), !Task.isCancelled else { return }
+            resolvedScope = scope
             for r in refs { refKnown[r.word] = r }
             for w in ask.split(separator: " ").map(String.init) { if !refs.contains(where: { $0.word == w }) { refKnown[w] = nil }; refAsked.insert(w) }
         }
@@ -2139,6 +2164,7 @@ struct DataThreadView: View {
                 initialFillPages = 0
                 refKnown = [:]
                 refAsked = []
+                resolvedScope = ""
                 client.openThread(newId)
                 client.voice.open(newId)
             }
@@ -2477,10 +2503,10 @@ struct DataThreadView: View {
                            onChange: { text = $0; client.setDraft(id, $0) },
                            onSend: { send() }, onPasteImages: { imgs in add(imgs.compactMap { $0.pngData() ?? $0.jpegData(compressionQuality: 0.95) }) },
                            font: UIFont.preferredFont(forTextStyle: .body), caret: caret, refs: client.has("skillrefs") ? refKnown : [:], dismissHints: {
-                               guard !hintsDismissed, let selection = mentionSelection, MentionToken.at(text, selection) != nil else { return false }
+                               guard !hintsDismissed, currentMenu != nil || mentionSelection.flatMap({ MentionToken.at(text, $0) }) != nil else { return false }
                                hintsDismissed = true
                                return true
-                           }, onSelection: { mentionSelection = $0 })
+                           }, onSelection: { mentionSelection = $0 }, commandKeyPress: commandKeyPress)
                     .padding(.horizontal, 8).padding(.vertical, 9)
                     .frame(minHeight: 44, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2615,8 +2641,15 @@ struct DataThreadView: View {
     }
     // a command of the composer: the hub runs it; a refusal leaves the draft and says why
     private func run(_ t: String) {
+        guard !runningCommand, uploading.isEmpty else { return }
+        guard pending.isEmpty, pendingFiles.isEmpty else {
+            notice = Tr.t("Remove attachments before running a command.")
+            return
+        }
+        runningCommand = true
         notice = ""; existing = nil
         Task {
+            defer { runningCommand = false }
             do {
                 let r = try await client.runCommand(id, t.trimmingCharacters(in: .whitespacesAndNewlines))
                 switch r.kind {
@@ -2627,7 +2660,13 @@ struct DataThreadView: View {
                 case "project": text = ""; client.setDraft(id, ""); client.openAddProject = true
                 // /project <address>: Add project opens on Clone from git with it, the rest of the line as the first thread's first message
                 case "clone": text = ""; client.setDraft(id, ""); client.pendingClone = (r.repo ?? "", r.text ?? ""); client.openAddProject = true
-                case "made": text = ""; client.setDraft(id, ""); notice = r.note ?? ""; if let th = r.thread, !th.isEmpty { client.pendingThread = th }
+                case "made":
+                    if text == t { text = ""; client.setDraft(id, "") }
+                    notice = r.note ?? ""
+                    if let th = r.thread, !th.isEmpty {
+                        if let prompt = r.unsent { client.setDraft(th, prompt) }
+                        client.pendingThread = th
+                    }
                 case "exists": notice = r.error ?? ""; existing = r.path
                 default: text = ""; client.setDraft(id, "")
                 }
@@ -3193,9 +3232,10 @@ struct DataEntryRow: View {
                         if entry.localImages.isEmpty { ForEach(entry.attachments) { a in DataAttachmentImage(client: client, attachment: a) } }
                         ForEach(entry.attached, id: \.self) { f in
                             if VideoMedia.isVideo(name: f.name) {
-                                DataVideoChip(client: client, file: f).accessibilityIdentifier("data.entry.video")
+                                DataVideoChip(client: client, file: f, thread: thread).accessibilityIdentifier("data.entry.video")
                             } else {
                                 DataFileChip(name: f.name).accessibilityIdentifier("data.entry.file")
+                                DFileActions(file: f, thread: thread)
                             }
                         }
                         if !entry.text.isEmpty {
@@ -3237,6 +3277,15 @@ struct DataEntryRow: View {
                 DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: entry.live ? [] : entry.images, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
                 // the pictures the reply names (the hub lists them as attachments); tap for the full size
                 ForEach(entry.attachments) { a in DataAttachmentImage(client: client, attachment: a) }
+                ForEach(entry.files.filter { $0.open == "download" || VideoMedia.isVideo(name: $0.name) }, id: \.path) { f in
+                    let file = DAttachedFile(name: f.name, path: f.path)
+                    if VideoMedia.isVideo(name: f.name) {
+                        DataVideoChip(client: client, file: file, thread: thread)
+                    } else {
+                        DataFileChip(name: f.name)
+                        DFileActions(file: file, thread: thread)
+                    }
+                }
                 if !entry.live { HStack(spacing: 8) { Text(dStamp(entry.at)).dmono(12).foregroundStyle(BackplaneDesign.faint) }.dChromeCap() }
             }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).contextMenu { replyMenu }.modifier(DReplySwipe(ref: replyRef, reply: reply))
             .accessibilityElement(children: .contain).accessibilityIdentifier("data.entry.assistant")

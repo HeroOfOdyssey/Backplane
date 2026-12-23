@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod actor;
 pub mod search;
+pub mod slash_args;
 pub mod msgdel;
 pub mod index;
 #[allow(dead_code)] pub mod composer;
@@ -34,15 +35,20 @@ pub fn start(hub: &Arc<Hub>) {
 /// bypasses full `view.action("draft")` presentation (`NativeSidebar`, `window_for`, `thread_object_checked`, `delta_reply`) so GPUI sigil popups open in < 1 ms.
 pub struct ComposerPopup;
 impl crate::api::RpcHandler for ComposerPopup {
-    fn methods(&self) -> &'static [&'static str] { &["composer.popup"] }
+    fn methods(&self) -> &'static [&'static str] { &["composer.popup", "composer.spawn"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a crate::api::Caller, id: &'a Value, _method: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
         Box::pin(async move {
+            if _method == "composer.spawn" {
+                crate::data::positional::desktop(hub.clone(), _who, id.clone(), p.clone());
+                return vec![];
+            }
             let thread = p["thread"].as_str().unwrap_or("").to_string();
             let draft = p["draft"].as_str().unwrap_or("").to_string();
             let raw_caret = p["caret"].as_u64().map(|n| n as usize).unwrap_or(draft.len());
             let caret = slash::clamp_caret(&draft, raw_caret);
             let seq = p["seq"].as_u64().unwrap_or(0);
-            let skills = crate::statehost::policies().and_then(|pol| {
+            let mut position = crate::data::positional::popup(hub, &thread, &draft, caret).await.unwrap_or(Value::Null);
+            let skills = if position.is_object() && position["mentions"] != true { position["items"].take() } else { crate::statehost::policies().and_then(|pol| {
                 pol.with_state(|st| {
                     let claude = st.threads.get(&thread).is_none_or(|t| t.provider == "claude");
                     if slash::typing_at(&draft, caret) {
@@ -51,8 +57,8 @@ impl crate::api::RpcHandler for ComposerPopup {
                         Value::Array(composer::mention::rows_at(st, &thread, &draft, caret))
                     }
                 })
-            }).unwrap_or_else(|| Value::Array(vec![]));
-            vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":thread,"draft":draft,"caret":caret,"seq":seq,"skills":skills}})]
+            }).unwrap_or_else(|| Value::Array(vec![])) };
+            vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":thread,"draft":draft,"caret":caret,"seq":seq,"skills":skills,"position":position}})]
         })
     }
 }
@@ -1882,7 +1888,12 @@ mod nohelper_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    // These tests clear the same process-wide caches. A concurrent reset between
+    // warming a page and checking its next hit invalidates the measurement.
+    static WINDOW_CACHE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test] async fn window_page_cache_hits_and_invalidates_on_new_message_and_anchor() {
+        let _cache_guard = WINDOW_CACHE_TEST.lock().await;
         clear_window_page_cache_for_test();
         let home = crate::plat::tmp::dir("wincache");
         std::fs::write(
@@ -1942,6 +1953,7 @@ mod nohelper_tests {
 
     #[tokio::test]
     async fn window_for_latest_context_cache_indexed_fallback_bot_sent_and_delete_parity() {
+        let _cache_guard = WINDOW_CACHE_TEST.lock().await;
         clear_window_page_cache_for_test();
         let home = crate::plat::tmp::dir("win-latest-ctx");
         let mut lines = String::new();
@@ -2056,6 +2068,7 @@ mod nohelper_tests {
 
     #[tokio::test]
     async fn bench_view_page_latest_context_3000_entries_20_pages() {
+        let _cache_guard = WINDOW_CACHE_TEST.lock().await;
         clear_window_page_cache_for_test();
         let home = crate::plat::tmp::dir("bench-latest-ctx");
         let mut lines = String::new();
@@ -2298,7 +2311,7 @@ mod read_tests {
             (core, snap)
         };
         let jump_arr = Value::Array((0..200).map(|i| json!({"id": format!("t-{i}"), "label": format!("Jump target {i}"), "project": format!("p-{}", i % 40)})).collect());
-        let inv = Arc::new(InvValues { rooms: Arc::new(json!([])), groups_to: json!({}), jump: Packed::from(jump_arr) });
+        let inv = Arc::new(InvValues { rooms: Arc::new(json!([])), groups_to: Arc::new(json!({})), jump: Packed::from(jump_arr) });
         let make_snap = |id: u64, rev: usize| -> Arc<SnapFields> {
             let (cm, sm) = make_sidebar_map(rev);
             let core = Arc::new(CoreFields { id, fields: SidebarMap::from(cm), first_bot_name: None });

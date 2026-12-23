@@ -74,7 +74,7 @@ fn far_link_of(p: &Value) -> String {
 
 /// Models info JSON for a local or far target: the owner's synced models for a far link (or `Value::Null`
 /// when unknown / older peer so agents stay selectable instead of falsely "not installed"), else this hub's.
-fn models_info_for(hub: &Hub, far_link: &str) -> Value {
+pub(super) fn models_info_for(hub: &Hub, far_link: &str) -> Value {
     if !far_link.is_empty() {
         return hub
             .mirrors()
@@ -366,6 +366,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "history.list" => Box::pin(history(hub, p)).await,
         // setup on a phone (present/onboard.rs): the hub's own step list, `step` held by the app
         "onboard.view" | "onboard.act" => rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone()),
+        "composer.complete" => Ok(super::positional::complete(hub, p).await),
         "composer.run" => Box::pin(composer_run(hub, c, p)).await,
         // the value goes from this frame to the vault and nowhere else: no log, no message, no argv
         "secret.set" => rpc(hub, c, "secret.set", json!({"name":s(p, "name"),"value":s(p, "value"),"purpose":s(p, "purpose"),"thread":s(p, "thread")})).await.map(|_| json!({})),
@@ -437,6 +438,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 _ => return Some(Err(err("action: model, effort, speed, provider, runtime, interaction or account"))),
             };
             match r { Ok(_) => thread_now(hub, th).await.map(|t| json!({"thread":t})), Err(e) => Err(e) }
+        }
+        // A browser can request an image, never a local scene path or an interactive process.
+        "sexcrandr.pane" => {
+            if machines::is_far(s(p, "thread")) { Ok(json!({"phase":"unavailable"})) }
+            else { Box::pin(crate::agents::sexcrandr::mobile::call(hub, c.client, p)).await.map_err(err) }
         }
         "mentions.list" => Box::pin(mentions(hub, p)).await,
         // a draft's reference words (`@bot >thread %project #room &model ~machine $skill`), as a sent message's `refs`: the composer draws each as a pill
@@ -642,10 +648,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             for x in v["posts"].as_array_mut().into_iter().flatten() { if let Some(t) = x["at"].as_u64() { x["at"] = json!(t * 1000) } }
             for x in v["swarms"].as_array_mut().into_iter().flatten() { if let Some(t) = x["last"].as_u64() { x["last"] = json!(t * 1000) } }
             v }),
-        "swarm.post" => { if s(p, "text").trim().is_empty() { return Some(Err(err("empty message"))) }
+        "swarm.post" => {
             let mut q = p.clone(); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() } rpc(hub, c, "swarm.post", q).await.map(|_| json!({})) }
         "bot.say" => {
             let (bot, text) = (s(p, "bot"), s(p, "text")); if text.trim().is_empty() { return Some(Err(err("empty message"))) }
+            if crate::session::composer::word_of(text).is_some() {return Some(Err(err("Run this command from the composer. Nothing was sent.")))}
             let mut q = json!({"bot":bot,"text":text}); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
             rpc(hub, c, "bots.say", q).await.map(|_| json!({}))
         }
@@ -662,8 +669,8 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             None => Err(err("unknown room")) },
         "room.keep" => rpc(hub, c, "bots.room_keep", json!({"room":s(p, "room")})).await.map(|_| json!({})),
         "room.post" => {
-            let (room, text) = (s(p, "room"), s(p, "text")); if text.trim().is_empty() { return Some(Err(err("empty message"))) }
-            let mut q = json!({"room":room,"text":text}); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
+            let mut q = json!({"room":s(p,"room"),"text":s(p,"text")});
+            if let Some(a) = p.get("attachments") { q["attachments"] = a.clone() } if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
             rpc(hub, c, "bots.post", q).await.map(|_| json!({}))
         }
         // feature "delete": one message of a thread or a bot chat (the person's or the agent's), or one post of a room. The app asks first; the hub says why not
@@ -849,8 +856,15 @@ async fn chats(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     Ok(json!({"threads":threads,"next":next,"count":count}))
 }
 
-async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
+pub(super) async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let q = s(p, "q").trim().to_lowercase(); let kind = s(p, "kind"); let lim = limit_of(p, 12, 50);
+    use crate::session::composer::mention as mn;
+    let before = s(p, "before");
+    if matches!(kind, "%" | ">") && before.contains('~') {
+        if let Some(items) = mn::scoped_choices(&mn::machines_arc(), before, kind.chars().next().unwrap(), &q, lim) {
+            return Ok(json!({"items":items}))
+        }
+    }
     let want = |k: &str| kind.is_empty() || kind == k;
     let mut items: Vec<Value> = vec![];
     // `word` is what the desktop's popup puts in the draft (session/mention.rs): a name's slug, which `/give` and the reference cards read; a thread whose slug is not unique gets its id after it
@@ -946,13 +960,8 @@ async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
         };
         for (prov, rows) in all.as_object().into_iter().flatten() { for r in rows.as_array().into_iter().flatten() { if r["ok"] == true { push("&", &format!("{prov}/{}", s(r, "value")), &format!("{prov}/{}", s(r, "value")), s(r, "label"), format!("&{prov}/{}", s(r, "value"))) } } }
     }
-    if want("~") {
-        for m in crate::session::composer::mention::machines() {
-            let s_name = slug(&m.name);
-            if !s_name.is_empty() { push("~", &m.link, &m.name, if m.away { "machine · away" } else { "machine · here" }, format!("~{s_name}")); }
-        }
-    }
     drop(push);
+    if want("~") { items.extend(mn::machine_choices(&mn::machines_arc(), &q, lim)); }
     items.extend(pebble_out);
     if want("$") {
         let th = s(p, "thread");
@@ -1063,12 +1072,13 @@ fn entries_of(text: &str) -> Vec<Value> {
 async fn viewer_files(hub: &Hub, thread: &str, root: &str) -> Value {
     use crate::files::kicad::{boards, gerber, histsteps, project};
     let f = project::read(root);
-    let default = f.pcb.strip_prefix(&format!("{root}/")).unwrap_or("");
+    let default = boards::default_board(root, &f.pcb);
+    let default = default.as_str();
     let list = boards::pick(&boards::find(std::path::Path::new(root)), default);
     let eb = project::backends(root);
     let active = histsteps::active_board(hub, thread, root, &list).await;
     json!({"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"cad":eb.active,"edaBackends":eb.available,
-        "boards":machines::board_rows(root, &list, default),"activeBoard":active,"hasGerbers":gerber::has_gerbers(std::path::Path::new(root))})
+        "sexcrandr":true,"boards":machines::board_rows(root, &list, default),"activeBoard":active,"hasGerbers":gerber::has_gerbers(std::path::Path::new(root))})
 }
 
 async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Option<Result<Value, Value>> {
@@ -1143,7 +1153,12 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if p["force"] == true { q["force"] = json!(true) }
                 if leaving { q["leave"] = json!(true) }
                 // Split of a board picked in the viewer (`viewer.files` → `boards`, a row's `pcb`): its file and the schematic beside it are the panes' sources
-                let board = s(p, "board"); if kind == "split" && !board.is_empty() { if !crate::files::kicad::watch::board_under_root(&root, &board) { return Err(err("that board is not in this project")) } q["board"] = json!(board); }
+                let board = s(p, "board");
+                if kind == "split" && !board.is_empty() {
+                    let board = if crate::plat::fs::is_abs(board) { board.to_owned() } else { format!("{root}/{board}") };
+                    if !crate::files::kicad::watch::board_under_root(&root, &board) { return Err(err("that board is not in this project")) }
+                    q["board"] = json!(board);
+                }
                 q["fresh"] = json!(true); // a phone holds only what `kept` names after a switch: models and parts come again (kicad/watch.rs `forget`) // the model the phone has cached (plot::mesh_id, hex): not sent again
                 let r = result(rpc(hub, c, "kicad.watch", q).await?);
                 if leaving { super::layout::global(&hub.cfg.home).hold(c.client, None) }
@@ -1345,6 +1360,7 @@ async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, 
             });
             Ok(json!({"kind":"btw","q":q}))
         }
+        Some(Word::Spawn) => super::positional::run(hub, c, text, Some("approval-required")).await,
         Some(Word::Give) => rpc(hub, c, "bots.give", json!({"thread":th,"text":text.trim()})).await.map(|_| json!({"kind":"give"})),
         Some(Word::Secret(name)) => Ok(json!({"kind":"secret","name":name})),
         Some(Word::Settle) => rpc(hub, c, "thread.settle", json!({"thread":th})).await.map(|_| json!({"kind":"settle"})),

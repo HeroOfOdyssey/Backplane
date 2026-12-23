@@ -15,6 +15,12 @@ func pills(_ v: Any?) -> [PillRange] { (v as? [[Any]] ?? []).map { PillRange(int
 func range(_ v: Any?) -> PillRange? { (v as? [Any]).map { PillRange(int($0[0]), int($0[1])) } }
 func name(_ c: [String: Any]) -> String { c["why"] as? String ?? String(describing: c) }
 
+let menu = CommandMenu(start: 5, end: 10, hint: "", showError: nil, mentions: nil, error: nil,
+                       items: [.init(label: "", desc: "", insert: "\"A B\" ")])
+let edit = menu.pick("/cmd part tail", 0)
+check(edit?.0 == "/cmd \"A B\" tail" && edit?.1 == 11, "positional completion", edit as Any)
+check(menu.pick("/cmd", 0) == nil, "stale completion", 0)
+
 for prefix in ["", "hello ", "$first ", "%proj ", "@bot ", "🧭\n", "(", "word,"] {
     for sigil in "@>%#&~$" {
         let draft = prefix + String(sigil) + "follow"
@@ -26,10 +32,10 @@ for prefix in ["", "hello ", "$first ", "%proj ", "@bot ", "🧭\n", "(", "word,
 func query(_ text: String, _ caret: Int? = nil) -> MentionToken? {
     MentionToken.at(text, NSRange(location: caret ?? text.utf16.count, length: 0))
 }
-for text in ["user@example.com", "100%off", "$a.b"] {
+for text in ["user@example.com", "100%off", "$a.b", "~/src", "~user/src", "link~id", "~~strike~~"] {
     check(query(text) == nil, text, "invalid trigger")
 }
-for (text, caret, word, expected) in [("@bob.x later", 3, "@bot", "@bot later"), ("$kag,", 2, "$skill", "$skill ,")] {
+for (text, caret, word, expected) in [("~mac.lo %project &claude/opus", 7, "~studio", "~studio %project &claude/opus"), ("@bob.x later", 3, "@bot", "@bot later"), ("$kag,", 2, "$skill", "$skill ,")] {
     check(query(text, caret)?.completing(text, with: word).text == expected, text, expected)
 }
 let picked = query("$")!.completing("$", with: "$first").text
@@ -100,5 +106,7 @@ check(mixed.filter(\.pill).map(\.text) == ["@bub", ">fix-lag", "%lab", "#ops", "
 check(mixed.map(\.text).joined() == "ask @bub (>fix-lag) on %lab, #ops with &claude/opus on ~desk: $pdf, @ghost" && mixed.last?.text == ", @ghost", "the pieces are the whole text", mixed)
 check(mixed.allSatisfy { p in !p.pill || p.start == ("ask @bub (>fix-lag) on %lab, #ops with &claude/opus on ~desk: $pdf, @ghost" as NSString).range(of: p.text).location }, "each pill piece's start", mixed)
 
+check(SkillPills.machineScope("use %boards on ~west &model") == "%boards ~west", "a trailing machine changes the project", "")
+check(SkillPills.machineScope("%boards") == "", "local scope again after deletion", "")
 print("skill pills: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

@@ -174,9 +174,12 @@ fn fmt_dur(d: std::time::Duration) -> String {
 }
 
 pub type Fut<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+pub type BoardRead<'a> = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send + 'a>>;
 /// One raw IPC command: (fully qualified type, message) -> the response's message.
 pub trait Call: Sync {
     fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a>;
+    /// The saved board underlying the live document. Stand-ins provide the snapshot in memory.
+    fn saved_board<'a>(&'a self, path: &'a str) -> BoardRead<'a> { Box::pin(tokio::fs::read(self.routed(path))) }
     /// The saved schematic's sheet files as text, for the read-back of what was set (None: not read back, as with a stand-in).
     fn sheet_texts(&self) -> Option<Vec<String>> { None }
     /// The KiCad runtime's capabilities (its manifest's list): what a workaround here is dropped for (`FIELD_FIXES`).
@@ -328,6 +331,7 @@ impl Call for Patient<'_> {
             }
         }
     }) }
+    fn saved_board<'b>(&'b self, path: &'b str) -> BoardRead<'b> { self.c.saved_board(path) }
     fn sheet_texts(&self) -> Option<Vec<String>> { self.c.sheet_texts() }
     fn check<'a>(&'a self) -> Fut<'a> { self.c.check() }
     fn check_before<'a>(&'a self) -> Fut<'a> { self.c.check_before() }
@@ -345,6 +349,52 @@ impl Call for Patient<'_> {
 /// A route's net name against a board net: as written, or a root-sheet net without its sheet's "/" ("N1" for "/N1", the name the
 /// person and the schematic's label give it).
 pub fn net_match(p: &str, n: &str) -> bool { glob(p, n) || (!p.starts_with('/') && n.starts_with('/') && !n[1..].contains('/') && glob(p, &n[1..])) }
+/// The object form selects individual restrictions. Preserve the older boolean and
+/// flat flags' defaults (tracks, vias and pours blocked unless explicitly allowed).
+fn zone_keepout(settings: &mut Map<String, Value>) -> Result<Option<Value>, String> {
+    const FLAGS: &[&str] = &["tracks", "vias", "copper", "pads", "footprints"];
+    let keepout = settings.remove("keepout");
+    let flat = FLAGS.iter().any(|k| settings.contains_key(&format!("keepout_{k}")));
+    let mut result = json!({});
+    match keepout {
+        Some(Value::Object(flags)) => {
+            if flat { return Err("use either zone.keepout as an object or flat keepout_* flags".into()) }
+            for (key, val) in flags {
+                if !FLAGS.contains(&key.as_str()) { return Err(format!("unknown zone.keepout.{key}. Choose from {}", FLAGS.join(", "))) }
+                if !val.is_boolean() { return Err(format!("zone.keepout.{key} must be boolean")) }
+                result[format!("keepout_{key}")] = val;
+            }
+        }
+        Some(Value::Bool(false)) if flat => return Err("keepout flags conflict with keepout: false".into()),
+        None if !flat => return Ok(None),
+        Some(Value::Bool(false)) => return Ok(None),
+        None | Some(Value::Bool(true)) => for flag in FLAGS {
+            let key = format!("keepout_{flag}");
+            let value = settings.remove(&key).unwrap_or_else(|| json!(matches!(*flag, "tracks" | "vias" | "copper")));
+            if !value.is_boolean() { return Err(format!("zone.{key} must be boolean")) }
+            result[key] = value;
+        },
+        _ => return Err("zone.keepout must be boolean or an object of boolean restrictions".into()),
+    }
+    Ok(Some(result))
+}
+
+// Both preflight and live edits merge raw fields and then index these objects
+// for typed zone settings. Reject malformed parents before changing the item.
+fn validate_zone_objects(value: &Value, path: &str) -> Result<(), String> {
+    if !value.is_object() { return Err(format!("{path} must be an object")) }
+    let mut parent = value;
+    let mut path = path.to_owned();
+    for key in ["copper_settings", "connection", "thermal_spokes"] {
+        let Some(child) = parent.get(key) else { break };
+        path.push('.');
+        path.push_str(key);
+        if !child.is_object() { return Err(format!("{path} must be an object")) }
+        parent = child;
+    }
+    Ok(())
+}
+
 fn zone_dimension(key: &str, value: &Value) -> Result<f64, String> {
     let n = value.as_f64().ok_or_else(|| format!("zone.{key} must be a number in mm"))?;
     let min = if key == "clearance" { 0.0 } else { 0.000001 };
@@ -388,6 +438,7 @@ pub fn writes(ops: &Value) -> bool {
         "lib_table" => libtable::is_mutating(&o["lib_table"]),
         "lib_import" => o["lib_import"]["dry_run"].as_bool() != Some(true),
         "import_netlist" => o["import_netlist"]["dry_run"].as_bool() != Some(true),
+        "place_board" => o["dry_run"].as_bool() != Some(true),
         "ipc" => !super::ipc::is_read(&full_type(o["ipc"]["type"].as_str().unwrap_or(""))),
         _ => true,
     })
@@ -840,6 +891,16 @@ pub fn carry_fields(raw: &mut Value, to: (f64, f64), rot: f64) {
 pub fn apply(kind: &str, raw: &mut Value, with: &Value) -> Result<bool, String> {
     if matches!(kind, "shape" | "text") { graphics::apply(kind, raw, with)?; return Ok(false) }
     let Some(o) = with.as_object() else { return Err("with is an object of row keys".into()) };
+    if kind == "zone" {
+        validate_zone_objects(raw, "zone")?;
+        if let Some(patch) = o.get("raw") { validate_zone_objects(patch, "zone.raw")? }
+        for group in [&["thermal_bridge_width", "thermal_spoke_width", "thermal_width"][..],
+            &["pad_connection", "connection", "zone_connection"], &["min_width", "min_thickness"]] {
+            if group.iter().filter(|k| o.contains_key(**k)).count() > 1 {
+                return Err(format!("give only one zone setting from {}", group.join(", ")));
+            }
+        }
+    }
     let mut body = false;
     // a footprint moved or turned: its fields first, about the old place, then the place itself (so a field added below is at the new one)
     if kind == "footprint" && (o.contains_key("at") || o.contains_key("rot")) {
@@ -884,7 +945,7 @@ pub fn apply(kind: &str, raw: &mut Value, with: &Value) -> Result<bool, String> 
             ("zone", "min_width" | "min_thickness") => raw["copper_settings"]["min_thickness"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
             ("zone", "pad_connection" | "connection" | "zone_connection") => raw["copper_settings"]["connection"]["zone_connection"] = json!(zone_conn_enum(&s()?)?),
             ("zone", "thermal_gap") => raw["copper_settings"]["connection"]["thermal_spokes"]["gap"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
-            ("zone", "thermal_bridge_width" | "thermal_spoke_width") => raw["copper_settings"]["connection"]["thermal_spokes"]["width"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
+            ("zone", "thermal_bridge_width" | "thermal_spoke_width" | "thermal_width") => raw["copper_settings"]["connection"]["thermal_spokes"]["width"] = json!({"value_nm": nm(zone_dimension(k, v)?)}),
             ("zone", "thermal_angle") => return Err("KiCad does not apply thermal_angle to zones".into()),
             ("zone", "layers") => raw["layers"] = json!(zone_layers(v)?),
             ("symbol", "ref") => raw["reference_field"]["text"]["text"] = json!(s()?),
@@ -908,10 +969,27 @@ pub fn merge(into: &mut Value, from: &Value) {
 }
 /// Whether KiCad fills this zone: a copper pour or a teardrop (never a rule area, a keepout, nor a graphical zone).
 fn fillable(z: &Value) -> bool { matches!(z["type"].as_str().unwrap_or(""), "ZT_COPPER" | "ZT_TEARDROP") }
+/// KiCad applies edge clearance to both Edge.Cuts and Margin on every copper layer.
+fn pour_layer(layer: &Value) -> bool {
+    layer.as_str().is_some_and(|l| l.ends_with("_Cu") || matches!(l, "BL_Edge_Cuts" | "BL_Margin"))
+}
+/// Board geometry that can change a pour, including cutouts in the board edge.
+fn affects_pours(kind: &str, raw: &Value) -> bool {
+    match kind {
+        "track" | "arc" | "via" | "footprint" | "zone" => true,
+        // Includes raw graphics such as BoardTextBox that have no row kind.
+        _ => pour_layer(&raw["layer"]),
+    }
+}
 /// The item an update sends: zones without their fills (KiCad refills), a footprint or symbol without its body unless that changed.
 fn slim(kind: &str, mut raw: Value, body: bool) -> Value {
     if let Some(o) = raw.as_object_mut() {
-        if kind == "zone" { o.remove("filled_polygons"); }
+        if kind == "zone" {
+            // With no polygons, filled=true would describe a completed empty
+            // fill. Leave the protobuf bool at its default until KiCad refills.
+            o.remove("filled");
+            o.remove("filled_polygons");
+        }
         if (kind == "footprint" && !body) || kind == "symbol" { o.remove("definition"); }
     }
     raw
@@ -953,7 +1031,10 @@ fn build_for(item: &Value, board: bool) -> Result<Vec<Value>, String> {
             attrs::apply_symbol_attrs_from_spec(&mut s, v)?;
             vec![s] }
         "zone" => {
-            let pts = v["outline"].as_array().ok_or("zone.outline is [[x, y], ...] in mm (at least 3 points)")?;
+            if v.get("outline").is_some() && v.get("corners").is_some() { return Err("give either zone.outline or zone.corners".into()) }
+            let pts = v.get("outline").or_else(|| v.get("corners")).and_then(Value::as_array)
+                .ok_or("zone.outline (alias corners) is [[x, y], ...] in mm (at least 3 points)")?;
+            if v.get("teardrop").is_some() { return Err("zone.teardrop is unsupported. Use set on a pad for teardrops".into()) }
             if pts.len() < 3 { return Err("zone.outline needs at least 3 points".into()) }
             let mut nodes = Vec::new();
             for pt in pts {
@@ -969,33 +1050,19 @@ fn build_for(item: &Value, board: bool) -> Result<Vec<Value>, String> {
                 (Some(l), _) => zone_layers(&json!([l]))?,
                 _ => vec!["BL_F_Cu".to_string()],
             };
-            let mut is_keepout = false;
-            let flags = ["keepout", "keepout_tracks", "keepout_vias", "keepout_copper", "keepout_pads", "keepout_footprints"];
-            for key in flags {
-                if let Some(flag) = v.get(key) {
-                    let on = flag.as_bool().ok_or_else(|| format!("zone.{key} must be boolean"))?;
-                    is_keepout |= on || key != "keepout";
-                }
-            }
-            if is_keepout && v["keepout"] == false { return Err("keepout flags conflict with keepout: false".into()) }
             let mut settings = v.as_object().unwrap().clone();
-            settings.retain(|k, _| !matches!(k.as_str(), "layer" | "layers" | "outline") && !flags.contains(&k.as_str()));
+            settings.retain(|k, _| !matches!(k.as_str(), "layer" | "layers" | "outline" | "corners"));
+            let keepout = zone_keepout(&mut settings)?;
             if settings.contains_key("raw") { return Err("use @type for raw zone creation".into()) }
             let mut z = json!({
                 "@type": format!("{BT}Zone"),
                 "layers": ls,
                 "outline": {"polygons": [{"outline": {"nodes": nodes, "closed": true}}]},
             });
-            if is_keepout {
+            if let Some(flags) = keepout {
                 if settings.keys().any(|k| !matches!(k.as_str(), "name" | "priority")) { return Err("a keepout cannot have copper settings".into()) }
                 z["type"] = json!("ZT_RULE_AREA");
-                z["rule_area_settings"] = json!({
-                    "keepout_copper": v["keepout_copper"].as_bool().unwrap_or(true),
-                    "keepout_tracks": v["keepout_tracks"].as_bool().unwrap_or(true),
-                    "keepout_vias": v["keepout_vias"].as_bool().unwrap_or(true),
-                    "keepout_pads": v["keepout_pads"].as_bool().unwrap_or(false),
-                    "keepout_footprints": v["keepout_footprints"].as_bool().unwrap_or(false),
-                });
+                z["rule_area_settings"] = flags;
             } else {
                 let clearance = v["clearance"].as_f64().unwrap_or(0.2);
                 let min = v["min_thickness"].as_f64().or_else(|| v["min_width"].as_f64()).unwrap_or(0.2);
@@ -1149,19 +1216,20 @@ pub fn lib_scope_enum(s: &str) -> Result<&'static str, String> {
         _ => Err(format!("unknown library scope `{s}` (use project or global)")),
     }
 }
-/// The ops of a failing call that act outside its commit (`batch::is_nontransactional_verb`), which dropping the commit does not undo
+/// The ops of a failing call that act outside its commit (`batch::applied_outside_commit`), which dropping the commit does not undo
 /// (report 10), each with where it is kept: a rule is written to the board's .kicad_dru at once, the others are in KiCad's open
 /// document or project.
-pub fn kept_outside(ops: &[Value], path: &str) -> Vec<String> {
+fn kept_outside(ops: &[Value], applied: &[usize], path: &str) -> Vec<String> {
     let dru = format!("{}.kicad_dru", std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("the board's"));
-    ops.iter().map(verb).filter(|v| batch::is_nontransactional_verb(v)).map(|v| match v {
+    applied.iter().map(|&i| match verb(&ops[i]) {
+        "ipc" => format!("ipc {} (op {})", ops[i]["ipc"]["type"].as_str().unwrap_or(""), i + 1),
         "rule" => format!("rule (written to {dru})"),
         "netclass" => "netclass (in the project's net classes)".to_string(),
         "lib_table" => "lib_table (in the library table)".to_string(),
         "stackup" => "stackup (in the open board)".to_string(),
-        "lib_save" | "lib_import" => format!("{v} (in the project library)"),
-        "refill" | "import_netlist" | "page_settings" | "title_block" => format!("{v} (in the open document)"),
-        _ => v.to_string(),
+        v @ ("lib_save" | "lib_import") => format!("{v} (in the project library)"),
+        v @ ("refill" | "import_netlist" | "page_settings" | "title_block") => format!("{v} (in the open document)"),
+        v => v.to_string(),
     }).collect()
 }
 /// Build `ReloadLibrary` or `LoadAllLibraries` for one `reload_library` op.
@@ -1676,7 +1744,7 @@ pub fn cap_response(out: &mut Value, max_chars: usize, spill_dir: Option<&std::p
 pub fn full_type(ty: &str) -> String {
     let short = ty.rsplit('.').next().unwrap_or(ty);
     let pkg = match short {
-        "GetNets" | "GetItemsByNet" | "GetItemsByNetClass" | "GetConnectedItems" | "GetNetClassForNets" | "RefillZones" | "GetBoardStackup" | "GetBoardEnabledLayers" | "SetBoardEnabledLayers" | "GetBoardDesignRules" | "SetBoardDesignRules"
+        "GetNets" | "GetItemsByNet" | "GetItemsByNetClass" | "GetConnectedItems" | "GetNetClassForNets" | "RefillZones" | "GetBoardStackup" | "UpdateBoardStackup" | "GetBoardEnabledLayers" | "SetBoardEnabledLayers" | "GetBoardDesignRules" | "SetBoardDesignRules"
             | "GetCustomDesignRules" | "SetCustomDesignRules" | "GetBoardOrigin" | "SetBoardOrigin" | "GetPadShapeAsPolygon" | "FlipItems" | "PlaceFootprintFromLibrary" | "GetBoardBoundingBox" | "ImportNetlist" | "GetGraphicsDefaults" => B,
         "GetSchematicHierarchy" | "GetSchematicNetlist" | "PlaceSymbolFromLibrary" => S,
         "EditCustomRules" | "GetNotices" | "GetAgentChanges" | "UndoAgentChange" => "kiapi.backplane.coedit.",
@@ -1690,7 +1758,28 @@ pub fn full_type(ty: &str) -> String {
 
 // ---- the driver ------------------------------------------------------------------------------------------------------------
 
-struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
+#[derive(Clone, Default)]
+struct Refills {
+    all: bool,
+    zones: Vec<Value>,
+}
+
+impl Refills {
+    fn merge(&mut self, staged: Self) {
+        self.all |= staged.all;
+        if self.all {
+            self.zones.clear();
+        } else if self.zones.is_empty() {
+            self.zones = staged.zones;
+        } else {
+            for id in staged.zones {
+                if !self.zones.contains(&id) { self.zones.push(id); }
+            }
+        }
+    }
+}
+
+struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
     /// The commit's name, any earlier commit split state, any KIIDs left ambiguous after an incomplete rollback, and each new symbol as KiCad itself places it (by its add entry's text).
     message: String, split_state: batch::SplitState, ambiguous_retained: Vec<String>, templates: std::collections::HashMap<String, Value>,
     /// The root schematic's folder and the files of the sheets this call made (absolute).
@@ -1698,6 +1787,10 @@ struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board:
     /// The call is one stackup op and nothing else, and it saves: nothing of the call is in KiCad's memory, so a KiCad that cannot write
     /// a stackup may be answered through the saved file (`stackup_by_file`). Else why not.
     stackup_file: Result<(), &'static str>,
+    /// A live layer or stackup change cannot be rolled back by CMA_DROP.
+    stackup_unconfirmed: bool,
+    /// EndCommit consumed the ID. A later no-op drop cannot confirm its outcome.
+    commit_unconfirmed: bool,
     /// The new symbols of this call by reference (their templates: where their pins are), the parts it added or exchanged (the answer names
     /// their nets), whether LoadAllLibraries was sent (once; headless it starts a load, the live editor refuses it), and how long apart a
     /// library's status is asked while it loads.
@@ -1712,8 +1805,12 @@ struct Run<'a> { edit_id: u64, c: &'a dyn Call, path: String, doc: Value, board:
     vacated: Vec<(String, f64, f64)>,
     /// What the saved sheet files must show (reference, property, text), and how many updates KiCad deferred (the person is editing those items).
     expect: Vec<(String, String, String)>, deferred: usize,
-    /// Copper moved or was added (a route, a placement, a track): every zone is refilled before the save, so no pour is left over the new copper.
-    refill_all: bool,
+    /// Only committed or immediate changes can require a refill during recovery.
+    refill: Refills,
+    /// Follows the active item commit through CMA_COMMIT or CMA_DROP.
+    staged_refill: Refills,
+    /// A failed mid-batch fill must not let split-commit recovery save stale copper.
+    refill_failed: bool,
     /// Schematic `add` quality tracking for wall-of-labels lint.
     sch_added: bool, symbols_added: usize, pin_stubs_added: usize, explicit_wires_added: usize,
     /// Per-step timeouts and overall wall-clock deadline for this `kicad_edit` call.
@@ -1820,6 +1917,7 @@ fn op_doc(v: &str) -> Option<&'static describe::OpDoc> { describe::all(EXTRA).fi
 /// What an op object that names no verb is told: the nearest verb, the valid ones, and the describe call.
 fn unknown_op(op: &Value) -> String { let keys: Vec<&str> = op.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect(); describe::unknown_op(&keys, &verbs().collect::<Vec<_>>()) }
 mod route;
+mod placement;
 fn verb(op: &Value) -> &'static str { op.as_object().and_then(|o| verbs().find(|v| o.contains_key(*v))).unwrap_or("") }
 /// A selector from an op's target: an object as it is; text or a list of texts are references of the document's parts.
 fn selector(target: &Value, board: bool) -> Value {
@@ -1881,17 +1979,52 @@ impl Run<'_> {
         self.cache.insert(kind.into(), out.clone());
         Ok(out)
     }
-    /// Every zone refilled (#1224). In the embedded editor KiCad fills `RefillZones` with no zones after the request ends (CallAfter
-    /// zoneFillAll, bp.13.1 api_handler_pcb.cpp), outside the request's actor: the fill came back as the person's "Fill Zone(s)" edit, and it
-    /// could land after the save that followed. Named, the same handler fills them within the request, as this agent, before its answer and
-    /// so before the save. Only copper pours and teardrops are named (KiCad refuses a rule area by id); none: nothing to fill, nothing sent.
-    /// Never the empty list there. A headless KiCad fills the empty list within the request (no frame: FillAllZones at once): left as it was.
+    /// Called after committing edits, before reading copper islands or saving.
+    /// A route that adds or removes copper will schedule another fill.
+    async fn refill_pending(&mut self) -> Result<(), String> {
+        if self.refill.all {
+            self.refill.zones.clear();
+            self.refill_every_zone().await?;
+            // Even in embedded mode, where we named each fillable zone.
+            self.refill.all = false;
+        } else if !self.refill.zones.is_empty() {
+            let ids = std::mem::take(&mut self.refill.zones);
+            self.refill_zones(ids).await?;
+        }
+        Ok(())
+    }
+    /// Automatic post-commit refill. Keep the named-zone workaround for older
+    /// embedded editors that deferred FillAllZones past the save (#1224).
     async fn refill_every_zone(&mut self) -> Result<(), String> {
-        if self.c.served() != Some(super::ipc::EMBEDDED) { return self.c.call(&format!("{B}RefillZones"), json!({"board": self.doc, "zones": []})).await.map(|_| ()) }
+        if self.c.served() != Some(super::ipc::EMBEDDED) { return self.refill_zones(vec![]).await }
         self.cache.remove("zone");
-        let ids: Vec<Value> = self.items("zone").await?.iter().map(|(z, _)| z).filter(|z| fillable(z)).map(|z| json!({"value": z["id"]["value"].clone()})).collect();
+        let ids: Vec<Value> = self.items("zone").await?.iter().map(|(z, _)| z).filter(|z| fillable(z))
+            .map(|z| json!({"value": z["id"]["value"].clone()})).collect();
         if ids.is_empty() { return Ok(()) }
-        self.c.call(&format!("{B}RefillZones"), json!({"board": self.doc, "zones": ids})).await.map(|_| ())
+        self.refill_zones(ids).await
+    }
+    /// An explicit refill-all must reach KiCad as an empty list. The pinned
+    /// handler also regenerates teardrops and generators within that request.
+    async fn refill_zones(&mut self, ids: Vec<Value>) -> Result<(), String> {
+        self.c.call(&format!("{B}RefillZones"), json!({"board": self.doc, "zones": ids})).await?;
+        self.refilled(&ids);
+        Ok(())
+    }
+    /// Consume only the work this fill covered. A raw fill can run during a
+    /// commit and see in-place edits (e.g. a moved footprint). Those zones
+    /// must be refreshed even if the item commit is subsequently dropped.
+    fn refilled(&mut self, ids: &[Value]) {
+        self.cache.clear();
+        if ids.is_empty() {
+            self.refill = self.staged_refill.clone();
+        } else if !self.refill.all {
+            self.refill.zones.retain(|id| !ids.contains(id));
+            for id in ids {
+                if self.staged_refill.all || self.staged_refill.zones.contains(id) {
+                    self.refill.zones.push(id.clone());
+                }
+            }
+        }
     }
     /// The raw items a selector picks, each with its sheet.
     async fn pick(&mut self, sel: &Value) -> Result<Vec<(Value, Value)>, String> {
@@ -1958,9 +2091,13 @@ impl Run<'_> {
         }
     }
     async fn end(&mut self, action: &str, message: &str) -> Result<(), String> {
+        let staged = std::mem::take(&mut self.staged_refill);
         let Some(id) = self.commit.take() else { return Ok(()) };
         self.staged = false; self.replaced.clear();
-        self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": action, "message": message})).await.map(|_| ())
+        self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": action, "message": message})).await
+            .inspect_err(|_| self.commit_unconfirmed = true)?;
+        if action == "CMA_COMMIT" { self.refill.merge(staged); }
+        Ok(())
     }
     /// One thing placed by KiCad from its library in a commit that is dropped: the item as KiCad makes it (a symbol's reference and value where
     /// the library has them, a footprint's pads where they land). KiCad answers "not found" both for an item its library lacks and for one
@@ -1978,7 +2115,8 @@ impl Run<'_> {
             }
             let id = self.begin_commit().await?;
             let made = self.c.call(ty, msg.clone()).await;
-            self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": "CMA_DROP"})).await?;
+            self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": "CMA_DROP"})).await
+                .inspect_err(|_| self.commit_unconfirmed = true)?;
             let e = match made { Ok(v) => return Ok(v["item"].clone()), Err(e) if e.contains("not found") => e, Err(e) => return Err(e) };
             if !self.lib_kicked { self.lib_kicked = true; let _ = self.c.call(&format!("{C}LoadAllLibraries"), json!({})).await; }
             // both kinds: they load on one thread pool, and the symbol load (Choose Symbol's first) can hold every worker while the
@@ -2235,12 +2373,22 @@ impl Run<'_> {
         let nets = self.c.call(&format!("{B}GetNets"), json!({"board": self.doc})).await?;
         let names: Vec<Value> = nets["nets"].as_array().into_iter().flatten().filter(|n| n["name"].as_str().is_some_and(|s| !s.is_empty())).map(|n| json!({"name": n["name"]})).collect();
         let classes = self.c.call(&format!("{B}GetNetClassForNets"), json!({"net": names})).await?["classes"].clone();
-        Ok((super::kroute::Board::from_raw(&enabled, &raw[0], &raw[1], &raw[2], &raw[3], &raw[4], &raw[5], &rules["rules"]["constraints"], &classes), classes))
+        let fps = self.routing_footprints(&raw[0]).await?;
+        Ok((super::kroute::Board::from_raw(&enabled, fps, &raw[1], &raw[2], &raw[3], &raw[4], &raw[5], &rules["rules"]["constraints"], &classes), classes))
     }
     /// Update raw items, each on its own sheet.
     async fn update(&mut self, kind: &str, items: Vec<(Value, Value, bool)>) -> Result<Value, String> {
+        // A zone's priority, net, outline or clearance can change its neighbors.
+        // Only target the selection by ID when it already covers every zone.
+        // The selector cached the complete list and begin_update clears it.
+        if kind == "zone" && self.cache.get("zone").is_none_or(|zones| zones.len() != items.len()) {
+            self.staged_refill.all = true;
+        }
         self.begin_update().await?;
         if kind == "footprint" {
+            // A footprint's fields can appear anywhere on the board through
+            // substitutions such as ${R1:VALUE}, including on other footprints.
+            self.staged_refill.all = true;
             for (raw, _, _) in &items { self.replaced.insert(text3(&raw["reference_field"]).to_string()); }
         }
         let n = items.len(); let mut by: Vec<(Value, Vec<Value>)> = vec![];
@@ -2248,7 +2396,10 @@ impl Run<'_> {
         let rows: Vec<Value> = items.iter().take(SHOWN).map(|(raw, _, _)| { let mut r = row(kind, raw, fields); if let Some(o) = r.as_object_mut() { o.remove("id"); } r }).collect();
         let only = std::mem::take(&mut self.only);
         for (raw, sheet, body) in items {
-            if kind == "zone" { if raw["type"] == "ZT_RULE_AREA" { self.refill_all = true } else { self.refill.push(raw["id"].clone()) } }
+            if kind == "zone" && !self.staged_refill.all {
+                if matches!(raw["type"].as_str(), Some("ZT_RULE_AREA" | "ZT_GRAPHICAL")) { self.staged_refill.all = true }
+                else { self.staged_refill.zones.push(raw["id"].clone()) }
+            }
             // one field of a footprint, as that field's text alone (the fixed API keeps the rest of the field and of the part)
             let it = if !only.is_empty() { let mut p = json!({"@type": raw["@type"], "id": raw["id"]}); for k in &only { p[*k] = json!({"text": {"text": {"text": raw[*k]["text"]["text"]["text"]}}}) } p } else { slim(kind, raw, body) };
             match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.push(it), None => by.push((sheet, vec![it])) }
@@ -2288,7 +2439,7 @@ impl Run<'_> {
                 }
                 if rows.len() < SHOWN { rows.push(row("footprint", item, false)) }
             }
-            self.refill_all = true;
+            self.staged_refill.all = true;
         }
         let changed = if ids.len() <= SHOWN { json!(rows) } else { json!(ids.len()) };
         Ok(if target.is_some() { json!({"updated": changed}) } else { json!({"flipped": changed}) })
@@ -2298,7 +2449,7 @@ impl Run<'_> {
     /// (`stackup_file`), and KiCad itself says the document is unmodified (an earlier call's `save: false`, a raw commit). What cannot be
     /// ruled out is refused with nothing changed, never saved on the agent's behalf.
     async fn stackup_by_file(&mut self, arg: &Value) -> Result<Value, String> {
-        const NO: &str = "this KiCad has no stackup write (UpdateBoardStackup), and the stackup was not written to the saved board instead";
+        const NO: &str = "this change requires a guarded file edit (removing layers or missing live support), and the stackup was not written to the saved board instead";
         if let Err(why) = self.stackup_file { return Err(format!("{NO}: {why}. The stackup was not changed")) }
         match self.c.call(&format!("{C}GetDocumentModifiedState"), json!({"document": self.doc})).await {
             Ok(r) if r["state"] == "DMS_UNMODIFIED" => {}
@@ -2310,7 +2461,7 @@ impl Run<'_> {
         let mut v = done["results"][0].clone();
         if done["changed"] == json!(true) {
             if let Err(e) = self.reload_from_file().await { return Err(format!("{} ({}), but KiCad did not read the board again: {e}. The file has the new stackup; do not send the op again: {{revert: true}} makes KiCad read it", STACKUP_FILE_WRITTEN, self.path)) }
-            v["written"] = json!("to the saved board file (this KiCad has no stackup write), which KiCad read again");
+            v["written"] = json!("to the saved board file, which KiCad read again");
         }
         Ok(v)
     }
@@ -2333,8 +2484,8 @@ impl Run<'_> {
         }
         self.cache.clear();
         self.sheets = None;
-        self.refill.clear();
-        self.refill_all = false;
+        self.refill = Refills::default();
+        self.stackup_unconfirmed = false;
         self.expect.clear();
         self.wrote = false;
         Ok(())
@@ -2375,13 +2526,18 @@ impl Run<'_> {
             // file, which KiCad then reads again (nothing of this call is in its memory)
             "stackup" => {
                 let arg = &op["stackup"];
-                if !stackup::writes(arg) { return stackup::run(self.c, &self.doc, arg).await }
-                self.settle(i).await?;
-                match stackup::run(self.c, &self.doc, arg).await {
-                    Ok(v) => { self.wrote = true; Ok(v) }
-                    Err(e) if e == stackup::NEEDS_FILE => self.stackup_by_file(arg).await,
-                    Err(e) => Err(e),
+                if stackup::writes(arg) { self.settle(i).await?; }
+                let mut write_started = false;
+                let result = stackup::run(self.c, &self.doc, arg, &mut write_started).await;
+                if write_started {
+                    self.stackup_unconfirmed = result.is_err();
+                    self.wrote = true;
+                    self.refill.all = true;
+                    self.cache.clear();
+                } else if matches!(&result, Err(e) if e == stackup::NEEDS_FILE) {
+                    return self.stackup_by_file(arg).await;
                 }
+                result
             }
             // the library tables and the libraries' own entries: never the document's commit, never its save
             "lib_table" => { let doc_path = self.c.routed(&self.path); libtable::run(self.c, &doc_path, &op["lib_table"], self.board).await }
@@ -2472,7 +2628,7 @@ impl Run<'_> {
                             self.items("footprint").await?
                         };
                         let (mod_fps, expected_pads) = attrs::apply_pads_on_footprints(fps, &psel, &with_val)?;
-                        self.refill_all = true;
+                        self.staged_refill.all = true;
                         let before = self.deferred;
                         self.begin().await?;
                         let mut by: Vec<(Value, Vec<Value>)> = vec![];
@@ -2551,7 +2707,7 @@ impl Run<'_> {
                     return Err("a symbol's library symbol (raw definition, its library id) is not changed by set: KiCad's update of a placed symbol keeps it. Delete the symbol and add the other one (add {symbol: {lib, ref, at}}), then join its pins again".into()) }
                 let mut ups = vec![];
                 let swap = if kind == "footprint" { with.remove("footprint") } else { None };
-                if let Some(lib) = &swap { let lib = lib.as_str().ok_or("footprint is Library:Footprint")?.to_string(); self.settle(i).await?; self.refill_all = true;
+                if let Some(lib) = &swap { let lib = lib.as_str().ok_or("footprint is Library:Footprint")?.to_string(); self.settle(i).await?;
                     let mut done = vec![]; for (raw, sheet) in &picked { self.added.push(text3(&raw["reference_field"]).to_string()); done.push((self.swap(raw, &lib).await?, sheet.clone())) }
                     if with.is_empty() { let mut pads: Vec<Value> = done.iter().flat_map(|(f, _)| pad_rows(f)).map(|mut p| { if let Some(o) = p.as_object_mut() { o.remove("id"); o.remove("pin"); } p }).collect();
                         let n = done.len(); self.update_body("footprint", done).await?;
@@ -2567,7 +2723,12 @@ impl Run<'_> {
                     let mut w = with.clone();
                     if let Some((dx, dy)) = op.get("by").map(|b| pair(b).ok_or("by is [dx, dy] in mm")).transpose()? { let at = row(&kind, &raw, false); let k = if at.get("at").is_some() { "at" } else { return Err(format!("a {kind} moves with set: from/to")) };
                         let (x, y) = pair(&at[k]).unwrap_or((0.0, 0.0)); w.insert("at".into(), json!([x + dx, y + dy])); }
+                    // Check both layers for graphics moved to or from copper.
+                    // update() handles footprints and zones for all selectors.
+                    let geometry = self.board && !matches!(kind.as_str(), "zone" | "footprint");
+                    let affected_before = geometry && affects_pours(&kind, &raw);
                     let body = apply(&kind, &mut raw, &Value::Object(w))?;
+                    if affected_before || (geometry && affects_pours(&kind, &raw)) { self.staged_refill.all = true }
                     if kind == "symbol" { let r = text2(&raw["reference_field"]).to_string(); self.planned.remove(&r); if (v == "move" || with.contains_key("at") || with.contains_key("rot")) && !self.added.contains(&r) { self.added.push(r.clone()) }
                         if let Some(x) = with.get("value").and_then(Value::as_str) { self.expect.push((r.clone(), "Value".into(), x.into())) }
                         if let Some(x) = with.get("footprint").and_then(Value::as_str) { self.expect.push((r.clone(), "Footprint".into(), x.into())) }
@@ -2633,6 +2794,7 @@ impl Run<'_> {
                 for it in &list { let sheet = self.sheet(if it["sheet"].is_null() { &op["sheet"] } else { &it["sheet"] }).await?;
                     let raws = match self.templates.get(&it.to_string()) { Some(t) if !self.field_fixes => vec![placed(t, &it["symbol"])], _ => build_for(it, self.board)? }; match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.extend(raws), None => by.push((sheet, raws)) } }
                 for (sheet, raws) in by {
+                    if self.board && raws.iter().any(|r| affects_pours(kind_of(r), r)) { self.staged_refill.all = true }
                     let r = self.c.call(&format!("{C}CreateItems"), json!({"header": self.header(&sheet), "items": raws})).await?;
                     if let Some(bad) = status_bad(&r, "created_items") { return Err(bad) }
                     for i in r["created_items"].as_array().into_iter().flatten() { let k = kind_of(&i["item"]); if k.is_empty() { ids.push(json!({"id": i["item"]["id"]["value"]})); continue }
@@ -2644,7 +2806,6 @@ impl Run<'_> {
                         else if list.len() > 6 && matches!(k, "wire" | "junction" | "label") { quiet += 1; continue }
                         ids.push(rw) }
                 }
-                if self.board && list.iter().any(|it| it["track"].is_object() || it["via"].is_object() || it["zone"].is_object()) { self.refill_all = true }
                 let total_ids = ids.len();
                 let mut out = if total_ids > CAP_ITEMS {
                     ids.truncate(CAP_ITEMS);
@@ -2658,11 +2819,17 @@ impl Run<'_> {
             }
             "delete" => {
                 let spec = batch::parse_delete(op, self.board)?;
+                // A bare ID doesn't tell us what was removed. In that case
+                // conservatively refresh pours after a successful board delete.
+                let mut refill = self.board;
                 let ids: Vec<(Value, Value)> = match spec.target {
                     batch::DeleteTarget::Selector(sel) => {
                         // what this call added a moment ago is in the document only once its commit has ended (#1192: add then delete by ref)
                         self.settle(i).await?;
-                        self.pick(&sel).await?.into_iter().map(|(raw, sheet)| (raw["id"].clone(), sheet)).collect()
+                        let picked = self.pick(&sel).await?;
+                        let kind = sel["kind"].as_str().unwrap_or("");
+                        refill = self.board && picked.iter().any(|(raw, _)| affects_pours(kind, raw));
+                        picked.into_iter().map(|(raw, sheet)| (raw["id"].clone(), sheet)).collect()
                     }
                     batch::DeleteTarget::Ids(list) => {
                         let sheet = self.sheet(&op["sheet"]).await?;
@@ -2681,6 +2848,7 @@ impl Run<'_> {
                     let r = self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&sheet), "item_ids": ids})).await?;
                     n += batch::check_delete_response(&r, sent_n, spec.optional)?;
                 }
+                if n > 0 && refill { self.staged_refill.all = true }
                 Ok(json!({"deleted": n}))
             }
             "corridor" => {
@@ -2693,7 +2861,14 @@ impl Run<'_> {
                 use super::kroute as kr;
                 let pats: Vec<String> = match &op["route"] { Value::String(s) => vec![s.clone()], Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(), _ => vec![] };
                 if pats.is_empty() || !self.board { return Err("route takes a board's net names: \"/LED*\" or [\"/SDA\", \"/SCL\"]".into()) }
-                self.settle(i).await?; let (mut board, classes) = self.model().await?;
+                self.settle(i).await?;
+                // KiCad can keep the previous filled polygons after a change
+                // such as a copper-only keepout. Never infer connectivity from them.
+                self.refill_pending().await.map_err(|e| {
+                    self.refill_failed = true;
+                    format!("zone refill before routing failed: {e}")
+                })?;
+                let (mut board, classes) = self.model().await?;
                 let mut nets: Vec<String> = classes.as_object().into_iter().flatten().map(|(n, _)| n.clone()).filter(|n| pats.iter().any(|p| net_match(p, n))).collect();
                 let mut of_parts: Vec<String> = vec![];
                 // a part ("R3") or one of its pads ("R3.2") stands for the nets on it
@@ -2702,10 +2877,7 @@ impl Run<'_> {
                     if of.is_empty() { return Err(format!("no net or part matches `{p}`")) } for n in of { if !of_parts.contains(&n) { of_parts.push(n.clone()) } if !nets.contains(&n) { nets.push(n) } } }
                 // a part named here has its pads made clean: another net's track that now lies on one of them (a footprint was exchanged, a part
                 // moved) is taken up with its whole net and routed again
-                let mut crossing: Vec<String> = vec![];
-                for p in &pats { for pad in board.items.iter().filter(|i| i.kind == kr::Kind::Pad && i.of.0 == *p) { let need = board.net_clearance(&pad.net); let pts = pad.shape.samples(0.1);
-                    for o in board.items.iter().filter(|o| matches!(o.kind, kr::Kind::Track | kr::Kind::Via) && !o.net.is_empty() && o.net != pad.net && o.layers & pad.layers != 0) {
-                        if !crossing.contains(&o.net) && (pts.iter().any(|q| o.shape.dist(*q) < need - 1e-6) || pad.shape.dist(o.shape.anchor(pts[0])) < need - 1e-6) { crossing.push(o.net.clone()) } } } }
+                let mut crossing = board.crossing_nets(&pats);
                 for n in &crossing { if !nets.contains(n) { nets.push(n.clone()) } }
                 let atomic = op.get("atomic").map(|v| v.as_bool().ok_or("route atomic must be boolean")).transpose()?.unwrap_or(false);
                 let rip = if op["ripup"].as_bool().unwrap_or(false) { nets.clone() } else { crossing.clone() };
@@ -2719,7 +2891,7 @@ impl Run<'_> {
                 nets.sort_by(|a, z| span(a).partial_cmp(&span(z)).unwrap_or(std::cmp::Ordering::Equal));
                 let ws: Vec<f64> = nets.iter().map(|n| width(n)).collect(); if let Some(k) = ws.iter().position(|w| *w <= 0.0) { return Err(format!("{} has no track width: give width", nets[k])) }
                 let wof: std::collections::HashMap<String, f64> = nets.iter().cloned().zip(ws).collect(); let copper = board.layers.clone();
-                let stands: Vec<kr::Item> = board.items.iter().filter(|i| matches!(i.kind, kr::Kind::Pad | kr::Kind::Via) && self.vacated.iter().any(|v| v.0 == i.net)).cloned().collect();
+                let mut stands: Vec<kr::Item> = board.items.iter().filter(|i| matches!(i.kind, kr::Kind::Pad | kr::Kind::Via) && self.vacated.iter().any(|v| v.0 == i.net)).cloned().collect();
                 let left = self.deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() { return Err(format!("kicad_edit timed out after {} before board routing", fmt_dur(self.timeouts.total))) }
                 let route_limit = route_budget(op["budget"].as_f64(), self.timeouts.route, left);
@@ -2750,18 +2922,19 @@ impl Run<'_> {
                         if n == 0 || next == order { break } order = next }
                     let best = best.unwrap_or_default();
                     let unrouted: Vec<String> = all.into_iter().filter(|n| !best.iter().any(|(net, _)| net == n)).collect();
-                    (best, wof, budgeted, unrouted) })).await;
+                    (best, wof, budgeted, unrouted, board) })).await;
                 record_duration(self.edit_id, "compute", "route", route_started, match &route_result {
                     Err(_) => "timeout", Ok(Err(_)) => "error",
-                    Ok(Ok((_, _, true, _))) => "budget_exhausted", _ => "ok",
+                    Ok(Ok((_, _, true, _, _))) => "budget_exhausted", _ => "ok",
                 });
-                let (res, wof, budgeted, unrouted) = route_result
+                let (res, wof, budgeted, unrouted, board) = route_result
                     .map_err(|_| format!("board routing timed out after {} (try routing fewer nets per kicad_edit call)", fmt_dur(route_limit)))?
                     .map_err(|e| format!("the router stopped: {e}"))?;
                 let (mut items, mut routed, mut failed) = (vec![], vec![], vec![]);
                 for (net, r) in res { let (r, why) = match r { Ok(r) => (r, None), Err((r, e)) => (r, Some(e)) };
                     for (a, z, l) in &r.tracks { items.push(json!({"@type": format!("{BT}Track"), "start": to_xy(a.0, a.1), "end": to_xy(z.0, z.1), "width": {"value_nm": nm(wof[&net])}, "layer": layer_enum(&copper[*l]), "net": {"name": net}})) }
                     for (p, s) in &r.vias { let (a, z) = (layer_enum(&copper[s.from]), layer_enum(&copper[s.to]));
+                        if !self.vacated.is_empty() { stands.push(s.item_at(*p, &net, &copper)); }
                         // like one of the board's own vias of that kind where it has one (its filling, capping and tenting), else a plain one
                         let mut v = if s.like.is_object() && via.is_none() { let mut v = s.like.clone(); if let Some(o) = v.as_object_mut() { o.remove("id"); o.remove("parent"); } v }
                             else { json!({"@type": format!("{BT}Via"), "type": s.ty, "pad_stack": {"type": "PST_NORMAL", "layers": [a, z], "drill": {"start_layer": a, "end_layer": z, "diameter": to_xy(s.drill, s.drill), "shape": "DS_CIRCLE"}, "copper_layers": [{"layer": "BL_F_Cu", "shape": "PSS_CIRCLE", "size": to_xy(s.size, s.size)}]}}) };
@@ -2797,24 +2970,46 @@ impl Run<'_> {
                     let mut old: Vec<(Value, kr::P, kr::P, f64, String, bool)> = self.items("track").await?.into_iter().map(|(r, _)| r).filter(|r| r["net"]["name"].as_str().is_some_and(|n| self.vacated.iter().any(|x| x.0 == n) && !rip.iter().any(|x| x == n)))
                         .map(|r| { let (a, z, w, l) = (pt(&r["start"]), pt(&r["end"]), mm(&r["width"]["value_nm"]), format!("{}|{}", r["net"]["name"].as_str().unwrap_or(""), r["layer"].as_str().unwrap_or(""))); (r, a, z, w, l, true) }).collect();
                     let new: Vec<(kr::P, kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Track"))).map(|i| (pt(&i["start"]), pt(&i["end"]), mm(&i["width"]["value_nm"]), format!("{}|{}", i["net"]["name"].as_str().unwrap_or(""), i["layer"].as_str().unwrap_or("")))).collect();
-                    let vias: Vec<(kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Via"))).map(|i| (pt(&i["position"]), mm(&i["pad_stack"]["copper_layers"][0]["size"]["x_nm"]) / 2.0, i["net"]["name"].as_str().unwrap_or("").to_string())).collect();
                     for _ in 0..40 { let mut changed = false;
-                        for k in 0..old.len() { if !old[k].5 { continue } let (a, z, w, key) = (old[k].1, old[k].2, old[k].3, old[k].4.clone()); let net = key.split('|').next().unwrap_or("").to_string();
+                        for k in 0..old.len() { if !old[k].5 { continue } let (a, z, w, key) = (old[k].1, old[k].2, old[k].3, old[k].4.clone());
+                            let Some((net, layer)) = key.rsplit_once('|') else { continue };
                             // only a track with an end where a pad stood (or where a track taken away for that ended)
-                            let ends: Vec<bool> = [a, z].iter().map(|e| open.iter().any(|o| o.0 == net && o.1.dist(*e) < 0.02)).collect(); if !ends[0] && !ends[1] { continue } let li = copper.iter().position(|c| layer_enum(c) == key.split('|').nth(1).unwrap_or(""));
+                            let ends: Vec<bool> = [a, z].iter().map(|e| open.iter().any(|o| o.0 == net && o.1.dist(*e) < 0.02)).collect(); if !ends[0] && !ends[1] { continue }
+                            let Some(li) = copper.iter().position(|c| layer_enum(c) == layer) else { continue };
                             // where along it (0 at its start, 1 at its end) something of its net joins it: another track's end, a pad, a via
                             let mut at: Vec<f64> = vec![]; let len = a.dist(z).max(1e-9); let along = |q: kr::P| (((q.0 - a.0) * (z.0 - a.0) + (q.1 - a.1) * (z.1 - a.1)) / (len * len)).clamp(0.0, 1.0);
                             for (j, o) in old.iter().enumerate() { if j != k && o.5 && o.4 == key { for q in [o.1, o.2] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.1, o.2) <= o.3 / 2.0 + 1e-3 { at.push(t) } } } }
                             for o in new.iter().filter(|o| o.3 == key) { for q in [o.0, o.1] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.0, o.1) <= o.2 / 2.0 + 1e-3 { at.push(t) } } }
-                            for s in stands.iter().filter(|s| s.net == net && li.map_or(true, |l| s.layers & 1 << l != 0)) { let c = s.shape.anchor(a); let n = kr::P(a.0 + (z.0 - a.0) * along(c), a.1 + (z.1 - a.1) * along(c)); if s.shape.dist(n) <= 1e-3 { at.push(along(c)) } for (q, t) in [(a, 0.0), (z, 1.0)] { if s.shape.dist(q) <= 1e-3 { at.push(t) } } }
-                            for (c, r, vn) in vias.iter().filter(|v| v.2 == net) { if kr::seg_dist(*c, a, z) <= *r { at.push(along(*c)) } }
+                            for s in stands.iter().filter(|s| s.net == net) {
+                                let mask = s.layers & (1 << li);
+                                for (_, shape, copper) in s.shape.pieces(mask) {
+                                    if !copper { continue }
+                                    let t = along(shape.anchor(a));
+                                    let n = kr::P(a.0 + (z.0 - a.0) * t, a.1 + (z.1 - a.1) * t);
+                                    if shape.dist(n) <= 1e-3 { at.push(t) }
+                                    for (q, end) in [(a, 0.0), (z, 1.0)] {
+                                        if shape.dist(q) <= 1e-3 { at.push(end) }
+                                    }
+                                }
+                            }
                             let (lo, hi) = at.iter().fold((f64::MAX, f64::MIN), |m, t| (m.0.min(*t), m.1.max(*t)));
                             // (the end that stood on the pad is the one cut back; the other end stays as it is)
                             let (lo, hi) = (if ends[0] { lo } else { 0.0 }, if ends[1] { hi } else { 1.0 });
-                            if at.is_empty() || (hi - lo) * len < 0.01 { old[k].5 = false; gone.push(old[k].0["id"].clone()); changed = true; for (e, was) in [(a, ends[0]), (z, ends[1])] { if !was { open.push((net.clone(), e)) } } continue }
-                            if (ends[0] && lo * len > 0.01) || (ends[1] && (1.0 - hi) * len > 0.01) {
-                                let (na, nz) = (kr::P(a.0 + (z.0 - a.0) * lo, a.1 + (z.1 - a.1) * lo), kr::P(a.0 + (z.0 - a.0) * hi, a.1 + (z.1 - a.1) * hi));
-                                old[k].1 = na; old[k].2 = nz; old[k].0["start"] = to_xy(na.0, na.1); old[k].0["end"] = to_xy(nz.0, nz.1); cut.retain(|c: &Value| c["id"] != old[k].0["id"]); cut.push(old[k].0.clone()); changed = true }
+                            let remove = at.is_empty() || (hi - lo) * len < 0.01;
+                            if !remove && lo * len <= 0.01 && (1.0 - hi) * len <= 0.01 { continue }
+                            // Test the actual rounded IPC endpoints against the same islands used by the router.
+                            let point = |t: f64| to_xy(a.0 + (z.0 - a.0) * t, a.1 + (z.1 - a.1) * t);
+                            let replacement = (!remove).then(|| (point(lo), point(hi)));
+                            let kept = replacement.as_ref().map(|(u, v)| kr::Shape::Capsule(pt(u), pt(v), w / 2.0));
+                            if board.loses_pour_contact(net, li, &kr::Shape::Capsule(a, z, w / 2.0), kept.as_ref()) { continue }
+                            changed = true;
+                            if let Some((na, nz)) = replacement {
+                                old[k].1 = pt(&na); old[k].2 = pt(&nz); old[k].0["start"] = na; old[k].0["end"] = nz;
+                                cut.retain(|c: &Value| c["id"] != old[k].0["id"]); cut.push(old[k].0.clone());
+                            } else {
+                                old[k].5 = false; gone.push(old[k].0["id"].clone());
+                                for (e, was) in [(a, ends[0]), (z, ends[1])] { if !was { open.push((net.to_string(), e)) } }
+                            }
                         }
                         if !changed { break } }
                     cut.retain(|c| !gone.contains(&c["id"]));
@@ -2848,13 +3043,13 @@ impl Run<'_> {
                 cut.retain(|v| !broken.iter().any(|t| t["id"] == v["id"]));
                 broken.extend(cut);
                 if !broken.is_empty() {
-                    self.begin().await?; self.refill_all = true;
+                    self.begin().await?; self.staged_refill.all = true;
                     let r = self.c.call(&format!("{C}UpdateItems"), json!({"header": self.header(&Value::Null), "items": broken})).await?;
                     route::check_items(&r, "updated_items", broken.len())?;
                     self.deferred += r["updated_items"].as_array().into_iter().flatten().filter(|i| i["status"]["code"] == "ISC_DEFERRED").count();
                 }
                 if !items.is_empty() {
-                    self.begin().await?; self.refill_all = true;
+                    self.begin().await?; self.staged_refill.all = true;
                     let r = self.c.call(&format!("{C}CreateItems"), json!({"header": self.header(&Value::Null), "items": items})).await?;
                     route::check_items(&r, "created_items", items.len())?;
                     if !failed.is_empty() { route::partial_ids(&mut failed, &items, &r) }
@@ -2927,6 +3122,7 @@ impl Run<'_> {
                 }
                 Ok(json!({"checks": rows}))
             }
+            "place_board" => self.place_board(op).await,
             "place" => {
                 use super::kroute as kr;
                 let pairs: Vec<(String, String)> = match &op["place"] { Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect(), Value::String(s) => vec![(s.clone(), op["near"].as_str().unwrap_or("").to_string())], _ => vec![] };
@@ -2945,25 +3141,31 @@ impl Run<'_> {
                     if mine.iter().any(|i| i.layers & t.layers == 0) { return Err(format!("{r} is not on {target}'s side of the board: flip it first with the flip op")) }
                     let turns: Vec<f64> = (0..4).map(|k| norm(trot + 90.0 * k as f64 - rot)).collect();
                     let (by, turn, d) = kr::place(&board, &r, &pad, at, t.shape.pad_center(), within, &turns)?;
-                    for it in board.items.iter_mut().filter(|i| i.kind == kr::Kind::Pad && i.of.0 == r) { it.shape = it.shape.moved(at, turn, by) }
+                    board.move_pads(&r, at, turn, by);
                     for c in board.courtyards.iter_mut().filter(|c| c.0 == r) { if let kr::Shape::Poly(v) = kr::Shape::Poly(c.2.clone()).moved(at, turn, by) { c.2 = v } }
                     let (x, y, nr) = (((at.0 + by.0) * 1e4).round() / 1e4, ((at.1 + by.1) * 1e4).round() / 1e4, norm(rot + turn));
                     apply("footprint", &mut raw, &json!({"at": [x, y], "rot": nr}))?;
                     rows.push(json!({"ref": r, "at": [x, y], "rot": nr, "layer": layer_name(raw["layer"].as_str().unwrap_or("")), "pad": pad, "near": target, "distance": (d * 1000.0).round() / 1000.0})); ups.push((raw, Value::Null, false));
                 }
-                self.update("footprint", ups).await?; self.refill_all = true;
+                self.update("footprint", ups).await?;
                 let placed_total = rows.len();
                 if placed_total > CAP_ITEMS { rows.truncate(CAP_ITEMS); Ok(json!({"placed": rows, "placed_total": placed_total, "placed_truncated": placed_total - CAP_ITEMS})) } else { Ok(json!({"placed": rows})) }
             }
-            "netclass" => { self.wrote = true; for (ty, msg) in netclass_msgs(&op["netclass"], &self.doc["project"])? { self.c.call(&ty, msg).await?; }
+            "netclass" => { self.wrote = true;
+                for (ty, msg) in netclass_msgs(&op["netclass"], &self.doc["project"])? {
+                    self.c.call(&ty, msg).await?;
+                    self.refill.all |= self.board;
+                }
                 // answered with the class as the project now has it
                 let name = op["netclass"]["name"].clone(); let p = json!({"project": self.doc["project"]});
                 let (cs, asg) = (self.c.call(&format!("{C}GetNetClasses"), p.clone()).await.unwrap_or_default(), self.c.call(&format!("{C}GetNetClassAssignments"), p).await.unwrap_or_default());
                 Ok(json!({"netclass": netclass_row(&name, &cs, &asg)})) }
-            "rule" => { self.wrote = true; let list = match &op["rule"] { Value::Array(a) => a.clone(), o => vec![o.clone()] };
+            "rule" => { self.wrote = true;
+                let list = match &op["rule"] { Value::Array(a) => a.clone(), o => vec![o.clone()] };
                 let (rm, up): (Vec<&Value>, Vec<&Value>) = list.iter().partition(|r| r["remove"].is_string());
                 let r = self.c.call("kiapi.backplane.coedit.EditCustomRules", json!({"board": self.doc, "upsert": up.into_iter().map(rule_msg).collect::<Result<Vec<_>, _>>()?, "remove": rm.iter().map(|r| r["remove"].clone()).collect::<Vec<_>>()})).await?;
                 if r["status"] == "CRS_INVALID" { return Err(format!("the rules do not parse: {}", r["error_text"].as_str().unwrap_or(""))) }
+                self.refill.all |= self.board;
                 Ok(json!({"rules": r["rules"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>()})) }
             // #2016: KiCad's own Optimize Selected Tracks (the fork's headless OptimizeTracks) on the lines of the tracks named, in this
             // call's commit; the pours are refilled after it with the rest of the call's copper
@@ -3003,12 +3205,13 @@ impl Run<'_> {
                 self.cache.clear();
                 let n = |k: &str| r[k].as_i64().unwrap_or(0);
                 // (nothing changed: nothing of the check's is this op's)
-                if n("optimized") > 0 { self.refill_all = true; if nets.is_empty() { self.touch_all = true } else { self.touched.extend(nets) } }
+                if n("optimized") > 0 { self.staged_refill.all = true; if nets.is_empty() { self.touch_all = true } else { self.touched.extend(nets) } }
                 Ok(json!({"considered": n("considered"), "optimized": n("optimized"), "skipped": n("skipped"), "skipped_diff_pair": n("skipped_diff_pair"), "skipped_arcs": n("skipped_arcs"),
                     "skipped_locked": n("skipped_locked"), "tracks_removed": r["removed"].as_array().map_or(0, Vec::len), "tracks_added": r["changed"].as_array().map_or(0, Vec::len)}))
             }
-            "refill" => { self.wrote = true; self.end("CMA_COMMIT", "").await?; let zs = match &op["refill"] { Value::Array(a) => a.iter().map(|i| json!({"value": i})).collect(), _ => vec![] };
-                self.c.call(&format!("{B}RefillZones"), json!({"board": self.doc, "zones": zs})).await?; Ok(json!({"refilled": true})) }
+            "refill" => { self.wrote = true; self.settle(i).await?; let zs = match &op["refill"] { Value::Array(a) => a.iter().map(|i| json!({"value": i})).collect(), _ => vec![] };
+                self.refill_zones(zs).await.inspect_err(|_| self.refill_failed = true)?;
+                Ok(json!({"refilled": true})) }
             "reload_library" => {
                 self.lib_kicked = false;
                 self.templates.clear();
@@ -3032,7 +3235,7 @@ impl Run<'_> {
                 let r = brief(res?);
                 if !spec.dry_run {
                     self.wrote = true;
-                    self.refill_all = true;
+                    self.refill.all = true;
                     self.cache.clear();
                 }
                 let mut out = json!({"imported": source});
@@ -3058,6 +3261,8 @@ impl Run<'_> {
                 let tb = title_block_msg(&op["title_block"], &cur)?;
                 self.c.call(&format!("{C}SetTitleBlockInfo"), json!({"document": doc, "title_block": tb})).await?;
                 self.wrote = true;
+                // Board text on copper can expand ${TITLE}, ${REVISION}, etc.
+                self.refill.all |= self.board;
                 Ok(json!({"title_block": tb}))
             }
             "place_footprint" => {
@@ -3161,7 +3366,7 @@ impl Run<'_> {
                     if !pads.is_empty() { r["pads"] = json!(pads); }
                     placed_rows.push(r);
                 }
-                self.refill_all = true;
+                if any_post { self.refill.all = true } else { self.staged_refill.all = true }
                 Ok(json!({"placed": placed_rows}))
             }
             "revert" => {
@@ -3179,21 +3384,62 @@ impl Run<'_> {
                 self.closed = true;
                 self.wrote = false;
                 self.cache.clear();
-                self.refill.clear();
-                self.refill_all = false;
+                self.refill = Refills::default();
                 Ok(json!({"closed": self.path}))
             }
             "ipc" => { let ty = full_type(op["ipc"]["type"].as_str().ok_or("ipc is {type, message}")?); let mut msg = op["ipc"]["message"].clone(); if msg.is_null() { msg = json!({}) } fill(&mut msg, &self.doc);
-                if !super::ipc::is_read(&ty) { self.wrote = true; if matches!(ty.rsplit('.').next(), Some("CreateItems" | "UpdateItems" | "DeleteItems")) { self.begin().await? } }
-                Ok(brief(self.c.call(&ty, msg).await?)) }
+                let command = ty.rsplit('.').next().unwrap_or("");
+                let mut refill_now = false;
+                if !super::ipc::is_read(&ty) {
+                    self.wrote = true;
+                    if batch::staged_ipc(command, self.commit.is_some()) {
+                        self.begin().await?;
+                        // Raw updates and deletes can omit the previous layer or even the item type.
+                        if self.board && msg["dry_run"] != true && !matches!(command, "SetFootprint3DModels" | "EmbedBoard3DModels")
+                            && (command != "CreateItems" || msg["items"].as_array().into_iter().flatten().any(|r| affects_pours(kind_of(r), r))) {
+                            self.staged_refill.all = true;
+                        }
+                    } else if self.board && msg["dry_run"] != true && matches!(command,
+                        "SetBoardDesignRules" | "SetBoardEnabledLayers" | "UpdateBoardStackup" | "SetCustomDesignRules"
+                        | "EditCustomRules" | "SetNetClasses" | "SetNetClassAssignments" | "SetTextVariables" | "SetTitleBlockInfo"
+                        | "SetCurrentVariant" | "SetVariantDescription" | "RenameVariant" | "DeleteVariant"
+                        | "FlipItems" | "PlaceFootprintFromLibrary" | "ImportNetlist" | "UpdateBoardFromSchematic" | "OptimizeTracks"
+                        | "SketchRoute" | "ReplicateLayout" | "UpdateFootprintsFromLibrary" | "ImportSpecctraSession") {
+                        refill_now = true;
+                    }
+                }
+                let reply = self.c.call(&ty, msg).await;
+                if refill_now && reply.is_ok() {
+                    self.refill.all = true;
+                    self.cache.clear();
+                }
+                match command {
+                    // Raw callers may issue the two setters separately. A failed batch
+                    // cannot safely save in between, even if enabling layers succeeded.
+                    "SetBoardEnabledLayers" | "UpdateBoardStackup" => {
+                        self.stackup_unconfirmed = command == "SetBoardEnabledLayers" || reply.is_err();
+                        self.cache.clear();
+                    }
+                    "EndCommit" if reply.is_err() => self.commit_unconfirmed = true,
+                    "RefillZones" => {
+                        self.refill_failed = reply.is_err();
+                        if reply.is_ok() {
+                            // The protobuf repeated field defaults to an empty list (all zones).
+                            let ids = op["ipc"]["message"]["zones"].as_array().map(Vec::as_slice).unwrap_or_default();
+                            self.refilled(ids);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(brief(reply?)) }
             "describe" => describe::describe(&op["describe"], Some(self.board), Some(&self.c.caps()), EXTRA),
             _ => Err(unknown_op(op)),
         }
     }
 }
 
-/// The whole edit: `{path, ops: [...], message?, save?}` -> `{results: [...], saved}`. An op that fails drops the commit: nothing of this
-/// call's item changes stays (net classes, rules and raw `ipc` commands that already ran are named in the error).
+/// The whole edit: `{path, ops: [...], message?, save?}` -> `{results: [...], saved}`.
+/// A failed op drops the active commit. The error identifies earlier commits and immediate changes.
 pub async fn run(c: &dyn Call, path: &str, a: &Value) -> Result<Value, String> {
     run_with_timeouts(c, path, a, Timeouts::default(), None).await
 }
@@ -3268,7 +3514,8 @@ pub async fn run_with_timeouts_err(
             .await
             .map_err(|e| batch::RunError::plain(if ipc_timed_out(&e) { format!("document open: {e}") } else { e }))?
     };
-    let mut r = Run { edit_id, c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board, closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
+    let mut r = Run { edit_id, c, path: path.to_string(), expect: vec![], deferred: 0, staged_refill: Refills::default(), refill_failed: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board, closed: false, doc, commit: None, sheets: None, refill: Refills::default(), wrote: false, cache: Default::default(),
+        stackup_unconfirmed: false, commit_unconfirmed: false,
         message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline, live: None, staged: false, replaced: Default::default(),
         dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![], stackup_file: if ops.len() != 1 { Err("send the one stackup op in a kicad_edit call of its own (no other ops)") } else if a["save"].as_bool() == Some(false) { Err("that way always saves: send the call without save: false") } else { Ok(()) } };
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
@@ -3297,6 +3544,7 @@ pub async fn run_with_timeouts_err(
 
     let ops_started = std::time::Instant::now();
     let mut results = vec![];
+    let mut applied = vec![];
     for (i, op) in ops.iter().enumerate() {
         let is_route = verb(op) == "route";
         let op_t0 = std::time::Instant::now();
@@ -3308,26 +3556,48 @@ pub async fn run_with_timeouts_err(
         if is_route { route_ms += op_t0.elapsed().as_millis() as u64; }
         record_duration(edit_id, "operation", verb(op), op_t0, if step_res.is_ok() { "ok" } else { "error" });
         match step_res {
-            Ok(v) => results.push(v),
+            Ok(v) => {
+                if batch::applied_outside_commit(op, r.commit.is_some()) { applied.push(i); }
+                results.push(v);
+            }
             Err(e) => {
-                let _ = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
-                let ran_vec: Vec<String> = ops[..i]
-                    .iter()
-                    .map(verb)
-                    .filter(|v| batch::is_nontransactional_verb(v))
-                    .map(str::to_string)
-                    .collect();
-                // the message says where each is kept, so an agent does not send it again (report 10); `ran_vec` stays the bare verbs
-                let kept = kept_outside(&ops[..i], path);
+                let rollback = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
+                let kept = kept_outside(&ops, &applied, path);
                 let ran = if kept.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", kept.join(", ")) };
                 let retained_ids = std::mem::take(&mut r.ambiguous_retained);
-                let replay_unsafe = !retained_ids.is_empty();
+                // A drop can only undo the current item commit. It cannot undo
+                // an earlier EndCommit or a live board setter with a lost reply.
+                let mut uncertain = Vec::new();
+                match rollback {
+                    Ok(Ok(())) if r.commit_unconfirmed => uncertain.push("KiCad did not confirm EndCommit".to_string()),
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => uncertain.push(format!("Rollback is unconfirmed ({why})")),
+                    Err(_) => uncertain.push(format!("CMA_DROP timed out after {}", fmt_dur(timeouts.cleanup))),
+                }
+                if r.stackup_unconfirmed {
+                    uncertain.push("KiCad may have changed the enabled layers or physical stackup".to_string());
+                }
+                if !retained_ids.is_empty() {
+                    uncertain.push(format!("Items may remain in the document (retained_ids: [{}])", retained_ids.join(", ")));
+                }
+                let replay_unsafe = !uncertain.is_empty();
+                let e = if replay_unsafe {
+                    let document = if r.board { "board" } else { "schematic" };
+                    format!("{e}. {}. The {document} was not saved. Inspect the open {document} before saving or retrying", uncertain.join(". "))
+                } else { e };
                 // an op that needed the changes so far in the document (a find, a delete or set of what this call added, a symbol's placement)
                 // ended that commit: what came before it stays, and is saved so the file and the document agree
                 if r.split_state != batch::SplitState::None && !r.closed {
+                    // The committed prefix and immediate edits (e.g. a title block)
+                    // need the same refill and save budget as a successful batch.
+                    patient.post_commit.store(true, std::sync::atomic::Ordering::Relaxed);
                     let want_save = a["save"].as_bool().unwrap_or(true);
-                    let (saved_text, saved_ok) = if !want_save {
+                    let (saved_text, saved_ok) = if !want_save || replay_unsafe {
                         (String::new(), Some(false))
+                    } else if r.refill_failed {
+                        ("committed in KiCad but not saved because the zone refill failed. Refill before saving".to_string(), Some(false))
+                    } else if let Err(fill_error) = r.refill_pending().await {
+                        (format!("committed in KiCad but not saved because the zone refill failed ({fill_error}). Refill before saving"), Some(false))
                     } else {
                         match tokio::time::timeout(timeouts.save, r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc}))).await {
                             Ok(Ok(s)) if s["not_saved"].is_string() => (format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")), Some(true)),
@@ -3336,7 +3606,7 @@ pub async fn run_with_timeouts_err(
                             Err(_) => (format!("committed in KiCad but the save timed out after {}: they may not be on disk", fmt_dur(timeouts.save)), Some(false)),
                         }
                     };
-                    let mut report = batch::build_split_report(&ops, i, r.split_state, saved_ok, ran_vec);
+                    let mut report = batch::build_split_report(&ops, i, r.split_state, saved_ok, &applied);
                     if let Some(ref mut rep) = report {
                         if replay_unsafe {
                             rep.replay_unsafe = true;
@@ -3345,19 +3615,7 @@ pub async fn run_with_timeouts_err(
                     }
                     let ct = report.as_ref().map(|rep| rep.committed_through).unwrap_or(0);
                     let message = if replay_unsafe {
-                        let prior = if !want_save {
-                            "committed in KiCad (not saved: save is false)".to_string()
-                        } else {
-                            saved_text.clone()
-                        };
-                        format!(
-                            "op {} ({}): {e}. Earlier changes through op {ct} were already {prior}; state of op {} ({}) is uncertain (retained_ids: [{}]) — inspect the document before retrying{ran}. [committed_through: {ct}]",
-                            i + 1,
-                            verb(op),
-                            i + 1,
-                            verb(op),
-                            retained_ids.join(", ")
-                        )
+                        format!("op {} ({}): {e}. Earlier changes through op {ct} remain committed in KiCad{ran}. [committed_through: {ct}]", i + 1, verb(op))
                     } else {
                         match r.split_state {
                             batch::SplitState::SheetsInOp { op: split, .. } => {
@@ -3379,7 +3637,10 @@ pub async fn run_with_timeouts_err(
                             }
                             batch::SplitState::BeforeOp(split) => {
                                 let at = format!("op {split} ({})", verb(&ops[split - 1]));
-                                if !want_save {
+                                if applied.last().is_some_and(|&index| index >= ct) {
+                                    let prior = if want_save { &saved_text[..] } else { "committed in KiCad (not saved: save is false)" };
+                                    format!("op {} ({}): {e}. The changes before {at} were already {prior}. Later staged item changes were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
+                                } else if !want_save {
                                     format!("op {} ({}): {e}. The changes before {at} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
                                 } else {
                                     format!("op {} ({}): {e}. The changes before {at} were already {saved_text}; {at}'s own and the later ones were dropped{ran}. [committed_through: {ct}]", i + 1, verb(op))
@@ -3420,26 +3681,16 @@ pub async fn run_with_timeouts_err(
     let commit_t0 = std::time::Instant::now();
     let message = r.message.clone();
     r.end("CMA_COMMIT", &message).await.map_err(|e| {
-        batch::RunError::plain(if ipc_timed_out(&e) && !e.contains("request not sent") {
+        batch::RunError::ambiguous(if ipc_timed_out(&e) && !e.contains("request not sent") {
             format!("commit timed out ({e}): KiCad may have already applied these edits in the open editor, and saving has not been confirmed — inspect the document before retrying")
         } else {
             e
-        })
+        }, vec![])
     })?;
     patient.post_commit.store(true, std::sync::atomic::Ordering::Relaxed);
     let commit_ms = commit_t0.elapsed().as_millis() as u64;
     let refill_t0 = std::time::Instant::now();
-    let refill: Result<(), String> = async {
-        if r.refill_all {
-            r.refill.clear();
-            r.refill_every_zone().await?;
-        }
-        if !r.refill.is_empty() {
-            let zs = std::mem::take(&mut r.refill);
-            r.c.call(&format!("{B}RefillZones"), json!({"board": r.doc, "zones": zs})).await?;
-        }
-        Ok(())
-    }.await;
+    let refill = r.refill_pending().await;
     let refill_ms = refill_t0.elapsed().as_millis() as u64;
     let mut out = json!({"results": results});
     if let Err(e) = refill {
@@ -3659,7 +3910,7 @@ mod tests {
         assert_eq!(apply("footprint", &mut f, &json!({"fields": {"MPN": "RC0603", "LCSC": "C1"}})), Ok(true));
         let its = f["definition"]["items"].as_array().unwrap(); assert_eq!((its.len(), text3(&its[0]), its[2]["text"]["layer"].clone(), text3(&its[2])), (3, "RC0603", json!("BL_B_Fab"), "C1"));
         assert!(slim("footprint", f.clone(), false).get("definition").is_none() && slim("footprint", f.clone(), true).get("definition").is_some());
-        let mut z = json!({"copper_settings": {"clearance": {"value_nm": "150000"}, "island_mode": "IRM_ALWAYS"}, "filled_polygons": [1]});
+        let mut z = json!({"copper_settings": {"clearance": {"value_nm": "150000"}, "island_mode": "IRM_ALWAYS"}, "filled": true, "filled_polygons": [1]});
         apply("zone", &mut z, &json!({"clearance": 0.2, "min_width": 0.25, "name": "PWR", "raw": {"copper_settings": {"island_mode": "IRM_NEVER"}}})).unwrap();
         assert_eq!(slim("zone", z, false), json!({"name": "PWR", "copper_settings": {"clearance": {"value_nm": "200000"}, "min_thickness": {"value_nm": "250000"}, "island_mode": "IRM_NEVER"}}));
         let mut s = json!({"position": {"x_nm": "1", "y_nm": "2"}, "value_field": {"text": {"text": "10K", "attributes": {"visible": true}}}, "user_fields": [{"name": "MPN", "text": {"text": "old"}}], "definition": {"big": 1}});
@@ -3840,7 +4091,19 @@ mod tests {
                 "GetOpenDocuments" => if *self.open.lock().unwrap() { json!({"documents": [{"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}]}) } else { return Err("no handler".into()) },
                 "OpenDocument" => { *self.open.lock().unwrap() = true; json!({"document": {"type": "DOCTYPE_PCB", "board_filename": "b.kicad_pcb", "project": {"name": "b", "path": "/p"}}}) }
                 "GetItems" => match msg["types"][0].as_str().unwrap_or("") {
-                    "KOT_PCB_FOOTPRINT" => json!({"items": [fp("R1", "10k", 1000000, 2000000), fp("R2", "10k", 3000000, 2000000), fp("C1", "1u", 5000000, 5000000)]}),
+                    "KOT_PCB_FOOTPRINT" => {
+                        let mut cap = fp("C1", "1u", 5000000, 5000000);
+                        for field in ["reference_field", "value_field"] {
+                            cap[field]["visible"] = json!(true);
+                            cap[field]["text"]["layer"] = json!("BL_F_Cu");
+                        }
+                        let mut resistor = fp("R2", "10k", 3000000, 2000000);
+                        resistor["definition"]["items"].as_array_mut().unwrap().push(json!({
+                            "@type":format!("{BT}BoardText"), "layer":"BL_F_Cu",
+                            "text":{"text":"${REFERENCE} ${R1:VALUE} ${R1:MPN} ${TITLE}"}
+                        }));
+                        json!({"items": [fp("R1", "10k", 1000000, 2000000), resistor, cap]})
+                    }
                     "KOT_PCB_SHAPE" => json!({"items":[{"@type":format!("{BT}BoardGraphicShape"),"id":{"value":"edge1"},"layer":"BL_Edge_Cuts","shape":{"segment":{"start":{},"end":to_xy(10.,0.)}}}]}),
                     "KOT_PCB_TRACE" => json!({"items": [{"id": {"value": "t1"}, "start": {"x_nm": "146200000", "y_nm": "112400000"}, "end": {"x_nm": "153800000", "y_nm": "112400000"}, "width": {"value_nm": "200000"}, "layer": "BL_F_Cu", "net": {"name": "GND"}}]}),
                     "KOT_SCH_SYMBOL" => json!({"items": [{"id": {"value": "s1"}, "path": {"path": [{"value": "root"}, {"value": "sub"}], "path_human_readable": "/sub/"}, "position": {}, "reference_field": {"text": {"text": "R1"}}, "value_field": {"text": {"text": "10K"}}}]}),
@@ -3998,7 +4261,7 @@ mod tests {
         // a stale commit: dropped, begun again, and the edit goes on
         let b = begins(vec![STALE], false);
         assert_eq!(rt().block_on(run(&b, "/p03c/b.kicad_pcb", &mv)).unwrap()["saved"], "/p03c/b.kicad_pcb");
-        assert_eq!(names(&b.base), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "EndCommit", "BeginCommit", "UpdateItems", "EndCommit", "SaveDocument"]);
+        assert_eq!(names(&b.base), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "EndCommit", "BeginCommit", "UpdateItems", "EndCommit", "RefillZones", "SaveDocument"]);
         assert_eq!(ends(&b).iter().map(|m| m["action"].clone()).collect::<Vec<_>>(), [json!("CMA_DROP"), json!("CMA_COMMIT")]);
         // an agent's own kicad_ipc commit, or another kicad_edit of the hub on the same editor, may be that commit: never dropped
         let b = begins(vec![STALE], true);
@@ -4026,7 +4289,7 @@ mod tests {
         // a check is running: the write waits and goes again; the edit is one commit and is saved
         let f = fake(None); *f.busy.lock().unwrap() = 2;
         assert_eq!(go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}]})).unwrap()["saved"], "/p/b.kicad_pcb");
-        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "UpdateItems", "UpdateItems", "EndCommit", "SaveDocument"]);
+        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "UpdateItems", "UpdateItems", "EndCommit", "RefillZones", "SaveDocument"]);
         // an open dialog's refusal names the dialog and is the answer at once; a refused command (the plan's approval, in the gate above this) is too
         assert!(task_busy("KiCad answered AS_BUSY: a task is running: DRC") && !task_busy("KiCad answered AS_BUSY: the dialog \"Zone Properties\" is open"));
         assert_eq!(busy_task("KiCad answered AS_BUSY: a task is running: DRC of video (token 7, for 1 s); x waits"), "DRC of video");
@@ -4166,7 +4429,7 @@ mod tests {
         let e = go(&fake(None), json!({"ops": [{"rule": {"name": "J1 slots", "condition": "A.memberOfFootprint('J1')", "constraints": [{"type": "hole_to_hole", "min": 0}]}}, {"reload_library": "Local"}, {"set": ["R1", "R9"], "value": "1k"}]})).unwrap_err();
         assert!(e.starts_with("op 3 (set): no footprint `R9`. Already applied, not undone: rule (written to b.kicad_dru), reload_library. This call's item changes were dropped and the document was not saved."), "{e}");
         assert!(!e.contains("Nothing was saved"), "{e}");
-        assert_eq!(kept_outside(&[json!({"move": "R1"}), json!({"title_block": {}}), json!({"find": {}})], "/p/main.kicad_pcb"), ["title_block (in the open document)"]);
+        assert_eq!(kept_outside(&[json!({"move": "R1"}), json!({"title_block": {}}), json!({"find": {}})], &[1], "/p/main.kicad_pcb"), ["title_block (in the open document)"]);
         assert!(go(&fake(None), json!({"ops": [{"paint": 1}]})).unwrap_err().starts_with("op 1: no key of this op names a verb (got `paint`): an op is one of describe, find, ") && go(&fake(None), json!({})).is_err());
         assert!(go(&fake(None), json!({"ops": [{"delete": {"kind": "track"}}]})).unwrap_err().contains("delete needs more than a kind"));
     }
@@ -4205,7 +4468,7 @@ mod tests {
         let f = fake(None); let e = go(&f, json!({"ops": [{"stackup": {"preset": "JLC04161H-76288"}}]})).unwrap_err(); assert!(e.starts_with("op 1 (stackup): ") && e.contains("JLC04161H-7628") && names(&f).is_empty(), "{e}");
         let f = fake(None); let e = go(&f, json!({"ops": [{"stackup": {"finsh": "ENIG"}}]})).unwrap_err(); assert!(e.starts_with("op 1 (stackup): stackup's object has no key `finsh`: did you mean `finish`?") && names(&f).is_empty(), "{e}");
         let f = fake(None); let e = go_on(&f, "/p/b.kicad_sch", json!({"ops": [{"stackup": "get"}]})).unwrap_err(); assert!(e.contains("stackup is a board op"), "{e}");
-        assert_eq!(kept_outside(&[json!({"lib_table": {"action": "add"}}), json!({"lib_save": {}}), json!({"describe": true})], "/p/main.kicad_pcb"), ["lib_table (in the library table)", "lib_save (in the project library)"]);
+        assert_eq!(kept_outside(&[json!({"lib_table": {"action": "add"}}), json!({"lib_save": {}}), json!({"describe": true})], &[0,1], "/p/main.kicad_pcb"), ["lib_table (in the library table)", "lib_save (in the project library)"]);
     }
     /// A stackup on a KiCad without UpdateBoardStackup goes to the saved file only when nothing unsaved can be lost by reading it again.
     #[test] fn a_stackup_goes_to_the_file_only_for_a_clean_board_one_op_and_a_saving_call() {
@@ -4253,9 +4516,477 @@ mod tests {
         assert!(fillable(&json!({"type": "ZT_COPPER"})) && fillable(&json!({"type": "ZT_TEARDROP"})));
         assert!(!fillable(&json!({"type": "ZT_RULE_AREA"})) && !fillable(&json!({"type": "ZT_GRAPHICAL"})) && !fillable(&json!({})));
     }
-    /// #1224: in the embedded editor a refill of every zone names the board's copper zones (filled within the request, as the agent,
-    /// before the save), never the empty list (filled after the request, as nobody: the person's "Fill Zone(s)"); with no copper zone
-    /// (none, or keepouts only) nothing is sent, and the save still goes.
+    #[test] fn explicit_embedded_refill_preserves_full_and_named_requests_and_refreshes_items() {
+        for (refill, expected) in [(json!(true), json!([])), (json!([]), json!([])), (json!(["b"]), json!([{"value":"b"}]))] {
+            let mut f = fake(None);
+            f.served = Some(crate::files::kicad::ipc::EMBEDDED);
+            f.zones = Some(json!({"items":[{"id":{"value":"a"},"type":"ZT_COPPER"},
+                {"id":{"value":"keep"},"type":"ZT_RULE_AREA"}, {"id":{"value":"b"},"type":"ZT_COPPER"}]}));
+            go(&f, json!({"ops":[{"find":"zone"}, {"find":"via"}, {"refill":refill}, {"find":"zone"}, {"find":"via"}]})).unwrap();
+            assert_eq!(sent(&f, "RefillZones")["zones"], expected);
+            let calls = names(&f);
+            let refill = calls.iter().position(|s| s == "RefillZones").unwrap();
+            assert_eq!(calls[refill + 1], "GetItems");
+            if expected == json!([]) {
+                assert_eq!(calls[refill + 2], "GetItems", "full fill can regenerate vias");
+            }
+        }
+    }
+
+    #[test] fn copper_edits_after_an_explicit_refill_refresh_the_saved_pours() {
+        let add = json!({"add":{"track":{"from":[146.2,112.4],"to":[153.8,112.4],"width":0.2,"layer":"F.Cu","net":"GND"}}});
+        for (edit, command) in [
+            (json!({"set":{"kind":"track","net":"GND"},"width":0.6}), "UpdateItems"),
+            (json!({"delete":{"kind":"track","net":"GND"}}), "DeleteItems"),
+            (json!({"delete":["t1"]}), "DeleteItems"),
+            (json!({"move":"R1","by":[1,0]}), "UpdateItems"),
+            (json!({"set":{"kind":"shape","layer":"Edge.Cuts"},"layer":"Dwgs.User"}), "UpdateItems"),
+            (json!({"ipc":{"type":"DeleteItems","message":{"header":{"document":"$doc"},"item_ids":[{"value":"t1"}]}}}), "DeleteItems"),
+        ] {
+            for served in [None, Some(crate::files::kicad::ipc::EMBEDDED)] {
+                let mut f = fake(None);
+                f.served = served;
+                f.zones = Some(json!({"items":[{"id":{"value":"z1"},"type":"ZT_COPPER"}]}));
+                let out = go(&f, json!({"ops":[add, {"refill":true}, edit]})).unwrap();
+                assert_eq!(out["saved"], "/p/b.kicad_pcb");
+                let calls = names(&f);
+                let order: Vec<_> = calls.iter().map(String::as_str).filter(|s| matches!(*s,
+                    "CreateItems" | "RefillZones" | "UpdateItems" | "DeleteItems" | "EndCommit" | "SaveDocument")).collect();
+                assert_eq!(order, ["CreateItems", "EndCommit", "RefillZones", command, "EndCommit", "RefillZones", "SaveDocument"], "{edit} {served:?}");
+            }
+        }
+    }
+
+    fn check_neighboring_pours_after_refill(edit: Value) {
+        let pour = |id: &str, priority: u32| {
+            let mut z = build(&json!({"zone":{"name":id,"layer":"F.Cu","net":id,"priority":priority,
+                "outline":[[0,0],[10,0],[10,10],[0,10]]}})).unwrap().remove(0);
+            z["id"] = json!({"value":id});
+            z
+        };
+        for served in [None, Some(crate::files::kicad::ipc::EMBEDDED)] {
+            let mut f = fake(None);
+            f.served = served;
+            f.zones = Some(json!({"items":[pour("A", 0), pour("B", 1), {"id":{"value":"K"},"type":"ZT_RULE_AREA"}]}));
+            let out = go(&f, json!({"ops":[
+                {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}},
+                {"refill":true}, edit
+            ]})).unwrap();
+            assert_eq!(out["saved"], "/p/b.kicad_pcb");
+            let calls = f.log.lock().unwrap();
+            let refills: Vec<_> = calls.iter().filter(|(t, _)| t == "RefillZones").map(|(_, m)| m["zones"].clone()).collect();
+            let all = if served.is_some() { json!([{"value":"A"},{"value":"B"}]) } else { json!([]) };
+            assert_eq!(refills, [json!([]), all], "{edit} {served:?}");
+            assert_eq!(calls[calls.len() - 2].0, "RefillZones");
+            assert_eq!(calls.last().unwrap().0, "SaveDocument");
+        }
+    }
+    #[test] fn neighboring_pours_after_refill_include_the_other_side_of_a_priority_change() {
+        check_neighboring_pours_after_refill(json!({"set":{"kind":"zone","name":"A"},"priority":2}));
+    }
+    #[test] fn neighboring_pours_after_refill_clear_margin_graphics() {
+        check_neighboring_pours_after_refill(json!({"add":{"shape":{"shape_type":"segment","layer":"Margin","from":[0,5],"to":[10,5]}}}));
+    }
+    #[test] fn neighboring_pours_after_refill_use_current_clearances() {
+        check_neighboring_pours_after_refill(json!({"netclass":{"name":"Default","clearance":0.5}}));
+        check_neighboring_pours_after_refill(json!({"rule":{"name":"gap","condition":"A.NetName == 'GND'","constraints":[{"type":"clearance","min":0.5}]}}));
+    }
+    #[test] fn neighboring_pours_after_refill_clear_footprint_text_on_copper() {
+        for edit in [
+            json!({"set":"C1","ref":"C123"}),
+            json!({"set":"C1","value":"100n"}),
+            json!({"set":{"ref":"C1","field":"Reference"},"layer":"F.SilkS"}),
+            json!({"set":{"ref":"R1","field":"Value"},"visible":true,"layer":"F.Cu"}),
+        ] { check_neighboring_pours_after_refill(edit); }
+    }
+    #[test] fn dirty_pour_under_substituted_board_text_is_refilled() {
+        check_neighboring_pours_after_refill(json!({"set":"R2","ref":"R123"}));
+    }
+    #[test] fn indirect_copper_text_follows_other_footprints() {
+        // R1 has no copper text of its own. R2 uses R1's value and MPN on F.Cu.
+        for edit in [
+            json!({"set":"R1","value":"100k"}),
+            json!({"set":{"ref":"R1","field":"Value"},"text":"100k"}),
+            json!({"set":"R1","fields":{"MPN":"XYZ"}}),
+            json!({"set":"R1","ref":"R10"}),
+        ] { check_neighboring_pours_after_refill(edit); }
+    }
+    #[test] fn indirect_copper_text_follows_the_title_block() {
+        check_neighboring_pours_after_refill(json!({"title_block":{"title":"Power"}}));
+    }
+    #[test] fn indirect_copper_text_follows_raw_title_edits() {
+        check_neighboring_pours_after_refill(json!({"ipc":{"type":"SetTitleBlockInfo",
+            "message":{"document":"$doc","title_block":{"title":"Power"}}}}));
+    }
+    #[test] fn raw_copper_graphics_without_a_row_kind_also_affect_pours() {
+        let mut text = json!({"@type":format!("{BT}BoardTextBox"), "layer":"BL_F_Cu"});
+        assert!(affects_pours(kind_of(&text), &text));
+        text["layer"] = json!("BL_F_SilkS");
+        assert!(!affects_pours(kind_of(&text), &text));
+    }
+    #[test] fn failed_mid_batch_refill_stops_before_ripup_and_save() {
+        for op in [json!({"route":"GND","ripup":true}), json!({"refill":true})] {
+            let f = fake(Some("RefillZones"));
+            let error = go(&f, json!({"ops":[
+                {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}}, op
+            ]})).unwrap_err();
+            assert!(error.contains("committed in KiCad but not saved because the zone refill failed"), "{error}");
+            let calls = names(&f);
+            assert_eq!(&calls[calls.len()-3..], ["CreateItems", "EndCommit", "RefillZones"]);
+            assert!(!calls.iter().any(|s| s == "DeleteItems" || s == "SaveDocument"));
+        }
+    }
+
+    #[tokio::test] async fn split_recovery_discards_only_the_dropped_items_refills() {
+        let silk = json!({"add":{"text":{"at":[1,2],"text":"A","layer":"F.SilkS"}}});
+        let track = json!({"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}});
+        let zone = json!({"set":{"kind":"zone","name":"A"},"clearance":0.25});
+        let movement = json!({"move":"R1","by":[1,0]});
+        for (prefix, edit, title, expected) in [
+            (silk.clone(), movement.clone(), false, None),
+            (silk.clone(), zone.clone(), false, None),
+            (silk, movement.clone(), true, Some(json!([]))),
+            (track, movement.clone(), false, Some(json!([]))),
+            (zone, movement, false, Some(json!([{"value":"z1"}]))),
+        ] {
+            let mut f = fake(None);
+            f.zones = Some(json!({"items":[{"id":{"value":"z1"},"name":"A","type":"ZT_COPPER","filled":false}]}));
+            let mut ops = vec![prefix, json!({"find":"footprint"}), edit];
+            if title { ops.push(json!({"title_block":{"title":"Power"}})); }
+            ops.push(json!({"set":"R9","value":"1k"}));
+            let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &json!({"ops":ops}), Timeouts::default(), None).await.unwrap_err();
+            assert_eq!(e.split.as_ref().unwrap().saved, Some(true), "{e:?}");
+            let calls = f.log.lock().unwrap();
+            let actions: Vec<_> = calls.iter().filter(|(ty, _)| ty == "EndCommit").map(|(_, m)| m["action"].as_str().unwrap()).collect();
+            assert_eq!(actions, ["CMA_COMMIT", "CMA_DROP"], "{ops:?}");
+            let fills: Vec<_> = calls.iter().filter(|(ty, _)| ty == "RefillZones").map(|(_, m)| m["zones"].clone()).collect();
+            assert_eq!(fills, expected.into_iter().collect::<Vec<_>>(), "{ops:?}");
+            assert_eq!(calls.last().unwrap().0, "SaveDocument");
+        }
+    }
+
+    #[tokio::test] async fn split_recovery_replays_raw_item_edits_but_not_immediate_commands() {
+        let part = json!({"track":{"from":[1,3],"to":[3,3],"width":0.2,"layer":"F.Cu","net":"GND"}});
+        let mut track = build(&part).unwrap().remove(0);
+        track["id"] = json!({"value":"t1"});
+        for (command, fields) in [
+            ("CreateItems", json!({"items":[track]})),
+            ("kiapi.common.commands.UpdateItems", json!({"items":[track]})),
+            ("DeleteItems", json!({"item_ids":[track["id"]]})),
+        ] {
+            let f = fake(Some("GetNets"));
+            let mut message = fields;
+            message["header"] = json!({"document":"$doc"});
+            let raw = json!({"ipc":{"type":command,"message":message}});
+            let read = json!({"ipc":{"type":"GetNets","message":{"board":"$doc"}}});
+            let args = json!({"ops":[
+                {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}},
+                {"refill":true}, raw, read
+            ]});
+            let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+            let mut report = json!({});
+            e.attach_to_json(&mut report);
+            assert_eq!(report["already_applied"], json!(["refill"]), "{e:?}");
+            assert_eq!(report["dropped_ops"], json!([raw, read]));
+            assert_eq!(report["dropped_op_indices"], json!([3, 4]));
+            assert!(!e.message.contains("(refill)'s own"), "{e:?}");
+            assert!(!e.message.contains("not undone: refill (in the open document), ipc"), "{e:?}");
+            assert_eq!(names(&f).iter().filter(|s| *s == "RefillZones").count(), 1);
+            assert_eq!(names(&f).last().unwrap(), "SaveDocument");
+        }
+    }
+
+    #[tokio::test] async fn split_recovery_distinguishes_immediate_and_staged_raw_flips() {
+        let f = fake(Some("GetNets"));
+        let flip = |id| json!({"ipc":{"type":"FlipItems","message":{"header":{"document":"$doc"},
+            "items":[{"value":id}],"direction":"BFD_LEFT_RIGHT"}}});
+        let args = json!({"ops":[
+            {"add":{"text":{"at":[1,2],"text":"A","layer":"F.SilkS"}}}, {"find":"footprint"},
+            flip("id-R1"), {"move":"C1","by":[1,0]}, flip("id-R2"), {"ipc":{"type":"GetNets","message":{"board":"$doc"}}}
+        ]});
+        let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+        let report = e.split.as_ref().unwrap();
+        assert_eq!(report.already_applied, ["ipc"]);
+        assert_eq!(report.dropped_op_indices, [2,4,5,6]);
+        assert!(e.message.contains("ipc FlipItems (op 3)") && !e.message.contains("ipc FlipItems (op 5)"), "{e:?}");
+        assert_eq!(names(&f).iter().filter(|s| *s == "RefillZones").count(), 1);
+    }
+
+    #[tokio::test] async fn split_recovery_respects_raw_layer_changes() {
+        let enable = json!({"ipc":{"type":"SetBoardEnabledLayers","message":{"board":"$doc","copper_layer_count":4}}});
+        let update = json!({"ipc":{"type":"kiapi.board.commands.UpdateBoardStackup","message":{
+            "board":"$doc","stackup":stackup::Stackup::default_for(4, 1.6).to_ipc()}}});
+        for (failure, finish) in [
+            (Some("SetBoardEnabledLayers"), false), (Some("UpdateBoardStackup"), true),
+            (None, false), (None, true)
+        ] {
+            let f = fake(failure);
+            let mut ops = vec![
+                json!({"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}}),
+                json!({"refill":true}), enable.clone(),
+            ];
+            if finish { ops.push(update.clone()); }
+            ops.push(json!({"set":"R9","value":"1k"}));
+            let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &json!({"ops":ops}), Timeouts::default(), None).await.unwrap_err();
+            let safe = failure.is_none() && finish;
+            let mut report = json!({});
+            e.attach_to_json(&mut report);
+            assert_eq!(report["committed_saved"], safe, "{failure:?} {finish}: {e:?}");
+            assert_eq!(report.get("dropped_ops").is_some(), safe);
+            assert_eq!(e.replay_unsafe, !safe);
+            assert_eq!(sent(&f, "SaveDocument").is_null(), !safe);
+            assert_eq!(names(&f).iter().filter(|s| *s == "RefillZones").count(), if safe { 2 } else { 1 });
+            if failure.is_some() { assert!(e.message.contains("(ipc)") && e.message.contains("AS_BAD_REQUEST"), "{e:?}"); }
+        }
+    }
+
+    #[tokio::test] async fn split_recovery_never_replays_an_unconfirmed_commit() {
+        struct LostReply(Fake);
+        impl Call for LostReply {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> { Box::pin(async move {
+                let lose = ty.ends_with("EndCommit") && msg["action"] == "CMA_COMMIT" && !sent(&self.0, "EndCommit").is_null();
+                let reply = self.0.call(ty, msg).await?;
+                if lose { return Err("lost commit reply".into()) }
+                Ok(reply)
+            }) }
+        }
+        let f = LostReply(fake(None));
+        let args = json!({"ops":[
+            {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}}, {"refill":true},
+            {"add":{"track":{"from":[1,3],"to":[3,3],"width":0.2,"layer":"F.Cu","net":"GND"}}}, {"refill":true}
+        ]});
+        let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+        let mut report = json!({});
+        e.attach_to_json(&mut report);
+        assert_eq!(report["committed_saved"], false, "{e:?}");
+        assert_eq!(report["committed_through"], 1);
+        assert_eq!(report["failed_op"], 4);
+        assert!(e.message.contains("lost commit reply") && !e.message.contains("were dropped"), "{e:?}");
+        assert!(e.replay_unsafe && report.get("dropped_ops").is_none());
+        assert_eq!(names(&f.0).iter().filter(|s| *s == "EndCommit").count(), 2);
+        assert_eq!(names(&f.0).last().unwrap(), "EndCommit");
+    }
+
+    #[tokio::test] async fn unchanged_stackup_does_not_refill_or_save() {
+        struct Unchanged(Fake);
+        impl Call for Unchanged {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> { Box::pin(async move {
+                match ty.rsplit('.').next().unwrap() {
+                    "GetBoardStackup" => Ok(stackup::Stackup::default_for(2, 1.6).to_ipc()),
+                    "GetBoardEnabledLayers" => Ok(json!({"copper_layer_count":2,"layers":["BL_F_Cu","BL_B_Cu"]})),
+                    _ => self.0.call(ty, msg).await,
+                }
+            }) }
+        }
+        let f = Unchanged(fake(None));
+        let args = json!({"ops":[{"stackup":{"copper_layers":2}}]});
+        let out = run(&f, "/p/b.kicad_pcb", &args).await.unwrap();
+        assert_eq!(out["results"][0]["changed"], json!([]));
+        assert_eq!(names(&f.0), ["GetOpenDocuments", "OpenDocument"]);
+        assert!(out.get("saved").is_none());
+    }
+
+    #[tokio::test] async fn split_recovery_does_not_save_unconfirmed_stackup_changes() {
+        struct Resize { f: Fake, fail_at: &'static str }
+        impl Call for Resize {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> { Box::pin(async move {
+                let command = ty.rsplit('.').next().unwrap();
+                let enabled = sent(&self.f, "SetBoardEnabledLayers");
+                let stage = match command {
+                    "GetBoardEnabledLayers" if !enabled.is_null() => "verify layers",
+                    "GetBoardStackup" if !enabled.is_null() => "verify stackup",
+                    "GetBoardStackup" | "GetBoardEnabledLayers" | "SetBoardEnabledLayers" | "UpdateBoardStackup" => command,
+                    _ => return self.f.call(ty, msg).await,
+                };
+                self.f.log.lock().unwrap().push((command.to_owned(), msg.clone()));
+                if stage == self.fail_at { return Err(format!("failed at {stage}")) }
+                Ok(match stage {
+                    "GetBoardStackup" => stackup::Stackup::default_for(2, 1.6).to_ipc(),
+                    "GetBoardEnabledLayers" => json!({"copper_layer_count":2,"layers":["BL_F_Cu","BL_B_Cu"]}),
+                    "SetBoardEnabledLayers" => { assert_eq!(msg["copper_layer_count"], 4); json!({}) }
+                    "verify layers" => {
+                        let mut layers = enabled["layers"].as_array().unwrap().clone();
+                        layers.extend(["BL_F_Cu", "BL_In1_Cu", "BL_In2_Cu", "BL_B_Cu"].map(Value::from));
+                        json!({"copper_layer_count":4,"layers":layers})
+                    }
+                    "UpdateBoardStackup" => msg,
+                    "verify stackup" => sent(&self.f, "UpdateBoardStackup"),
+                    _ => unreachable!(),
+                })
+            }) }
+        }
+        for fail_at in ["UpdateBoardStackup", "SetBoardEnabledLayers", "verify layers", "verify stackup", "GetBoardEnabledLayers", "none"] {
+            let board = Resize { f: fake(None), fail_at };
+            let args = json!({"ops":[
+                {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}},
+                {"refill":true}, {"stackup":{"copper_layers":4}}, {"set":"R9","value":"1k"}
+            ]});
+            let e = run_with_timeouts_err(&board, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+            let mut report = json!({});
+            e.attach_to_json(&mut report);
+            let uncertain = !matches!(fail_at, "GetBoardEnabledLayers" | "none");
+            assert_eq!(report["failed_op"], if fail_at == "none" { 4 } else { 3 }, "{e:?}");
+            if fail_at != "none" { assert!(e.message.contains(&format!("failed at {fail_at}")), "{e:?}"); }
+            assert_eq!(sent(&board.f, "SaveDocument").is_null(), uncertain, "{fail_at}: {e:?}");
+            assert_eq!(report["committed_saved"], !uncertain, "{fail_at}: {e:?}");
+            assert_eq!(e.replay_unsafe, uncertain);
+            if uncertain { assert!(e.message.contains("Inspect the open board before saving or retrying"), "{e:?}"); }
+            assert_eq!(report.get("dropped_ops").is_none(), uncertain);
+            assert_eq!(names(&board.f).iter().filter(|s| *s == "RefillZones").count(), if fail_at == "none" { 2 } else { 1 });
+        }
+        let board = Resize { f: fake(None), fail_at: "verify stackup" };
+        let args = json!({"ops":[{"stackup":{"copper_layers":4}}]});
+        let e = run_with_timeouts_err(&board, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+        assert!(e.split.is_none() && e.replay_unsafe && sent(&board.f, "SaveDocument").is_null(), "{e:?}");
+    }
+
+    #[tokio::test] async fn split_recovery_refills_changed_title_before_saving() {
+        for served in [None, Some(super::super::ipc::EMBEDDED)] {
+            for save in [true, false] {
+                let mut f = fake(None);
+                f.served = served;
+                f.zones = Some(json!({"items":[{"id":{"value":"z1"},"type":"ZT_COPPER"}]}));
+                let args = json!({"save":save,"ops":[
+                    {"add":{"track":{"from":[1,2],"to":[3,2],"width":0.2,"layer":"F.Cu","net":"GND"}}},
+                    {"refill":true}, {"title_block":{"title":"Power"}}, {"set":"R9","value":"1k"}
+                ]});
+                let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+                let report = e.split.as_ref().unwrap();
+                assert_eq!((report.committed_through, report.failed_op, report.saved), (1, 4, Some(save)));
+                assert!(report.already_applied.iter().any(|s| s == "title_block"));
+                let calls = names(&f);
+                let order: Vec<_> = calls.iter().map(String::as_str).filter(|s| matches!(*s,
+                    "EndCommit" | "RefillZones" | "SetTitleBlockInfo" | "SaveDocument")).collect();
+                let mut expected = vec!["EndCommit", "RefillZones", "SetTitleBlockInfo"];
+                if save { expected.extend(["RefillZones", "SaveDocument"]); }
+                assert_eq!(order, expected, "{served:?} {e:?}");
+            }
+        }
+    }
+
+    #[tokio::test] async fn split_recovery_refill_failure_keeps_the_primary_error_and_skips_save() {
+        let f = fake(Some("RefillZones"));
+        let args = json!({"ops":[{"move":"R1","by":[1,0]}, {"find":"footprint"}, {"set":"R9","value":"1k"}]});
+        let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+        assert_eq!(e.split.as_ref().unwrap().saved, Some(false), "{e:?}");
+        assert!(e.message.contains("op 3 (set)") && e.message.contains("R9") && e.message.contains("AS_BAD_REQUEST"), "{e:?}");
+        assert_eq!(names(&f).last().unwrap(), "RefillZones");
+        assert!(sent(&f, "SaveDocument").is_null());
+    }
+
+    #[test] fn raw_refill_satisfies_pending_netclass_fill_before_route_and_save() {
+        for route in [false, true] {
+            for message in [json!({"board":"$doc","zones":[]}), json!({"board":"$doc"})] {
+                let mut f = fake(None);
+                f.board_rules = true;
+                let mut ops = vec![
+                    json!({"netclass":{"name":"Power","clearance":0.25}}),
+                    json!({"ipc":{"type":"RefillZones","message":message}}),
+                ];
+                // Build the routing model without scheduling another fill for new copper.
+                if route { ops.push(json!({"route":"GND","budget":0})); }
+                let out = go(&f, json!({"ops":ops})).unwrap();
+                let calls = names(&f);
+                assert_eq!(calls.iter().filter(|s| *s == "RefillZones").count(), 1, "{calls:?}");
+                assert_eq!(calls.iter().any(|s| s == "GetBoardEnabledLayers"), route);
+                assert_eq!(out["saved"], "/p/b.kicad_pcb");
+            }
+        }
+    }
+
+    #[test] fn raw_refill_consumes_only_the_committed_zones_it_covers() {
+        let netclass = json!({"netclass":{"name":"Power","clearance":0.25}});
+        let edit = json!({"set":{"kind":"zone","name":"*"},"clearance":0.3});
+        let a = json!([{"value":"a"}]);
+        let b = json!([{"value":"b"}]);
+        for (change, settle, ids, expected) in [
+            (edit.clone(), true, a.clone(), json!([a,b])),
+            (edit.clone(), true, json!([]), json!([[]])),
+            (netclass, false, a.clone(), json!([a,[]])),
+            // A raw fill cannot cover item changes yet to be committed.
+            (edit, false, json!([]), json!([[],[{"value":"a"},{"value":"b"}]])),
+        ] {
+            let mut f = fake(None);
+            f.zones = Some(json!({"items":[{"id":{"value":"a"},"type":"ZT_COPPER","name":"A"},
+                {"id":{"value":"b"},"type":"ZT_COPPER","name":"B"}]}));
+            let mut ops = vec![change];
+            if settle { ops.push(json!({"find":"zone"})); }
+            ops.push(json!({"ipc":{"type":"kiapi.board.commands.RefillZones","message":{"board":"$doc","zones":ids}}}));
+            go(&f, json!({"ops":ops})).unwrap();
+            let fills: Vec<_> = f.log.lock().unwrap().iter().filter(|(t, _)| t == "RefillZones").map(|(_, m)| m["zones"].clone()).collect();
+            assert_eq!(json!(fills), expected, "{ops:?}");
+        }
+    }
+
+    #[test] fn raw_refill_during_a_move_is_refreshed_after_rollback() {
+        for zones in [json!([]), json!([{"value":"z1"}])] {
+            let f = fake(None);
+            let error = go(&f, json!({"ops":[
+                {"add":{"text":{"at":[1,2],"text":"A","layer":"F.SilkS"}}}, {"find":"footprint"},
+                {"move":"R1","by":[1,0]}, {"ipc":{"type":"RefillZones","message":{"board":"$doc","zones":zones}}},
+                {"set":"R9","value":"1k"}
+            ]})).unwrap_err();
+            assert!(error.contains("R9"), "{error}");
+            let calls = f.log.lock().unwrap();
+            let drop = calls.iter().position(|(t, m)| t == "EndCommit" && m["action"] == "CMA_DROP").unwrap();
+            assert_eq!(calls[drop + 1].0, "RefillZones");
+            assert_eq!(calls[drop + 1].1["zones"], zones);
+            assert_eq!(calls[drop + 2].0, "SaveDocument");
+        }
+    }
+
+    #[test] fn split_recovery_never_retries_a_failed_raw_refill() {
+        let f = fake(Some("RefillZones"));
+        let e = go(&f, json!({"ops":[{"move":"R1","by":[1,0]}, {"find":"footprint"},
+            {"ipc":{"type":"RefillZones","message":{"board":"$doc","zones":[]}}}
+        ]})).unwrap_err();
+        assert!(e.contains("not saved because the zone refill failed"), "{e}");
+        assert_eq!(names(&f).iter().filter(|s| *s == "RefillZones").count(), 1);
+        assert!(sent(&f, "SaveDocument").is_null());
+    }
+
+    #[tokio::test] async fn split_recovery_waits_for_confirmed_rollback_before_refill() {
+        struct RefuseDrop(Fake);
+        impl Call for RefuseDrop {
+            fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> {
+                if ty.ends_with("EndCommit") && msg["action"] == "CMA_DROP" {
+                    return Box::pin(async { Err("drop refused".into()) });
+                }
+                self.0.call(ty, msg)
+            }
+        }
+        let f = RefuseDrop(fake(None));
+        let args = json!({"ops":[{"move":"R1","by":[1,0]}, {"find":"footprint"},
+            {"move":"R2","by":[1,0]}, {"set":"R9","value":"1k"}]});
+        let e = run_with_timeouts_err(&f, "/p/b.kicad_pcb", &args, Timeouts::default(), None).await.unwrap_err();
+        assert!(e.replay_unsafe && e.message.contains("drop refused"), "{e:?}");
+        assert_eq!(e.split.as_ref().unwrap().saved, Some(false));
+        assert!(sent(&f.0, "RefillZones").is_null() && sent(&f.0, "SaveDocument").is_null());
+    }
+
+    #[test] fn explicit_refill_consumes_only_the_pending_updates_it_covers() {
+        let f = fake(None);
+        go(&f, json!({"ops":[{"refill":true}, {"find":"footprint"},
+            {"add":{"text":{"at":[1,2],"text":"A","layer":"F.SilkS"}}}]})).unwrap();
+        assert_eq!(names(&f).iter().filter(|s| *s == "RefillZones").count(), 1);
+
+        for (request, remaining) in [(json!([]), None), (json!(["a"]), Some("b"))] {
+            let mut f = fake(None);
+            f.served = Some(crate::files::kicad::ipc::EMBEDDED);
+            f.zones = Some(json!({"items":[{"id":{"value":"a"}, "type":"ZT_COPPER", "name":"A"},
+                {"id":{"value":"b"}, "type":"ZT_COPPER", "name":"B"}]}));
+            go(&f, json!({"ops":[{"set":{"kind":"zone","name":"*"},"clearance":0.25}, {"refill":request}]})).unwrap();
+            let refills: Vec<_> = f.log.lock().unwrap().iter().filter(|(t, _)| t == "RefillZones").map(|(_, m)| m["zones"].clone()).collect();
+            if let Some(id) = remaining {
+                assert_eq!(refills, vec![json!([{"value":"a"}]), json!([{"value":id}])]);
+            } else {
+                assert_eq!(refills, vec![json!([])]);
+            }
+        }
+    }
+
+    /// #1224: the automatic refill before save names only copper zones and teardrops
+    /// for compatibility with older embedded editors. No copper means no refill.
     #[test] fn an_embedded_refill_names_the_copper_zones_and_skips_none() {
         let track = json!({"ops": [{"add": {"track": {"from": [1, 2], "to": [3, 2], "width": 0.2, "layer": "F.Cu", "net": "GND"}}}]});
         let tail = |f: &Fake| { let n = names(f); n[n.iter().rposition(|x| x == "EndCommit").unwrap()..].to_vec() };
@@ -4293,12 +5024,16 @@ mod tests {
         assert_eq!(out["results"], json!([{"updated": [{"name": "PWR_1V8", "net": "+1V8", "layers": [], "priority": 0, "clearance": 0.2, "min_width": 0.0, "corners": 0, "type": ""}]}, {"deleted": 1}]));
         assert_eq!(sent(&f, "UpdateItems")["items"][0], json!({"id": {"value": "z1"}, "name": "PWR_1V8", "copper_settings": {"net": {"name": "+1V8"}, "clearance": {"value_nm": "200000"}}}));
         assert_eq!(sent(&f, "DeleteItems")["item_ids"], json!([{"value": "t1"}]));
-        assert_eq!(names(&f)[names(&f).len() - 3..], ["EndCommit", "RefillZones", "SaveDocument"]); assert_eq!(sent(&f, "RefillZones")["zones"], json!([{"value": "z1"}]));
+        assert_eq!(names(&f)[names(&f).len() - 3..], ["EndCommit", "RefillZones", "SaveDocument"]);
+        assert_eq!(sent(&f, "RefillZones")["zones"], json!([]), "deleting a track can affect every pour");
+        let f = fake(None);
+        go(&f, json!({"ops": [{"set": {"kind": "zone", "net": "+1V8"}, "clearance": 0.2}]})).unwrap();
+        assert_eq!(sent(&f, "RefillZones")["zones"], json!([{"value": "z1"}]), "an isolated zone edit still targets that zone");
     }
     #[test] fn a_find_after_a_change_sees_it_and_a_new_symbol_is_placed_by_kicad() {
         let f = fake(None);
         let out = go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}, {"find": {"kind": "footprint", "ref": "R1"}}, {"set": "R9", "value": "x"}]})).unwrap_err();
-        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "EndCommit", "GetItems", "SaveDocument"], "the find ended the commit and read the footprints again; the failed op had no commit to drop");
+        assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "EndCommit", "GetItems", "RefillZones", "SaveDocument"], "the find committed the move and recovery refilled before saving");
         assert!(out.contains("op 3 (set)") && out.contains("before op 2 (find) were already committed and are saved"), "{out}");
         // report 10: a split answer names where an op outside the commit is kept, too
         let out = go(&fake(None), json!({"ops": [{"netclass": {"name": "USB", "clearance": 0.2}}, {"move": "R1", "by": [1, 0]}, {"find": {"kind": "footprint", "ref": "R1"}}, {"set": "R9", "value": "x"}]})).unwrap_err();
@@ -4825,6 +5560,7 @@ mod tests {
         assert_eq!(out["saved"], "/p/b.kicad_sch");
         assert_eq!(sent(&f, "SetPageSettings")["page_settings"], json!({"page_size": "PS_A3", "orientation": "PO_PORTRAIT"}));
         assert_eq!(sent(&f, "SetTitleBlockInfo")["title_block"], json!({"title": "Sensor Board", "revision": "1.2", "company": "Old Co", "comment1": "Rev note"}));
+        assert!(sent(&f, "RefillZones").is_null(), "schematic title edits never refill board copper");
 
         // place_footprint places from library, commits the staged footprint before updating ref/value (P3-1), refills zones, and saves
         let f = fake(None);
@@ -5223,6 +5959,81 @@ mod tests {
         assert_eq!(sent(&f, "EndCommit")["action"], "CMA_DROP");
         assert!(sent(&f, "RefillZones").is_null());
     }
+    #[test] fn zone_description_round_trips_every_field_through_preflight_and_build() {
+        let doc = describe::describe(&json!("add.zone"), Some(true), None, &[]).unwrap();
+        let validate = |op: &Value| batch::validate_ops(std::slice::from_ref(op), true, "a.kicad_pcb");
+        validate(&doc["example"]).unwrap();
+        let points = json!([[0, 0], [2, 0], [2, 1]]);
+        let samples = json!({
+            "outline": points, "corners": points, "layers": ["B.Cu"], "layer": "B.Cu",
+            "name": "PWR", "priority": 2, "net": "GND", "clearance": 0.18, "min_width": 0.22,
+            "min_thickness": 0.22, "thermal_gap": 0.31, "thermal_width": 0.35,
+            "thermal_bridge_width": 0.35, "thermal_spoke_width": 0.35, "pad_connection": "full",
+            "connection": "full", "zone_connection": "full",
+            "keepout": {"tracks": true, "vias": false, "copper": false, "pads": true, "footprints": true},
+            "keepout_tracks": false, "keepout_vias": false, "keepout_copper": false, "keepout_pads": true, "keepout_footprints": true
+        });
+        assert_eq!(doc["fields"].as_object().unwrap().len(), samples.as_object().unwrap().len());
+        for (key, field) in doc["fields"].as_object().unwrap() {
+            let sample = samples.get(key).unwrap_or_else(|| panic!("missing zone test for {key}"));
+            for value in field["values"].as_array().map_or(std::slice::from_ref(sample), Vec::as_slice) {
+                let mut spec = json!({key: value});
+                if key != "corners" { spec["outline"] = points.clone() }
+                let item = json!({"zone": spec});
+                validate(&json!({"add": [item]})).unwrap();
+                let raw = build(&item).unwrap().remove(0);
+                let row = row("zone", &raw, false);
+                let canonical = match key.as_str() {
+                    "outline" | "corners" => { assert_eq!(row["corners"], 3); continue }
+                    "layer" => { assert_eq!(row["layers"], json!(["B.Cu"])); continue }
+                    "keepout" => {
+                        for (flag, v) in value.as_object().unwrap() { assert_eq!(raw["rule_area_settings"][format!("keepout_{flag}")], *v) }
+                        continue
+                    }
+                    k if k.starts_with("keepout_") => { assert_eq!(raw["rule_area_settings"][k], *value); continue }
+                    "thermal_width" | "thermal_spoke_width" => "thermal_bridge_width",
+                    "connection" | "zone_connection" => "pad_connection",
+                    "min_thickness" => "min_width",
+                    k => k,
+                };
+                assert_eq!(row[canonical], *value, "{key}");
+                validate(&json!({"set": {"kind": "zone", "name": "PWR"}, key: value})).unwrap();
+            }
+        }
+        for bad in [json!({"corners": points}), json!({"thermal_width": 0.3, "thermal_bridge_width": 0.2}),
+            json!({"teardrop": true}), json!({"keepout": {"track": true}}), json!({"keepout": {"tracks": "yes"}}),
+            json!({"keepout": {"tracks": true}, "keepout_tracks": false})] {
+            let mut spec = bad.clone(); spec["outline"] = points.clone();
+            assert!(validate(&json!({"add": {"zone": spec}})).is_err(), "{bad}");
+        }
+    }
+
+    #[test] fn zone_raw_settings_cannot_replace_typed_parent_objects() {
+        for (patch, path) in [
+            (json!({"copper_settings":false}), "raw.copper_settings"),
+            (json!({"copper_settings":{"connection":[]}}), "raw.copper_settings.connection"),
+            (json!({"copper_settings":{"connection":{"thermal_spokes":"oops"}}}), "raw.copper_settings.connection.thermal_spokes"),
+            (json!(true), "raw"),
+            (json!(null), "raw"),
+        ] {
+            let op = json!({"set":{"kind":"zone","name":"PWR"}, "raw":patch, "thermal_width":0.3});
+            let err = batch::validate_ops(&[op], true, "a.kicad_pcb").unwrap_err();
+            assert!(err.contains(path) && err.contains("object"), "{err}");
+            let mut item = json!({"name":"PWR"});
+            let err = apply("zone", &mut item, &json!({"raw":patch, "thermal_width":0.3})).unwrap_err();
+            assert!(err.contains(path), "{err}");
+            assert_eq!(item, json!({"name":"PWR"}), "reject before merging");
+        }
+        let mut broken = json!({"copper_settings":{"connection":false}});
+        let err = apply("zone", &mut broken, &json!({"thermal_gap":0.2})).unwrap_err();
+        assert!(err.contains("zone.copper_settings.connection"), "{err}");
+        let valid = json!({"copper_settings":{"connection":{"thermal_spokes":{"gap":{"value_nm":"400000"}}}}});
+        let mut item = json!({});
+        apply("zone", &mut item, &json!({"raw":valid, "thermal_width":0.3})).unwrap();
+        assert_eq!(item["copper_settings"]["connection"]["thermal_spokes"],
+            json!({"width":{"value_nm":nm(0.3)}, "gap":{"value_nm":nm(0.4)}}));
+    }
+
     #[test] fn zone_add_and_thermal_relief_settings_build_apply_and_refill() {
         let copper = build(&json!({
             "zone": {

@@ -18,6 +18,9 @@ impl Cut {
         )
     }
     fn ranges(&self, shape: &Shape, mut add: impl FnMut(f64, f64)) {
+        self.shape_ranges(shape, &mut add)
+    }
+    fn shape_ranges(&self, shape: &Shape, mut add: &mut dyn FnMut(f64, f64)) {
         let disk = |p: P, r: f64, add: &mut dyn FnMut(f64, f64)| {
             let P(x, y) = self.local(p);
             if y.abs() <= r {
@@ -25,19 +28,21 @@ impl Cut {
                 add(x - h, x + h);
             }
         };
-        let polygon = |pts: &[P], add: &mut dyn FnMut(f64, f64)| {
+        let polygon = |outer: &[P], holes: &[Vec<P>], add: &mut dyn FnMut(f64, f64)| {
             let mut crosses = vec![];
-            for i in 0..pts.len() {
-                let P(x, y) = self.local(pts[i]);
-                let P(a, b) = self.local(pts[(i + 1) % pts.len()]);
-                if y == 0. {
-                    add(x, x);
-                    if b == 0. {
-                        add(x.min(a), x.max(a))
+            for pts in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)) {
+                for i in 0..pts.len() {
+                    let P(x, y) = self.local(pts[i]);
+                    let P(a, b) = self.local(pts[(i + 1) % pts.len()]);
+                    if y == 0. {
+                        add(x, x);
+                        if b == 0. {
+                            add(x.min(a), x.max(a))
+                        }
                     }
-                }
-                if (y > 0.) != (b > 0.) {
-                    crosses.push(x - y * (a - x) / (b - y))
+                    if (y > 0.) != (b > 0.) {
+                        crosses.push(x - y * (a - x) / (b - y))
+                    }
                 }
             }
             crosses.sort_by(f64::total_cmp);
@@ -46,8 +51,46 @@ impl Cut {
             }
         };
         match shape {
+            Shape::PadStack(_) => {
+                for (_, s, _) in shape.pieces(u64::MAX) {
+                    self.shape_ranges(s, add);
+                }
+            }
             Shape::Circle(c, r) => disk(*c, *r, &mut add),
-            Shape::Poly(pts) => polygon(pts, &mut add),
+            Shape::Poly(pts) | Shape::PadPoly(_, pts) => polygon(pts, &[], &mut add),
+            Shape::Zone(zone) => polygon(&zone.rings[0], &zone.rings[1..], &mut add),
+            Shape::Arc(arc, r) => {
+                // The cut can enter or leave the stroke only on an end cap
+                // or on one of the two concentric offset circles.
+                let arc = arc.moved(|p| self.local(p));
+                let mut xs = vec![];
+                for (P(x, y), radius) in [
+                    (arc.a, *r),
+                    (arc.b, *r),
+                    (arc.c, arc.r + r),
+                    (arc.c, arc.r - r),
+                ] {
+                    if y.abs() <= radius {
+                        let dx = ((radius - y) * (radius + y)).sqrt();
+                        xs.extend([x - dx, x + dx]);
+                    }
+                }
+                xs.sort_by(f64::total_cmp);
+                let hit = |x| {
+                    let p = P(x, 0.);
+                    p.dist(arc.nearest(p)) <= r + 1e-9
+                };
+                for &x in &xs {
+                    if hit(x) {
+                        add(x, x)
+                    }
+                }
+                for w in xs.windows(2) {
+                    if hit((w[0] + w[1]) / 2.) {
+                        add(w[0], w[1])
+                    }
+                }
+            }
             Shape::Capsule(a, b, r) => {
                 disk(*a, *r, &mut add);
                 disk(*b, *r, &mut add);
@@ -55,7 +98,11 @@ impl Cut {
                 if d.len() > 0. {
                     let n = P(-d.1 * r / d.len(), d.0 * r / d.len());
                     let other = P(-n.0, -n.1);
-                    polygon(&[a.sub(n), b.sub(n), b.sub(other), a.sub(other)], &mut add)
+                    polygon(
+                        &[a.sub(n), b.sub(n), b.sub(other), a.sub(other)],
+                        &[],
+                        &mut add,
+                    )
                 }
             }
             Shape::Rect(c, w, h, deg, r) => {
@@ -64,9 +111,9 @@ impl Cut {
                     [(-x, -y), (x, -y), (x, y), (-x, y)]
                         .map(|(x, y)| P(c.0 + x * co + y * s, c.1 - x * s + y * co))
                 };
-                polygon(&corners(*w, h - r), &mut add);
+                polygon(&corners(*w, h - r), &[], &mut add);
                 if *r > 0. {
-                    polygon(&corners(w - r, *h), &mut add);
+                    polygon(&corners(w - r, *h), &[], &mut add);
                     for p in corners(w - r, h - r) {
                         disk(p, *r, &mut add)
                     }
@@ -75,6 +122,28 @@ impl Cut {
         }
     }
 }
+
+/// Does this finite segment touch the copper? Reuse the corridor's shape
+/// cross-sections so that even a thin overlap between sample points counts.
+pub(super) fn intersects_segment(shape: &Shape, a: P, b: P) -> bool {
+    if let Shape::Arc(arc, r) = shape {
+        return arc.touches(&Shape::Capsule(a, b, *r));
+    }
+    let d = b.sub(a);
+    let len = d.len();
+    if len == 0. {
+        return shape.dist(a) == 0.;
+    }
+    let cut = Cut {
+        a,
+        u: P(d.0 / len, d.1 / len),
+        len,
+    };
+    let mut hit = false;
+    cut.ranges(shape, |lo, hi| hit |= hi >= 0. && lo <= len);
+    hit
+}
+
 fn point(v: &Value) -> Result<P, String> {
     match (v[0].as_f64(), v[1].as_f64()) {
         (Some(x), Some(y)) if v.as_array().is_some_and(|a| a.len() == 2) => Ok(P(x, y)),
@@ -138,17 +207,19 @@ pub fn measure(b: &Board, classes: &Value, c: &Value) -> Result<Value, String> {
         {
             continue;
         }
-        cut.ranges(&it.shape, |lo, hi| {
-            if hi < 0. || lo > cut.len {
-                return;
-            }
-            if lo <= mid && hi.min(mid) >= left.0 {
-                left = (hi.min(mid), Some(i))
-            }
-            if hi >= mid && lo.max(mid) <= right.0 {
-                right = (lo.max(mid), Some(i))
-            }
-        });
+        for (_, piece, _) in it.shape.pieces(1 << layer) {
+            cut.ranges(piece, |lo, hi| {
+                if hi < 0. || lo > cut.len {
+                    return;
+                }
+                if lo <= mid && hi.min(mid) >= left.0 {
+                    left = (hi.min(mid), Some(i))
+                }
+                if hi >= mid && lo.max(mid) <= right.0 {
+                    right = (lo.max(mid), Some(i))
+                }
+            });
+        }
     }
     let flank = |id: Option<usize>| id.map(|i| diagnostics::obstacle(b, i, layer));
     let clear = |id: Option<usize>| id.map_or(own, |i| b.clr(own, &b.items[i]));
@@ -176,7 +247,7 @@ mod tests {
         let classes = json!({"D":{"board":{"diff_pair_track_width":{"value_nm":"100000"},"diff_pair_gap":{"value_nm":"130000"}}},"V":{"board":{"clearance":{"value_nm":"100000"}}}});
         let mut b = Board::from_raw(
             &["BL_F_Cu".into()],
-            &[],
+            [],
             &[],
             &[],
             &[via("first", "-375000"), via("second", "375000")],
@@ -197,6 +268,27 @@ mod tests {
         assert_eq!(r["flanks"][1]["id"], "second");
         assert_eq!(r["deficit_mm"], 0.);
     }
+    #[test]
+    fn cut_through_a_track_arc_excludes_its_chord() {
+        let arc = curve::Arc::new(P(-2., 0.), P(0., 2.), P(2., 0.)).unwrap();
+        let shape = Shape::Arc(arc, 0.1);
+        let cut = Cut {
+            a: P(0., -3.),
+            u: P(0., 1.),
+            len: 6.,
+        };
+        let mut spans = vec![];
+        cut.ranges(&shape, |a, b| {
+            if b > a {
+                spans.push((a, b))
+            }
+        });
+        assert_eq!(spans.len(), 1);
+        assert!((spans[0].0 - 4.9).abs() < 1e-9 && (spans[0].1 - 5.1).abs() < 1e-9);
+        assert!(!intersects_segment(&shape, P(0., -1.), P(0., 1.)));
+        assert!(intersects_segment(&shape, P(0., 1.), P(0., 3.)));
+    }
+
     #[test]
     fn oblique_cut_through_rotated_pad_and_track() {
         let q = 0.5f64.sqrt();

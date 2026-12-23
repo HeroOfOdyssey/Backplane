@@ -28,7 +28,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         "composer.run" => {
             use crate::session::composer::{word_of, Word};
             match word_of(params["text"].as_str().unwrap_or("")) {
-                Some(Word::Btw(_) | Word::Settle | Word::Intent(_) | Word::Project(_) | Word::Give) => Activity,
+                Some(Word::Btw(_) | Word::Settle | Word::Intent(_) | Word::Project(_) | Word::Spawn | Word::Give) => Activity,
                 _ => Denied,
             }
         }
@@ -157,6 +157,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "link.resolve"
         | "locks.list"
         | "mech.list"
+        | "composer.complete"
         | "mentions.list"
         | "mentions.resolve"
         | "message.image"
@@ -220,6 +221,11 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         // (`bot:<id>`), making a Claude sync token (it travels to every linked machine) and gateway keys stay native.
         "account.view"
         | "accounts.page" => Passive,
+        "sexcrandr.pane" => match params["action"].as_str() {
+            Some("status" | "poll" | "revision") => Passive,
+            Some("start" | "cancel") => Activity,
+            _ => Denied,
+        },
         "account.act" => match params["action"].as_str() {
             Some("add") if params["provider"].as_str() == Some("claude-sync") => Denied,
             Some("signin" | "add" | "code" | "cancel" | "check") => Activity,
@@ -362,6 +368,17 @@ mod tests {
     }
 
     #[test]
+    fn browser_captures_without_launching_a_window() {
+        use serde_json::json;
+        for action in ["status", "poll", "revision", "start", "cancel"] {
+            assert!(allowed("sexcrandr.pane", &json!({"action":action})));
+        }
+        for action in ["scene", "open", ""] {
+            assert!(!allowed("sexcrandr.pane", &json!({"action":action})));
+        }
+    }
+
+    #[test]
     fn browser_signs_this_hub_in_and_administers_nothing_else_of_its_accounts() {
         use serde_json::json;
         assert_eq!(policy("accounts.page", &Value::Null), Policy::Passive);
@@ -391,6 +408,8 @@ mod tests {
         assert_eq!(policy("models.favorite", &json!({"provider":"claude","model":"opus"})), Policy::Activity);
         assert!(!allowed("composer.run", &json!({"text":"/secret example"})));
         assert!(allowed("composer.run", &json!({"text":"/settle"})));
+        assert!(allowed("composer.run", &json!({"text":"/spawn demo opus work"})));
+        assert_eq!(policy("composer.complete", &json!({})),Policy::Passive);
         assert_eq!(policy("privacy.ids", &Value::Null), Policy::Passive);
         assert_eq!(policy("thread.usage", &json!({"thread":"t1"})), Policy::Passive);
         // the ring's recordings are read and heard again; its webhook, token and delivery stay native

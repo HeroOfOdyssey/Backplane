@@ -33,6 +33,7 @@ fn write_or_recover<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<
 
 pub struct Hub {
     pub cfg: Cfg, pub auth: Auth, pub epoch: String, pub presenter: Arc<dyn Presenter>,
+    pub(crate) ask_index: std::sync::Mutex<crate::data::AskIndex>,
     pub store: Store, pub model: RwLock<Model>, gen: AtomicU64, pub changed: broadcast::Sender<u64>, pub frames: broadcast::Sender<Value>, pub native_key: String,
     commits: tokio::sync::mpsc::UnboundedSender<Commit>,
     rpc: std::sync::RwLock<std::collections::HashMap<&'static str, Arc<dyn RpcHandler>>>, http: std::sync::RwLock<Vec<(&'static str, Arc<dyn HttpHandler>)>>,
@@ -215,8 +216,8 @@ impl Hub {
             crate::mirror::warm_project_roots_async(warm_roots.clone());
             crate::present::sections::warm_hardware_cache_async(warm_roots);
         }
-        let hub = Arc::new(Hub { cfg, auth, epoch, presenter, store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) },
-            quiet: Default::default(), editor_stream: Default::default(), rpc: Default::default(), mirrors: Default::default(), http: Default::default(), observers: Default::default(), transforms: Default::default(), far: Default::default(), far_router: Default::default(), far_mcp: Default::default(), mirror_feed: Default::default(), mirror_gate: Default::default(), rebuild_run: Default::default(), rebuild_again: Default::default(), pairing: Default::default(), auth_route: Default::default(), outbox_max: std::sync::atomic::AtomicUsize::new(OUTBOX_MAX), signal_seq: AtomicU64::new(store.len() as u64), id_alloc: AtomicU64::new(0), view_bump: AtomicU64::new(0), need_resync: Default::default(), tailnet: Default::default(), extra_info: Default::default(), info_gen: AtomicU64::new(0), enrich_info_gen: AtomicU64::new(0), info_cache: Default::default(), enrich_info_cache: Default::default(), setting_cache: Default::default(), returns_memo: Default::default(), live: Default::default(), incoming: Default::default(), window_bin: Default::default(), accounts: Default::default(), voice_service: Default::default(), desks: crate::settings::alerts::Desks::new(), home_move: Default::default(), me: Default::default(), outboxes: Default::default() });
+        let hub = Arc::new(Hub { cfg, auth, epoch, presenter, editor_stream: Default::default(), ask_index: Default::default(), store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) },
+            quiet: Default::default(), rpc: Default::default(), mirrors: Default::default(), http: Default::default(), observers: Default::default(), transforms: Default::default(), far: Default::default(), far_router: Default::default(), far_mcp: Default::default(), mirror_feed: Default::default(), mirror_gate: Default::default(), rebuild_run: Default::default(), rebuild_again: Default::default(), pairing: Default::default(), auth_route: Default::default(), outbox_max: std::sync::atomic::AtomicUsize::new(OUTBOX_MAX), signal_seq: AtomicU64::new(store.len() as u64), id_alloc: AtomicU64::new(0), view_bump: AtomicU64::new(0), need_resync: Default::default(), tailnet: Default::default(), extra_info: Default::default(), info_gen: AtomicU64::new(0), enrich_info_gen: AtomicU64::new(0), info_cache: Default::default(), enrich_info_cache: Default::default(), setting_cache: Default::default(), returns_memo: Default::default(), live: Default::default(), incoming: Default::default(), window_bin: Default::default(), accounts: Default::default(), voice_service: Default::default(), desks: crate::settings::alerts::Desks::new(), home_move: Default::default(), me: Default::default(), outboxes: Default::default() });
         let _ = hub.me.set(Arc::downgrade(&hub));
         // housekeeping that cannot be written (a full disk) must not stop a hub that can still serve what it has
         if let Err(e) = hub.bootstrap() { crate::guard::degraded("log writes", &format!("{e:#}")); }
@@ -932,6 +933,61 @@ impl Hub {
     pub async fn settings_with_prefix(&self, prefix: &str) -> std::collections::BTreeMap<String, String> {
         self.settings_batch(&[prefix], &[]).await
     }
+    /// Read setting values for a pre-selected slice of `(key, 1-based seq)` pairs, serving hits
+    /// from `setting_cache` with 0 disk/archive reads and batching only misses via `store.get_many`.
+    /// Returns values in the same order as `items` (omitting entries that fail to parse or have `seq == 0`).
+    pub fn settings_by_key_seqs(&self, items: &[(String, u32)]) -> Vec<String> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut results: Vec<Option<String>> = vec![None; items.len()];
+        let mut miss_slots: Vec<(usize, String, u32, usize)> = Vec::new();
+        {
+            let mut cache = lock_or_recover(&self.setting_cache);
+            for (slot, (k, seq)) in items.iter().enumerate() {
+                if *seq == 0 {
+                    continue;
+                }
+                if let Some(cval) = cache.get(k, *seq) {
+                    results[slot] = Some(cval);
+                } else {
+                    miss_slots.push((slot, k.clone(), *seq, *seq as usize - 1));
+                }
+            }
+        }
+        if !miss_slots.is_empty() {
+            let idxs: Vec<usize> = miss_slots.iter().map(|(_, _, _, idx)| *idx).collect();
+            let mut fetched: Vec<(String, u32, String)> = Vec::with_capacity(miss_slots.len());
+            if let Ok(lines) = self.store.get_many(&idxs) {
+                for ((slot, k, seq, _), line) in miss_slots.into_iter().zip(lines) {
+                    if let Some(val) = serde_json::from_str::<Value>(&line)
+                        .ok()
+                        .and_then(|v| v["value"].as_str().map(str::to_string))
+                    {
+                        results[slot] = Some(val.clone());
+                        fetched.push((k, seq, val));
+                    }
+                }
+            } else {
+                for (slot, k, seq, idx) in miss_slots {
+                    if let Some(val) = self.store.get(idx).ok()
+                        .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                        .and_then(|v| v["value"].as_str().map(str::to_string))
+                    {
+                        results[slot] = Some(val.clone());
+                        fetched.push((k, seq, val));
+                    }
+                }
+            }
+            if !fetched.is_empty() {
+                let mut cache = lock_or_recover(&self.setting_cache);
+                for (k, seq, val) in fetched {
+                    cache.put(k, seq, val);
+                }
+            }
+        }
+        results.into_iter().flatten().collect()
+    }
     /// A receiver that hears the log's new length after every commit.
     pub fn subscribe(&self) -> broadcast::Receiver<u64> { self.changed.subscribe() }
     /// Keep the raw log and peer protocols compatible. UI subscribers see only committed messages.
@@ -986,7 +1042,7 @@ impl Hub {
     pub fn view_info_frame(&self) -> Option<Value> {
         let mut i = serde_json::Map::new();
         for (k, v) in lock_or_recover(&self.extra_info).iter() {
-            if !v.is_empty() && (k == "hub.offer" || k == "hub.back" || k == crate::settings::provider_notice::INFO_KEY || k == crate::enterprise::policy::INFO_KEY || k == "enterprise.status" || k == "kicad.update" || k == "kicad.install" || k.starts_with("editor.kicad.") || k.starts_with("editor.solidcraft.") || k == "tscircuit.install" || k == "tscircuit.runtime" || k == "blender.runtime" || k == "solidcraft.runtime" || k == "solidcraft.install" || k == "solidcraft.web" || k == "solidcraft.web.install" || k.starts_with("kicad.reload.") || k.starts_with("kicad.sel.") || k.starts_with("kicad.coedit.") || k.starts_with("kicad.progress.") || k.starts_with("kicad.checks.") || k.starts_with("browser.tabs.") || k.starts_with("drive.")) {
+            if !v.is_empty() && (k == "hub.offer" || k == "hub.back" || k == crate::settings::provider_notice::INFO_KEY || k == crate::enterprise::policy::INFO_KEY || k == "enterprise.status" || k == "kicad.update" || k == "kicad.install" || k == "sexcrandr.launch" || k.starts_with("editor.kicad.") || k.starts_with("editor.solidcraft.") || k == "tscircuit.install" || k == "tscircuit.runtime" || k == "blender.runtime" || k == "solidcraft.runtime" || k == "solidcraft.install" || k == "solidcraft.web" || k == "solidcraft.web.install" || k.starts_with("kicad.reload.") || k.starts_with("kicad.sel.") || k.starts_with("kicad.coedit.") || k.starts_with("kicad.progress.") || k.starts_with("kicad.checks.") || k.starts_with("browser.tabs.") || k.starts_with("drive.")) {
                 i.insert(k.clone(), json!(v));
             }
         }
@@ -1601,6 +1657,10 @@ mod write_tests {
             json!({"$":"SettingSet","key":"allowance.claude","value":"{\"pct\":50}","at":3}),
             json!({"$":"SettingSet","key":"accounts.inventory","value":"{\"profiles\":[]}","at":4}),
             json!({"$":"SettingSet","key":"fallback.outage.claude","value":"{\"until\":99}","at":5}),
+            json!({"$":"SettingSet","key":"account.limit.claude","value":"{\"reset\":123}","at":5}),
+            json!({"$":"SettingSet","key":"project.icon.p1","value":"cpu","at":5}),
+            json!({"$":"SettingSet","key":"project.pick.p1","value":"cpu blue","at":5}),
+            json!({"$":"SettingSet","key":"peer.own.p1","value":"me","at":5}),
             json!({"$":"SettingSet","key":"told.k1","value":"{\"text\":\"hi\"}","at":6}),
         ];
         // Add 4,200 non-lean keys (> old 4096 clear threshold) to verify two-gen cache retains hot entries.
@@ -1610,7 +1670,7 @@ mod write_tests {
         hub.commit_many(&evs).await.unwrap();
 
         let b1 = hub.settings_batch(
-            &["board.", "allowance.", "fallback.outage.", "told."],
+            &["board.", "allowance.", "fallback.outage.", "account.limit.", "project.icon.", "project.pick.", "peer.own.", "told."],
             &["accounts.inventory"],
         ).await;
         assert_eq!(b1.get("board.b1").map(String::as_str), Some("{\"title\":\"A\"}"));
@@ -1618,15 +1678,28 @@ mod write_tests {
         assert_eq!(b1.get("allowance.claude").map(String::as_str), Some("{\"pct\":50}"));
         assert_eq!(b1.get("accounts.inventory").map(String::as_str), Some("{\"profiles\":[]}"));
         assert_eq!(b1.get("fallback.outage.claude").map(String::as_str), Some("{\"until\":99}"));
+        assert_eq!(b1.get("account.limit.claude").map(String::as_str), Some("{\"reset\":123}"));
+        assert_eq!(b1.get("project.icon.p1").map(String::as_str), Some("cpu"));
+        assert_eq!(b1.get("project.pick.p1").map(String::as_str), Some("cpu blue"));
+        assert_eq!(b1.get("peer.own.p1").map(String::as_str), Some("me"));
         assert_eq!(b1.get("told.k1").map(String::as_str), Some("{\"text\":\"hi\"}"));
+
+        // Lean-full prefixes must be served directly from PolicyState without touching setting_cache / store.get_many.
+        {
+            let mut c = hub.setting_cache.lock().unwrap();
+            for k in ["fallback.outage.claude", "account.limit.claude", "project.icon.p1", "project.pick.p1", "peer.own.p1"] {
+                let seq = hub.model.read().await.setting_seq(k).unwrap();
+                assert_eq!(c.get(k, seq), None, "{k} must be served from PolicyState without store.get_many");
+            }
+        }
 
         let rooms = hub.settings_with_prefix("room.seen.").await;
         assert_eq!(rooms.len(), 4200);
-        // Two-generation cache must retain previously cached entries (old 4096 HashMap cleared everything!).
+        // Two-generation cache must retain previously cached non-lean entries (old 4096 HashMap cleared everything!).
         {
             let mut c = hub.setting_cache.lock().unwrap();
-            let seq = hub.model.read().await.setting_seq("fallback.outage.claude").unwrap();
-            assert_eq!(c.get("fallback.outage.claude", seq).as_deref(), Some("{\"until\":99}"));
+            let seq = hub.model.read().await.setting_seq("told.k1").unwrap();
+            assert_eq!(c.get("told.k1", seq).as_deref(), Some("{\"text\":\"hi\"}"));
         }
 
         // Update and clear a lean-full key: PolicyState fast-path must reflect both immediately.

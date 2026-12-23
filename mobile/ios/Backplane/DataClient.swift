@@ -254,6 +254,9 @@ final class DataClient {
         return hubName.isEmpty ? "Backplane" : hubName
     }
 
+    /// What the lists show, as the bar's title: the machine picked or all of them; the hub's name while no machine is linked.
+    var shownMachine: String { chips.first(where: \.on)?.displayLabel ?? hubDisplayName }
+
     @ObservationIgnored private let snapshotStore = SnapshotStore()
     @ObservationIgnored private var hubEpoch: String = ""
     /// Per-scope cursor for the sidebar/shell: advanced ONLY by `shell.sync` replies and `lists` pushes (never by `hello.seq` or `thread.open`).
@@ -556,6 +559,7 @@ final class DataClient {
         dueThreads = []; dueProjects = []
         projects = []; threads = []; entries = [:]; older = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
         features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
+        chips = []; machine = "" // another hub's machines
         needsSoundTracker.reset()
         hierarchy = DesignHierarchy()
         mgmt = [:]; mgmtDigest = ""; mgmtProject = ""; mgmtAsked = ""; mgmtRev += 1
@@ -1039,12 +1043,13 @@ final class DataClient {
                         let nextThreads = Array(byId.values).sorted { $0.updatedAt > $1.updatedAt }
                         if nextThreads != threads { threads = nextThreads }
                     }
-                    if let s = r.sections {
+                    if machine.isEmpty, let s = r.sections { // (not when a machine was picked meanwhile)
                         if s.sections != sections { sections = s.sections; observeNeedsSound(s.sections) }
                         if s.groupsTo != groupsTo { groupsTo = s.groupsTo }
                         if s.tabs != sideTabs { sideTabs = s.tabs }
+                        takeChips(s.machines)
                     }
-                    if let h = r.h { shellHashes = h }
+                    if machine.isEmpty, let h = r.h { shellHashes = h }
                     listsLoaded = true; scheduleSave()
                 } else {
                     listsLoaded = true
@@ -1179,7 +1184,10 @@ final class DataClient {
     }
     private(set) var sectionsOpen = Set(UserDefaults.standard.stringArray(forKey: "data.sections.open") ?? [])
     func loadSections() async {
-        guard has("sections"), let r: DSections = try? await call("sidebar.sections", ["open": Array(sectionsOpen)]) else { return }
+        let asked = machine
+        guard has("sections"), let r: DSections = try? await call("sidebar.sections", machineQ(["open": Array(sectionsOpen)])),
+              asked == machine else { return } // (another machine was picked meanwhile: its own read is on the way)
+        takeChips(r.machines)
         var changed = false
         if r.sections != sections { sections = r.sections; observeNeedsSound(r.sections); changed = true }
         if r.groupsTo != groupsTo { groupsTo = r.groupsTo; changed = true }
@@ -1304,9 +1312,15 @@ final class DataClient {
     /// The machine switcher (docs/PHONE-DATA.md, Your machines): the chips the hub sends with the lists (none with no linked machine), and the one in force.
     private(set) var chips: [DChip] = []
     private(set) var machine = ""
-    func pickMachine(_ v: String) { guard v != machine else { return }; machine = v; Task { await refresh() } }
+    func pickMachine(_ v: String) { guard v != machine else { return }; machine = v; forgetShell(); needsSoundTracker.reset(); Task { await refresh() } }
     private func machineQ(_ q: [String: Any]) -> [String: Any] { var q = q; if !machine.isEmpty { q["machine"] = machine }; return q }
-    private func takeChips(_ c: [DChip]?) { guard let c else { return }; chips = c; if let on = c.first(where: \.on), on.value != machine { machine = on.value } }
+    /// The lists kept are one machine's now, or no longer: the next `shell.sync` must not say this phone holds every machine's.
+    private func forgetShell() { shellHashes = [:]; shellSeq = 0 }
+    private func takeChips(_ c: [DChip]?) {
+        guard let c else { return }
+        if c != chips { chips = c; scheduleSave() }
+        if let on = c.first(where: \.on), on.value != machine { machine = on.value; forgetShell() }
+    }
     private func loadProjects(_ g: Int) async throws {
         let r: DProjectsPage = try await call("projects.list", machineQ(["limit": 100])); guard g == gen else { return }; takeChips(r.machines)
         flushLists()   // the deltas that came before the page are older than it
@@ -1994,7 +2008,7 @@ final class DataClient {
 
     // MARK: pictures
     nonisolated(unsafe) static let attachmentCache = NSCache<NSString, NSData>()
-    private func blobBytes(_ path: String) async -> Data? {
+    func blobBytes(_ path: String) async -> Data? {
         guard path.hasPrefix("/blob/"), let link, let u = Pairing.http(link, path: path, token: false) else { return nil }
         var req = URLRequest(url: u)
         if let w = Pairing.socket(link),
@@ -2135,7 +2149,7 @@ final class DataClient {
     }
 
     // MARK: the composer's own commands (feature commands): the hub runs them, the draft stays until it said yes
-    struct CommandResult: Decodable { let kind: String; var q: String?; var a: String?; var name: String?; var text: String?; var thread: String?; var path: String?; var error: String?; var note: String?; var repo: String? }
+    struct CommandResult: Decodable { let kind: String; var unsent: String?; var q: String?; var a: String?; var name: String?; var text: String?; var thread: String?; var path: String?; var error: String?; var note: String?; var repo: String? }
     private struct SecretAsks: Decodable { let asks: [SecretAsk] }
     /// The command this draft is, by the hub's own rule (session/composer.rs command_is): the word alone, or followed by a space or a new line.
     func commandOf(_ draft: String) -> Word? {
@@ -2143,7 +2157,7 @@ final class DataClient {
         return commands.first { w in
             guard lead.hasPrefix(w.word) else { return false }
             let r = lead.dropFirst(w.word.count)
-            return r.allSatisfy(\.isWhitespace) || r.first == " " || r.first == "\n"
+            return r.isEmpty || r.first?.isWhitespace == true
         }
     }
     /// Runs it; throws the hub's plain words when it cannot. `kind` says what became of it.
@@ -2347,9 +2361,10 @@ final class DataClient {
     /// Shows a finding in the open KiCad, when there is one.
     func checksFocus(_ id: String) async { _ = try? await callRaw("kicad.checks.focus", ["project": mgmtProject, "id": id]) }
     /// `thread`: the thread the draft is for; the hub lists `$` skills as that thread's project and agent have them.
-    func mentions(_ q: String, kind: String, thread: String = "") async -> [DMention] {
+    func mentions(_ q: String, kind: String, thread: String = "", before: String = "") async -> [DMention] {
         var p: [String: Any] = ["q": q, "kind": kind, "limit": 8]
         if !thread.isEmpty { p["thread"] = thread }
+        if (kind == "%" || kind == ">") && before.contains("~") { p["before"] = before }
         return ((try? await call("mentions.list", p) as DMentions)?.items) ?? []
     }
     /// The reference words of a draft's `text` (every sigil) as refs (`mentions.resolve`, feature `skillrefs`): the composer draws each as a pill. nil when the hub did not answer.
@@ -2390,7 +2405,11 @@ final class DataClient {
     /// Delete room (`room.delete`; the row asked first), and the list is read again.
     func roomDelete(_ room: String) async { _ = try? await call("room.delete", ["room": room]) as DEmpty; await loadBots() }
     func roomPosts(_ room: String) async -> [DPost] { ((try? await call("room.posts", ["room": room, "limit": 60]) as DPosts)?.posts) ?? [] }
-    func roomPost(_ room: String, _ text: String) async throws { _ = try await call("room.post", ["room": room, "text": text, "clientId": UUID().uuidString], as: DEmpty.self) }
+    func roomPost(_ room: String, _ text: String, images: [Data] = [], swarm: Bool = false) async throws {
+        var params: [String: Any] = ["room": room, "text": text, "clientId": UUID().uuidString]
+        if !images.isEmpty { params["attachments"] = Self.attachmentsParam(images) }
+        _ = try await call(swarm ? "swarm.post" : "room.post", params, as: DEmpty.self)
+    }
 
     // MARK: swarms (feature swarm, docs/SWARM.md Client data)
     func loadSwarms() async { guard has("swarm"), let r: DSwarmList = try? await call("swarm.list", ["project": ""]) else { return }; if swarmPlaces != r.machines { swarmPlaces = r.machines }; if swarms != r.swarms { swarms = r.swarms; scheduleSave() } }
@@ -2401,7 +2420,9 @@ final class DataClient {
         var p: [String: Any] = ["room": room]; if !since.isEmpty { p["since"] = since }
         return try await call("swarm.get", p)
     }
-    func swarmPost(_ room: String, _ text: String) async throws { _ = try await call("swarm.post", ["room": room, "text": text, "clientId": UUID().uuidString], as: DEmpty.self) }
+    func swarmPost(_ room: String, _ text: String, images: [Data] = []) async throws {
+        try await roomPost(room, text, images: images, swarm: true)
+    }
     func swarmAct(_ room: String, _ action: String, _ extra: [String: Any] = [:]) async throws {
         _ = try await call("swarm.act", extra.merging(["room": room, "action": action]) { _, b in b }, as: DEmpty.self)
         await loadSwarms()
@@ -2578,6 +2599,8 @@ final class DataClient {
             projects = s.projects; threads = s.threads
             features = Set(s.features); sections = s.sections; groupsTo = s.groupsTo; sideTabs = s.sideTabs
             bots = s.bots; rooms = s.rooms; swarms = s.swarms; home = s.home; shellHashes = s.shellHashes
+            // the pick is not kept: every machine again. A snapshot from before the machines were kept asks for the sections once more
+            if let saved = s.chips { chips = saved.map { var c = $0; c.on = c.value.isEmpty; return c } } else { shellHashes.removeValue(forKey: "@sections") }
             activeThreadId = s.activeThreadId
             scrollAnchors = s.scrollAnchors
             if let active = s.activeThreadId, !active.isEmpty {
@@ -2598,6 +2621,7 @@ final class DataClient {
         projects = c.projects; threads = c.threads; entries = c.entries; older = c.older
         features = Set(c.features ?? []); sections = c.sections ?? []; groupsTo = c.groupsTo ?? []
         bots = c.bots ?? []; rooms = c.rooms ?? []; swarms = c.swarms ?? []; shellHashes = c.shellHashes ?? [:]
+        shellHashes.removeValue(forKey: "@sections") // it kept no machines
         dirtyThreads = Set(c.entries.keys)
         listsLoaded = !c.threads.isEmpty || !c.projects.isEmpty || !sections.isEmpty
         #if DEBUG || BP_MEASURE
@@ -2633,7 +2657,8 @@ final class DataClient {
             home: home,
             shellHashes: shellHashes,
             activeThreadId: activeThreadId,
-            scrollAnchors: scrollAnchors
+            scrollAnchors: scrollAnchors,
+            chips: chips
         )
         let keepIds = SnapshotReconcile.pinnedThreadIds(
             activeThreadId: activeThreadId,

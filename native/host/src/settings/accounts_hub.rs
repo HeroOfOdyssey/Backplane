@@ -577,22 +577,46 @@ pub fn start_cli(hub: &Arc<Hub>, agents: Option<Arc<Agents>>, cli: crate::agents
     hub.register_rpc(Arc::new(AccountsRpc::new(mgr.clone())));
     super::accounts_sync::start(hub, mgr.clone());
     let (h, m) = (hub.clone(), mgr.clone());
+    let bg_refresh_on = !crate::copy::on() && (std::env::var_os("BACKPLANE_AGENTS").is_none() || std::env::var("BACKPLANE_USAGE_READ").map_or(false, |v| v == "1"));
+    if bg_refresh_on {
+        // Begin concurrent initial reverification of saved unchecked profiles right at startup so they
+        // settle off-thread before clients open Settings or the account picker.
+        m.spawn_reverify_unchecked();
+    }
     tokio::spawn(async move {
-        let (mut last_rev, mut last, mut seen) = (None::<u64>, String::new(), Seen::new());
+        let rev_notify = m.rev_notify();
+        let (mut last_rev, mut last, mut last_states, mut seen) = (None::<u64>, String::new(), Vec::<(String, String)>::new(), Seen::new());
         loop {
             // the background recheck of connected accounts: never on a copy of a log, never on a test hub (stand-in agents) unless its rig asks (BACKPLANE_USAGE_READ)
-            if !crate::copy::on() && (std::env::var_os("BACKPLANE_AGENTS").is_none() || std::env::var("BACKPLANE_USAGE_READ").map_or(false, |v| v == "1")) { let m2 = m.clone(); tokio::spawn(async move { m2.refresh().await }); }
+            if bg_refresh_on { let m2 = m.clone(); tokio::spawn(async move { m2.refresh().await }); }
             let rev = m.revision();
             if last_rev != Some(rev) {
                 last_rev = Some(rev);
                 let snap = m.snapshot(); let text = snap.to_string();
                 if text != last {
-                    last = text; found_seen(&h, &agents, &snap, &mut seen).await; h.set_info("accounts.live", &live_info(&snap)).await;
+                    last = text;
+                    found_seen(&h, &agents, &snap, &mut seen).await;
+                    h.set_info("accounts.live", &live_info(&snap)).await;
+                    let cur_states: Vec<(String, String)> = snap["profiles"].as_array().into_iter().flatten()
+                        .map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["state"].as_str().unwrap_or("").to_string()))
+                        .collect();
+                    let state_changed = !last_states.is_empty() && cur_states != last_states;
+                    last_states = cur_states;
                     // a gateway account's models are ones that provider's threads may run (settings/models.rs `accepts`): told to every client, and every view drawn again
-                    if super::models::set_accepts_map(gateway_models_by_provider(&snap)) { let live_info = super::models::info(); h.push_all(&json!({"t":"info","info":{"models":&live_info,"models.all":super::models::all()}})); crate::net::peerws::announce_models(&h.cfg.home, &live_info); h.bump_views(); }
+                    if super::models::set_accepts_map(gateway_models_by_provider(&snap)) {
+                        let live_info = super::models::info();
+                        h.push_all(&json!({"t":"info","info":{"models":&live_info,"models.all":super::models::all()}}));
+                        crate::net::peerws::announce_models(&h.cfg.home, &live_info);
+                        h.bump_views();
+                    } else if state_changed {
+                        h.bump_views();
+                    }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                _ = rev_notify.notified() => {}
+            }
         }
     });
     mgr
@@ -912,6 +936,13 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(crate::statehost::with_state_of(&hub, |st| st.threads.len() >= 12_016).unwrap_or(false), "policy state booted");
+        // The state can be read before its boot has written the one event it derives from a new log (autosettle.version); on a loaded machine that
+        // write came between the two counts below. Wait for it, so that only found_seen's own commits are counted.
+        for _ in 0..500 {
+            if hub.setting("autosettle.version").await.as_deref() == Some("1") { break }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(hub.setting("autosettle.version").await.as_deref(), Some("1"), "the policy boot's own commit landed");
 
         // 1. Parity check: PebbleIndex fast path matches full model scan exactly
         let mut fast = running_threads(&hub).await;

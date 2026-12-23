@@ -11,7 +11,7 @@ commit, update, end it, save, then re-read the file to check. `kicad_edit` is th
 1. takes the document's lock for the thread when nobody holds it (as `lock_acquire` would; released at the turn's end);
 2. opens the board or schematic `path` names if it is not open;
 3. runs `ops` in order, the item changes inside one commit (`message` is its name in KiCad's undo history);
-4. ends the commit, refills the zones (every zone when copper was added or moved, else the ones it changed), saves (the
+4. ends the commit, refills the pours affected by the edits, saves (the
    save is committed to main like any `SaveDocument`) and turns the person's viewer to the document (`show: false`
    leaves it);
 5. answers with what KiCad's own check now says that it did not say before the edit (`check`, below).
@@ -28,15 +28,24 @@ partial commits or stray files behind. `delete` accepts `optional: true` (on the
 `{deleted: 0}` on zero matches and skip `IDS_NONEXISTENT` by UUID without aborting the batch, while still enforcing the
 filter guard (`delete needs more than a kind`, ignoring non-filter keys such as `limit`, `fields`, `raw`, and `optional`).
 
-An op that fails drops the commit: none of the call's item changes stay and the document is not saved. Ops that act at
-once and ran before it (net classes, rules, which are written to the `.kicad_dru` then, refills, netlist imports, page
-settings, title blocks, library reloads and raw `ipc` commands) are not undone; the error names them and where each is
-kept (`already applied, not undone: rule (written to board.kicad_dru)`), leading with them when no commit was
-kept. KiCad shows a commit's changes only once it
+When an op fails, the driver asks KiCad to drop the active commit. A confirmed rollback also
+discards refill requests from those edits. Raw `CreateItems`, `UpdateItems` and `DeleteItems`
+participate in the item commit. If recovery drops them, the split report includes them in
+`dropped_ops` at their original indices. Immediate changes such as net classes, custom rules,
+refills, netlist imports, page settings, title blocks and library reloads survive the rollback.
+The error names those changes and any raw commands that applied outside the commit.
+KiCad shows a commit's changes only once it
 ends, so a `find` after a change ends the commit so far (its rows are the document as changed), and so does a `set` or
 `move` after a change KiCad does not show until then (an add, a placement, a raw write, or an update of a footprint it
-picks again: a move after a swap); a later failure then
-keeps and saves what came before that split, and attaches structured resumable fields on the error JSON
+picks again: a move after a swap). A later failure keeps the committed changes. Unless `save: false`,
+recovery runs pending zone refills before saving. If a refill fails, recovery leaves the edits open
+in KiCad and reports `committed_saved: false`. Refill and save without replaying the committed edits.
+An unchanged stackup schedules no refill or save. Live stackup writes apply outside the item
+commit. If KiCad cannot confirm a commit, rollback, layer change or physical stackup, recovery
+skips saving, sets `replay_unsafe: true` and omits `dropped_ops`. This also covers a batch that
+fails between raw `SetBoardEnabledLayers` and `UpdateBoardStackup` commands. Inspect the open
+document, including the enabled layers and physical stackup after a resize, before saving or retrying.
+The error JSON includes structured resumable fields
 (`committed_through`, `failed_op`, `committed_saved`, `dropped_ops` excluding already-applied non-transactional ops and
 already-committed new sheets, `dropped_op_indices`, `partial_results`). When `place_footprint` carries post-placement
 fields (`ref`, `value`, `fields`), it commits the staged placement before sending `UpdateItems` (avoiding KiCad's
@@ -151,22 +160,56 @@ An agent asked to route seven nets through a file wrote a clearance search in Py
 and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items):
 
 - **`route`.** The board as shapes: pads (round-rect corners exact), tracks, arcs, vias, holes, copper drawn as
-  graphics, the board's edge and keep-out areas, each with its layers and net. Each net's unconnected groups (copper that
-  touches; a pour's outline joins what stands in it) are joined by an A* search on a grid a quarter of the track or
+  graphics, the board's edge and board or footprint keepouts, each with its layers and net. KiCad supplies
+  footprint zone outlines in the local coordinates of the placed instance, with flips already applied to the geometry
+  and layer set. For footprints with routing keepouts the router reads the live instance scales once via
+  `SaveDocumentToString` in memory. It matches UUIDs, then scales, rotates and translates both the outer
+  boundary and the cutouts. If it cannot verify a scale, it stops before routing or ripping up traces. On signal layers
+  it protects other nets' pours during search and straightening, using each layer's fill and cutouts or its outline
+  before refill. A completed layer fill with all its islands removed leaves that layer open to routing.
+  Curved boundaries, including full circles, use a 0.001 mm target chord tolerance. Clearance includes the calculated error
+  bound even when an arc reaches the subdivision cap. Tracks and vias keep the larger of the zone and net clearances.
+  At a foreign signal-layer pour, both mechanical vias and microvias also keep the board's
+  hole clearance from the drill edge to the pour.
+  The router groups touching copper. A pour connects same-net items that touch the same copper island, even
+  when a pad only partly overlaps the copper at a cutout. For this check the router uses the actual circular
+  arcs of tracks and cutouts, the chamfered edges of pads and the rounded corners of copper graphics.
+  On an unfilled rounded rectangle only the stroke conducts. Each layer uses the padstack geometry on that
+  layer, including the diameter of each via and the rotated and offset primitives of custom pads.
+  Tracks on other nets keep the board's hole clearance from plated drills and slots, even when the
+  pad copper is offset. A mechanical via drill also keeps the board's hole-to-hole minimum on its own net.
+  With start/end-only rings the router connects only on the drill's end layers. For rings that depend
+  on connectivity, it checks KiCad's fill result on that layer before treating a pour as a connection.
+  For complex primitives such as ellipses and
+  Bézier curves the router reserves a bounding area for clearance. Such bounds cannot establish connectivity.
+  An unfilled outline protects other nets but
+  cannot establish connectivity. Use `{refill: true}` for unfilled pours already present on the board.
+  Edits to copper, zones, board edges, Margin graphics or clearance rules schedule a refill.
+  Footprint and board title block edits also schedule a refill because copper text anywhere on
+  the board can reference their values through `${R1:VALUE}` or `${TITLE}`.
+  A zone change can affect overlapping pours, so the refill covers
+  those too. Before routing, the harness commits earlier edits in the batch, runs any pending refill and
+  reads the current islands. A successful raw `RefillZones` request also clears the pending work
+  it covered. An omitted or empty `zones` list covers all committed edits. Named IDs clear only
+  those pending zones. A raw fill during an open item commit can see temporary geometry.
+  Affected zones are refreshed after commit or rollback before saving.
+  New traces or ripups schedule another refill before the next route or save.
+  An A* search joins each net's unconnected groups on a grid a quarter of the track width or
   finer (0.0125 to 0.025 mm), in 45 degree steps, with the clearance of the net's class and of each neighbour's, the
   edge clearance and the hole clearance. Vias are the kinds the board already has (a through via, or the micro via of
   each layer pair, made like one of the board's own: filled, capped, tented as they are), each at a price by how rare
   it is on the board, so a board of laser micro vias gets micro vias; a drilled via under a part of eight pads or
   more costs more, and a micro via may stand in a pad of its net. A layer the board hardly routes on costs a quarter
   more; a plane layer (an inner layer with a zone and next to no tracks) is open to a stack of micro vias passing
-  through and, at two and a half times the length, to a track; a track through another net's pour on an inner layer
+  through and, at two and a half times the length, to a track; a track through another net's pour on an inferred plane
   costs three times its length. A track keeps a little room over its clearance where there is room, and the way found
   on the grid is pulled into straight runs at 0, 45 and 90 degrees with no corner sharper than a right angle. A new
   track that ends part way along another of its net breaks that one there, as KiCad's own router does. Short nets go first; a
   net with no way goes first in the next try (four at most). `ripup: true` takes the nets' old tracks up first. A part
   named in place of a net stands for the nets on its pads, and another net's track lying on one of those pads is taken
   up with its net and routed again, and an old track's end where a pad stood before the exchange is cut back to where it
-  still joins something (what a footprint exchange leaves).
+  still joins something. The router keeps the original track if deleting or shortening it would lose
+  contact with any filled island on the same net and layer.
   An explicit `budget` in seconds overrides the default search time (60 s). The ceiling is 300 s or the
   configured route timeout if higher, bounded by the remaining total call time. A time cut reports
   `budget_s` and `budgeted`. Exhausting a search window does not prove a net unroutable.
@@ -187,6 +230,29 @@ and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items)
   `available_mm`, `required_mm` (two widths, the gap and both outer clearances) and `deficit_mm`.
   Extend the cut into each obstacle to identify both flanks. A free end uses the net clearance.
   This estimate uses the router's geometry and net classes. It cannot certify a route or check custom rules.
+- **`place_board`** is the default for new, unrouted boards. Use the pinned `layout-placement` skill to
+  group the circuit and decide which pads need short paths. Position the mechanical parts, RF module and
+  major ICs with `move` and save. Include their references in `fixed`. The Rust `bp-placement` solver
+  preserves these poses, KiCad locks and the side of every footprint. It places the rest in one edit.
+  The agent supplies the guidance. The solver runs locally without a model service.
+
+  Send the op alone on a clean, saved board before adding tracks, vias or pours. The following example
+  previews a supply capacitor and a switch-node connection. Omit `dry_run` to solve and apply.
+
+  ```json
+  {"ops":[{"place_board":{
+    "fixed":["J1","U1"],
+    "decaps":{"C1.1":"U1.4"},
+    "near":[["L1.1","U1.2",2,3]]
+  },"dry_run":true}]}
+  ```
+
+  Use actual same-net pad names from `find` with `kind: "pad"`. Each `near` entry gives two pad names,
+  a target distance in mm and a weight. Include critical power and sense paths, paired signals, antenna
+  keepouts and any other design-specific constraints. See `{describe: "place_board"}` for all keys.
+  Review the geometry report, including fixed overhangs and missed proximity targets. Read back the
+  saved footprints, check KiCad DRC, inspect both sides and verify escape paths before routing.
+  Use local edits or the KiStack workflow for boards outside the solver's scope.
 - **`place`.** A part goes next to a pin: its pad on the pin's net lands within `within` mm, at one of the four
   rotations square to the pin's part, at the nearest place where its courtyard overlaps no other and its pads keep
   their clearance. A courtyard that overlaps is pushed out the shortest way and centred in a slot between two parts; a
@@ -274,12 +340,14 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 | `{set: refs or {kind, ...match}, ...row keys}` | Change what the row shows: `value`, `fields: {MPN: ...}`, `at`, `rot`, BOM/board attributes (`dnp`, `in_bom`, `on_board` on symbols, `in_pos`, `in_sim`), a zone's `clearance`, `min_width`, `name`, `priority`, a track's `width`, `layer`, `net`. `raw: {...}` merges into KiCad's own item; a symbol's `definition` is refused (its library symbol is not changed by an update: delete and add). |
 | `{set: "U1.4" or ["U1.4", "U2.1"] or {kind: "pad", ref?, pad?, id?, ...}, ...pad keys}` | Board only: mutate pads via their owning footprint `definition` (`size`, `shape`, `roundrect_ratio`, `chamfer_ratio`, `teardrop`, `mask_margin`, `paste_margin`, `paste_margin_ratio`, `net`, `rot`, `at`, `clearance`, `drill`, `locked`, `raw`) and refill zones. Reads back KiCad's `UpdateItems` response indexed by pad KIID, surfacing `warnings` (and `unconfirmed: true` / `deferred: true`) if KiCad ignores or defers a change. |
 | `{set: {ref, field, at?, rot?, visible?, justify?, text?, size?, bold?, italic?, show_name?, layer?}}` | Addressable field placement for `Reference`, `Value`, `Footprint`, `Datasheet`, `Description`, and custom symbol/footprint fields (also `{set: {ref, field}, at, rot, visible, justify}` or `{set: "C5", field: "Value", ...}`). Moving a schematic field clears `fields_autoplaced` so KiCad keeps the placement. |
+| `{add: [{zone: {outline, layers?, net?, ...}}]}` | See Zones below and `{describe: "add.zone"}`. |
 | `{add: [...], sheet?, fit?}` | `{track: {from, to, width, layer, net}}`, `{via: {at, size, drill, net, layers}}`, `{wire: [[x, y] or "REF.PIN", ...]}`, `{label: {text, at, type, dir}}` (`dir`: the way the text runs from its anchor, `left` (KiCad's own when none is given), `right`, `up`, `down`: say it for a label on a pin, away from the part), `{junction: [x, y]}`, `{no_connect: [x, y]}`, `{sheet: {name, file, at, size, pins}}` (a new hierarchical sheet: "New files"), `{symbol: {lib, ref, value, at, rot, mirror, footprint, fields, pins}}`, or KiCad's own item with `@type` (a `SchematicSymbolInstance` naming only `definition.id` is placed from its library first, KiCad's definition kept whole, its own keys over it). A new symbol answers with its pins' places. A symbol KiCad gives with no pins and nothing drawn, fields only, is refused unless `allow_empty: true` (#1192: an HTTP library part whose source symbol had not loaded in the headless KiCad up to bp.13.2; place the source symbol itself with the part's fields instead). |
 | `{delete: ids or {kind, ...match}}` | A selector must say more than a kind. A selector first ends the call's open commit, so it finds what this call added. |
 | `{netclass: {name, clearance, track_width, diff_pair_width, diff_pair_gap, via_diameter, via_drill, patterns}}` | Added or changed (merged), the patterns assigned to it. |
 | `{rule: {name, condition, constraints: [{type, min, opt, max}], layer, severity}}` | Custom rules by name (`EditCustomRules`); `{rule: {remove: name}}`. |
-| `{refill: true}` | Refill every zone. |
+| `{refill: true}` or `{refill: []}` | Run KiCad’s full refill, including teardrops and generators. Use `{refill: ["zone-uuid", ...]}` for selected zones only. Subsequent operations read the refreshed geometry. Later copper edits schedule another refill before save. |
 | `{route: nets or parts, width, layers, vias, via: {size, drill}, ripup}` | Route what is unconnected on those nets (above). Answers per net: width, length, vias, layers; `failed` with why; `already_connected`. |
+| `{place_board: {fixed, decaps?, near?, pairs?, clusters?, keepouts?, power?, nets?, clearance?}, dry_run?}` | Model-guided whole-board placement. Provide at least one pin link or functional cluster. |
 | `{place: {ref: "U1.26", ...}, within, pad}` | Each part next to that pin (above). Answers its place, rotation, side and the pad's distance. |
 | `{place_footprint: {lib: "Lib:FP", at: [x, y], rot?, layer?, ref?, value?, fields?}}` | Board only: place one footprint (or a list) from a library at `(x, y)` in mm with optional rotation, layer (`F.Cu`/`B.Cu`), ref, value, and fields. Waits out any library load in flight. |
 | `{reload_library: "MyLib" or ["A", "B"] or {type?, scope?, nickname?, all?} or true}` | Reload specific symbol/footprint library tables (`ReloadLibrary`) after editing local `.kicad_sym`/`.kicad_mod` files, or load all libraries (`true`/`"all"`/`{all: true}` -> `LoadAllLibraries`). Nicknames resolve in the project first, with global fallback for missing entries. Give `scope: "global"` or `scope: "project"` to restrict lookup to one table. Does not save or run DRC/ERC. |
@@ -302,7 +370,7 @@ A row is what an agent reads and, with the same keys, what `set` writes:
 | pad | `id, ref, pad, net, at, pin` (+ `size, rot, layer, shape, teardrop, mask_margin, paste_margin` when present) |
 | track, arc | `id, from, to, width, layer, net` |
 | via | `id, at, size, drill, net` |
-| zone | `id, name, net, layers, priority, clearance, min_width, corners, type` |
+| zone | `id, name, net, layers, priority, clearance, min_width, pad_connection, thermal_gap, thermal_bridge_width, corners, type` (corners is a count) |
 | symbol | `id, ref, value, at, rot, lib, unit, sheet` (+ non-default `dnp, in_bom, on_board, in_pos, in_sim` + `fields`) |
 | wire | `id, from, to, type` |
 | label | `id, text, at, type` |
@@ -313,6 +381,21 @@ How an item is written back: the hub reads KiCad's own item, changes what the op
 text style, a zone's outline and every setting the row does not show stay as they were. A zone goes without its fills
 (KiCad refills it), a footprint without its body unless a field in it changed, a symbol without its library body; a
 symbol is updated on its own sheet, so one `set` reaches every sheet of a hierarchy.
+
+## Zones
+
+Use `outline` (alias `corners`) with three or more points in mm. Choose `layer` or a nonempty `layers` array.
+The default is F.Cu. The `corners` field returned by `find` is a count. Use `raw: true` for geometry.
+
+Both `add` and `set` accept `name`, unsigned `priority`, and `layers`. Copper also takes `net`, `clearance`,
+`min_width` (alias `min_thickness`), `pad_connection` (aliases `connection` and `zone_connection`), `thermal_gap`
+and `thermal_bridge_width` (aliases `thermal_spoke_width` and `thermal_width`). Choose one spelling per setting.
+The connection modes are `thermal`, `full`, `pth_thermal`, `none` and `inherited`.
+
+For a rule area omit copper settings. On creation `keepout: true` blocks tracks, vias and copper pours.
+Flat boolean flags `keepout_tracks`, `keepout_vias`, `keepout_copper`, `keepout_pads` and `keepout_footprints`
+imply a rule area and override those defaults. Alternatively, use `keepout: {tracks: true, vias: true}`
+to block exactly the restrictions marked true in the object (`tracks`, `vias`, `copper`, `pads`, `footprints`).
 
 ## Board graphics and text
 
@@ -334,6 +417,11 @@ Text takes a scalar size or `[width,height]` in mm, `rot` in degrees and `justif
 
 ## Schematic capture
 
+Never use global labels. Wire local connections directly and use `type: "local"` for individual signals spanning a
+sheet. Use buses with entries for groups, hierarchical sheet pins and matching `type: "hierarchical"` labels across
+sheets, and power symbols for rails. Plans reject `global: true`. Add buses and sheet interfaces separately after
+drawing a plan. The saved-sheet audit flags every `global_label`, including paired labels that pass ERC.
+
 Seven ops draw and check a whole schematic from a plan (`src/kicad/sch_tool.rs`, `sch_plan.rs`, `sch_audit.rs`,
 `sch_sym.rs`); the bundled `kicad-schematic-capture` skill is the workflow and `references/plan-format.md` in it the plan's
 fields and worked patterns. Six of them do not open the document in KiCad: they go in a call of their own (mixed with
@@ -343,7 +431,7 @@ other ops, or with `create`, the call is refused) and are answered with `saved: 
 |---|---|
 | `{pins: "Lib:Sym" or [...] or {symbols, rot?, mirror?: "x"\|"y", unit?, at?, mm?}}` | Each library symbol's pins per unit: number, name, type, the side it leaves the body, its offset from the symbol's `at` in plan units (1.27 mm, y down; `mm: true` for millimetres, `at` for sheet places), hidden; the body box; description, footprint, power. KiCad's own transform (rotation counter-clockwise, then mirror). Libraries: the project's `sym-lib-table` (`${KIPRJMOD}`, `*_SYMBOL_DIR`), a `.kicad_sym` in the project folder, then the runtime's installed libraries; `extends` resolved. A name not found answers the nearest names. |
 | `{localsym: {symbol: "Lib:Sym", pins: {"5": "input"} or ["5=input"], nick?}}` | A project copy of the symbol (and the symbol it `extends`) with those pins retyped, in `<project>/<nick>.kicad_sym` (nick defaults to the project folder's name, and may not be an installed library's), entered in the project's `sym-lib-table`; a symbol of the same name in it is replaced. For an ERC pin conflict the drawing cannot cure (a strap pin typed bidirectional tied to a rail). Answers `next: {reload_library: nick}` for a KiCad that has the project open. |
-| `{plan_check: {plan, expect?, partial?, layout?, nets?, max?}}` | The plan (inline, or the absolute path of its `.json`) laid out and checked without KiCad: blocks sized and arranged on the paper clear of the frame and title block (`rows` answered), cross-block nets promoted to global labels, then every finding: KiCad's ERC pin-type matrix (`pin_conflict`), `needs_pwr_flag` / `flag_not_needed`, `pin_unconnected`, `wire_end_free`, `wire_over_pin`, `stub_joins`, text over text/pins/symbols/wires, `symbol_overlap`, `no_room`, `out_of_bounds`, missing `fp`/`mpn`, and as advice `text_tight`, `wire_cross`, `wire_detour`, `wire_long`; with `expect` (text `NAME: REF.PIN ...`, its file, or `{name: [pins]}`) the netlist diff (`pin_missing`, `net_split`, `net_extra`, `net_name`...; `partial` compares only the parts drawn so far). Places are in plan units, block-local: `[12, -6] in "MCU"`. Answers `clean`, `stats`, `rows`, `counts`, `findings` grouped by kind with the fix, `summary`. |
+| `{plan_check: {plan, expect?, partial?, layout?, nets?, max?}}` | The plan (inline, or the absolute path of its `.json`) laid out and checked without KiCad: blocks sized and arranged on the paper clear of the frame and title block (`rows` answered), matching local labels connected across blocks on the sheet, then every finding: KiCad's ERC pin-type matrix (`pin_conflict`), `needs_pwr_flag` / `flag_not_needed`, `pin_unconnected`, `wire_end_free`, `wire_over_pin`, `stub_joins`, text over text/pins/symbols/wires, `symbol_overlap`, `no_room`, `out_of_bounds`, missing `fp`/`mpn`, and as advice `text_tight`, `wire_cross`, `wire_detour`, `wire_long`; with `expect` (text `NAME: REF.PIN ...`, its file, or `{name: [pins]}`) the netlist diff (`pin_missing`, `net_split`, `net_extra`, `net_name`...; `partial` compares only the parts drawn so far). Places are in plan units, block-local: `[12, -6] in "MCU"`. Answers `clean`, `stats`, `rows`, `counts`, `findings` grouped by kind with the fix, `summary`. |
 | `{plan_apply: {plan, expect?, force?, clear?}}` | A key the op, the plan, a block, a part or an entry does not have is refused by name (`plan_check` too). The plan drawn in this call: refused with the findings, nothing changed, while `plan_check` would find any (`force: true` draws it anyway). Expanded in the hub into ordinary ops: on an existing sheet the old drawing deleted first (`clear: false` keeps it), each delete `optional: true` so that what an earlier one took with it (a wire's junctions) is no error, and `page_settings` / `title_block` set; with `create: true` the plan's paper and title block become the new file's. Then symbols (multi-unit parts, fields placed per unit, power symbols `#PWR`, flags `#FLG`), wires, junctions, labels with `dir`, no-connects, block rectangles and titles, notes, the net-colour legend, and the net classes with their colours, every `add` with `fit: false`. It may share a call with other ops. The sheet is the one whose file is the call's `path`: the root schematic, or a sub-sheet's file (its every op, the clear's deletes too, names that sheet, so nothing on another sheet is touched); a file that no sheet of the project uses, or that several sheets share, is refused with nothing changed. |
 | `{audit: {erc?, max?}}` | The saved sheets (the root and every sub-sheet) read back and checked as `plan_check` checks a plan (pins unconnected, wire ends free, text over text, overlaps, off-grid, power orientation, out of bounds), plus `kicad-cli sch erc` (`erc: false` leaves it out). Answers `AUDIT CLEAN` or the findings grouped by kind. |
 | `{nets: {expect?}}` | KiCad's own netlist of the saved schematic (`kicad-cli sch export netlist`), as `NAME: REF.PIN ...` rows; with `expect` the diff and `NETLIST MATCHES` or what differs. |
@@ -380,7 +468,7 @@ descriptors); the running KiCad's version and capability list are `kicad_ipc_sta
 
 | Op | What it does |
 |---|---|
-| `{stackup: "get" \| "presets" \| {preset?, copper_layers?, thickness?, outer_copper?, inner_copper?, copper?, dielectrics?, layers?, mask?, silk?, finish?, impedance_controlled?, edge_connector?, edge_plating?}}` | Board: the physical stackup read as rows, or changed (`kedit/stackup.rs`). Through `UpdateBoardStackup` where the runtime handles it. On one that does not, a call of stackup ops alone is written to the saved board's text under the guards of any write of that file (the turn's snapshot, the document's lock, the person's unsaved edits) and KiCad reads the board again. That way is taken only for one stackup op alone in a saving call whose board KiCad says is unmodified (`GetDocumentModifiedState`): reading the file again drops what KiCad holds unsaved, so unsaved changes, a state KiCad does not say, `save: false` or other ops in the call are refused with the stackup unchanged (`Run::stackup_by_file`). |
+| `{stackup: "get" \| "presets" \| {preset?, copper_layers?, thickness?, outer_copper?, inner_copper?, copper?, dielectrics?, layers?, mask?, silk?, finish?, impedance_controlled?, edge_connector?, edge_plating?}}` | Board: the physical stackup read as rows, or changed (`kedit/stackup.rs`). Before enabling more layers, the op checks the thickness of every copper layer, mask and dielectric ply in whole nanometres, the total thickness and the material properties. Layer increases use `SetBoardEnabledLayers` before `UpdateBoardStackup`, preserving technical layers and verifying both counts. Named colours survive on matching layers and plies. KiCad derives board thickness from the physical build. For layer removal (refused if occupied) or a runtime without live support, a single stackup op is written to the saved board's text under the guards of any write of that file (the turn's snapshot, the document's lock, the person's unsaved edits) and KiCad reads the board again. That way is taken only for one stackup op alone in a saving call whose board KiCad says is unmodified (`GetDocumentModifiedState`): reading the file again drops what KiCad holds unsaved, so unsaved changes, a state KiCad does not say, `save: false` or other ops in the call are refused with the stackup unchanged (`Run::stackup_by_file`). |
 | `{lib_table: "list" \| "plugin_types" \| {action, kind?, scope?, name, uri?, type?, ...}}` | The project's or global `sym-lib-table` / `fp-lib-table`: list, add, update, upsert, remove, `create_lib` (`kedit/libtable.rs`). |
 | `{lib_items: {library, query?, limit?, offset?}}`, `{lib_item: {id}}` | The running KiCad's own view of a library and of one entry, plugin libraries included (`kedit/parts.rs`). |
 | `{lib_save: {id, from \| definition \| footprint_id, overwrite?}}`, `{lib_import: {library, source_path \| source_text \| source_library, names?, rename?, overwrite?, dry_run?}}` | One entry saved into a project library, or a vendor library imported into one. |

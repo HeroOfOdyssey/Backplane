@@ -10,6 +10,7 @@ mod composer_token;
 
 pub fn popup_matches_pair(shown: &str, shown_caret: usize, text: &str, caret: usize) -> bool {
     if shown == text && shown_caret == caret { return true; }
+    if text.trim_start().starts_with('/') { return false; }
     composer_token::anchor(shown, shown_caret).is_some_and(|anchor|
         composer_token::anchor(text, caret) == Some(anchor) && shown[..anchor.0] == text[..anchor.0])
 }
@@ -40,6 +41,16 @@ pub fn effective_popup_skills<'a>(
     None
 }
 
+/// Apply a hub edit only to the draft it was computed for. The replacement
+/// already includes quoting, separators and the full extent of a partial token.
+fn positional_edit(text: &str, pos: &Value, item: &Value) -> Option<(String, usize)> {
+    let start = pos["start"].as_u64()? as usize;
+    let end = pos["end"].as_u64()? as usize;
+    let insert = item["insert"].as_str()?;
+    text.get(start..end)?;
+    Some((format!("{}{insert}{}", &text[..start], &text[end..]), start + insert.len()))
+}
+
 /// The popup's highlighted row after Up (-1) or Down (1): it goes round.
 pub fn popup_step(ix: usize, d: i32, n: usize) -> usize { (ix as i32 + d).rem_euclid(n.max(1) as i32) as usize }
 
@@ -55,11 +66,28 @@ impl Backplane {
     /// A composer event (paste, drop, picked files): start the uploads off the UI thread; say why when nothing starts.
     pub(crate) fn attach_event(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
         if matches!(event, ComposerEvent::CopyTimeline) { return self.timeline_copy(cx); }
-        if let ComposerEvent::PopupMove(d) = event { let n = self.popup_rows().len(); if n > 0 { self.screens.popup_ix = popup_step(self.screens.popup_ix, *d, n); self.screens.popup_scroll.scroll_to_item(self.screens.popup_ix); self.m("popup", serde_json::json!({"ix": self.screens.popup_ix, "rows": n})); cx.notify(); } return; }
+        if let ComposerEvent::PopupMove(d) = event { let n = self.popup_rows(cx).len(); if n > 0 { self.screens.popup_ix = popup_step(self.screens.popup_ix, *d, n); self.screens.popup_scroll.scroll_to_item(self.screens.popup_ix); self.m("popup", serde_json::json!({"ix": self.screens.popup_ix, "rows": n})); cx.notify(); } return; }
         if matches!(event, ComposerEvent::PopupPick) { self.popup_pick(cx); return; }
         if matches!(event, ComposerEvent::SelectAllTimeline) { self.select_all_key(None, cx); return; }
         if let ComposerEvent::Recall(d) = event { self.recall_sent(*d, cx); return; }
         if let ComposerEvent::RemoveImages(numbers) = event { return self.remove_images(numbers, cx); }
+        if let Some(room) = attach::room_target(&self.data["bot"]) {
+            self.screens.attacher.show(&room);
+            let slots = attach::MAX_FILES.saturating_sub(attach::pictures(&self.data["bot"]).len());
+            let (limited, skipped) = match event {
+                ComposerEvent::Files(paths) if paths.len() > slots =>
+                    (Some(ComposerEvent::Files(paths[..slots].to_vec())), paths.len() - slots),
+                _ => (None, usize::from(slots == 0)),
+            };
+            if skipped > 0 {
+                self.error = crate::i18n::tf("gpui.attach.first", &[("max", attach::MAX_FILES.into()), ("skipped", skipped.into())]);
+            }
+            if slots > 0 {
+                if let Err(e) = self.screens.attacher.event(&self.tx, &room, 8 << 20, limited.as_ref().unwrap_or(event), "", 0) { self.error = e; }
+            }
+            cx.notify();
+            return
+        }
         let cap = self.data["thread"]["cap"].as_u64().unwrap_or(DEFAULT_CAP);
         let to = box_thread(&self.selected, self.project_page.is_some()).to_string();
         // on a page, its own line by the box says why (it goes with the page), not the window's error line, which stayed after it
@@ -68,6 +96,15 @@ impl Backplane {
         cx.notify();
     }
     pub(super) fn remove_images(&mut self, numbers: &[usize], cx: &mut Context<Self>) {
+        if attach::room_target(&self.data["bot"]).is_some() {
+            let paths = attach::pictures(&self.data["bot"]);
+            for n in numbers {
+                if let Some(path) = paths.get(n.saturating_sub(1)) {
+                    let _ = self.tx.try_send(Command::Action("detach".into(), path.clone()));
+                }
+            }
+            return
+        }
         let paths = attach::pictures(&self.data["thread"]);
         let mut removed = vec![];
         for &n in numbers {
@@ -145,7 +182,8 @@ impl Backplane {
     ///   `Command::DraftAt` (150 ms) so heavy `view.action("draft")` rebuilds never contend with popup open latency.
     /// - For plain text edits, send the leading edge immediately and coalesce the burst for 30 ms.
     pub(crate) fn send_draft_at(&mut self, text: String, caret: usize, cx: &mut Context<Self>) {
-        let on_token = composer_token::anchor(&text, caret).is_some();
+        let slash = text.trim_start().starts_with('/');
+        let on_token = slash || composer_token::anchor(&text, caret).is_some();
         if on_token {
             self.screens.popup_seq = self.screens.popup_seq.wrapping_add(1);
             let seq = self.screens.popup_seq;
@@ -190,7 +228,14 @@ impl Backplane {
     /// A picture arrived: startup restores its saved draft, and a hub-driven thread/bot switch swaps the composer's draft; open asks get their boxes.
     pub(crate) fn picture_arrived(&mut self, selected: &str, cx: &mut Context<Self>) {
         // every picture names the thread on screen, so an upload that ends later is reported only if it is still the one shown (a bot's chat is opened by its row, which never goes through thread_switch)
-        if !selected.is_empty() { self.screens.attacher.show(selected); }
+        if let Some(room) = attach::room_target(&self.data["bot"]) {
+            let paths = attach::pictures(&self.data["bot"]);
+            self.screens.attacher.show(&room);
+            self.screens.attacher.previews.reconcile(&room, &paths);
+            for b in self.screens.attacher.batches.iter().filter(|b| b.thread == room) {
+                b.paths.lock().unwrap().retain(|p| !paths.contains(p));
+            }
+        } else if !selected.is_empty() { self.screens.attacher.show(selected); }
         let box_now = self.input.read(cx).content.to_string();
         if let Some(next) = super::drafts::on_picture(&mut self.drafts, &self.selected, selected, &box_now, self.project_page.is_some()) {
             if !self.selected.is_empty() {
@@ -273,14 +318,12 @@ impl Backplane {
         }
     }
     /// The words of the popup rows the hub offers now (none while it offers none).
-    pub(crate) fn popup_rows(&self) -> Vec<String> {
+    pub(crate) fn popup_rows(&self, cx: &App) -> Vec<String> {
         if self.screens.popup_shut { return vec![]; }
         let box_th = box_thread(&self.selected, self.project_page.is_some());
-        let rows: &[Value] = if let Some(f) = self.screens.popup_fast.as_ref().filter(|f| f.thread == box_th) {
-            f.rows.as_slice()
-        } else {
-            self.data["thread"]["skills"].as_array().map_or(&[], Vec::as_slice)
-        };
+        let input = self.input.read(cx);
+        let rows = effective_popup_skills(&self.data["thread"], self.screens.popup_fast.as_ref(),
+            box_th, input.content.as_ref(), input.editor().head()).unwrap_or_default();
         rows.iter().map(|s| s.get("word").or_else(|| s.get("name")).and_then(Value::as_str).unwrap_or("").to_string()).filter(|w| !w.is_empty()).collect()
     }
     /// Choose the highlighted row: the hub puts its word where the one being typed is.
@@ -301,12 +344,36 @@ impl Backplane {
     /// Enter on an open popup: completes the row, except a command typed in full, which is sent.
     pub(crate) fn popup_enter(&mut self, cx: &mut Context<Self>) -> bool { self.popup_pick_by(cx, true) }
     fn popup_pick_by(&mut self, cx: &mut Context<Self>, enter: bool) -> bool {
-        let rows = self.popup_rows();
+        let rows = self.popup_rows(cx);
         if enter { if let Some(w) = rows.get(self.screens.popup_ix.min(rows.len().saturating_sub(1))) { if !enter_completes(w, &self.input.read(cx).content) { return false; } } }
         let Some(word) = rows.get(self.screens.popup_ix.min(rows.len().saturating_sub(1))).cloned() else { return false };
-        self.flush_pending_draft();
+        self.pick_word(word,cx);
+        true
+    }
+    pub(crate) fn pick_word(&mut self, word:String, cx:&mut Context<Self>) {
         self.screens.popup_off = None;
-        let _ = self.tx.try_send(Command::Action("skill".into(), word)); self.await_completion(cx); cx.notify(); true
+        let input = self.input.read(cx);
+        let text = input.content.as_ref();
+        let caret = input.editor().head();
+        if text.trim_start().starts_with('/') {
+            let edit = if word.starts_with('/') && !text[..caret].contains(char::is_whitespace) {
+                let mut next = word.clone();
+                next.push(' ');
+                Some((format!("{next}{}",text[caret..].trim_start()),next.len()))
+            } else if let Some(f) = &self.screens.popup_fast {
+                if f.draft != text || f.caret != caret { return }
+                f.rows.iter().find(|r|r["word"]==word).and_then(|r| positional_edit(text,&f.position,r))
+            } else {None};
+            if let Some((next,at)) = edit {
+                self.screens.popup_fast = None;
+                self.screens.pending_draft = None;
+                self.input.update(cx, |i,cx|i.set_with_caret(next,at,cx));
+                cx.notify();
+                return
+            }
+        }
+        self.flush_pending_draft();
+        let _ = self.tx.try_send(Command::Action("skill".into(), word)); self.await_completion(cx); cx.notify();
     }
     /// Go to a message by its entry id (a reply's link); nothing when the rows held do not have it.
     pub(crate) fn timeline_goto(&mut self, id: &str) {
@@ -597,6 +664,7 @@ impl Backplane {
         self.screens.plots.sync(owner, open, thread["viewer"]["open"] == "split");
         self.screens.plots.sync_tiles(&thread["viewer"]);
         self.sync_solid_slot();
+        self.studio_sync();
         self.sync_tile_solids(cx);
         self.show_kept_plot();
         self.draft_from_hub(cx);
@@ -845,6 +913,14 @@ pub fn far_from(max: f32, y: f32) -> bool { max - y > FAR }
 
 #[cfg(test)]
 mod tests {
+    #[core::prelude::v1::test]
+    fn positional_edit_keeps_the_suffix_and_places_the_caret() {
+        let p = serde_json::json!({"start":5,"end":10});
+        let row = serde_json::json!({"insert":"\"A B\" "});
+        assert_eq!(positional_edit("/cmd part tail",&p,&row),Some(("/cmd \"A B\" tail".into(),11)));
+        assert!(positional_edit("/cmd a",&p,&row).is_none());
+        assert!(!popup_matches_pair("/cmd @a",7,"/cmd @ab",8));
+    }
     #[test] fn a_project_pages_box_belongs_to_no_thread() {
         assert_eq!(super::box_thread("h|t1", false), "h|t1");
         assert_eq!(super::box_thread("h|t1", true), "", "over a project's page: no draft of, no picture for, the thread under it");
@@ -877,7 +953,9 @@ mod tests {
             let refined = format!("{draft}{suffix}");
             assert!(popup_matches_editor(&thread, &refined, refined.len()));
         }
-        for invalid in ["user@example.com", "100%off", "$a.b"] {
+        assert!(popup_matches_pair("~mac", 4, "~mac.lo", 7));
+        assert!(enter_completes("~local", "~local"));
+        for invalid in ["user@example.com", "100%off", "$a.b", "~/src", "~user/src", "link~id", "~~strike~~"] {
             assert!(composer_token::anchor(invalid, invalid.len()).is_none());
         }
     }
@@ -890,7 +968,7 @@ mod tests {
             thread: "t1".into(),
             draft: "@b".into(),
             caret: 2,
-            seq: 5,
+            seq: 5, position: Value::Null,
             rows: vec![serde_json::json!({"word": "@bub", "label": "@bub", "desc": "uberbot"})],
         };
         let got = effective_popup_skills(&stale_thread, Some(&fast), "t1", "@b", 2).unwrap();

@@ -28,7 +28,7 @@ const DIELECTRIC_KEYS: &[&str] = &["type", "thickness", "material", "epsilon_r",
 const MASK_KEYS: &[&str] = &["thickness", "material", "epsilon_r", "loss_tangent", "color"];
 const SILK_KEYS: &[&str] = &["material", "color"];
 /// What a live write answers on a KiCad without the handler: the caller (and the agent reading it) sends the op alone instead.
-pub const NEEDS_FILE: &str = "this KiCad has no UpdateBoardStackup handler, so the stackup cannot be changed in the same commit as other ops: send the stackup op in a kicad_edit call of its own (no other ops) and Backplane writes it to the saved board, which KiCad reloads. Nothing was changed";
+pub const NEEDS_FILE: &str = "this change requires the saved board (layer removal or missing live stackup support): send the stackup op in a kicad_edit call of its own (no other ops) and Backplane writes it to the saved board, which KiCad reloads. Nothing was changed";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sub { pub thickness: f64, pub locked: bool, pub material: String, pub epsilon_r: f64, pub loss_tangent: f64, pub color: Option<String>, pub spec_frequency: Option<f64>, pub model: Option<String> }
@@ -68,6 +68,21 @@ impl Stackup {
     }
     /// The finished board's thickness: copper, dielectrics and masks (what KiCad's Board Setup totals).
     pub fn thickness(&self) -> f64 { r(self.copper.iter().sum::<f64>() + self.dielectrics.iter().map(Dielectric::thickness).sum::<f64>() + self.mask.iter().flatten().map(|m| m.thickness).sum::<f64>()) }
+    /// BOARD_STACKUP::Deserialize requires each rounded thickness to be positive
+    /// and their sum to fit an int. Count each dielectric ply exactly once.
+    fn check_thicknesses(&self) -> Result<(), String> {
+        let masks = self.mask.iter().flatten().map(|m| m.thickness);
+        let plies = self.dielectrics.iter().flat_map(|d| d.subs.iter().map(|s| s.thickness));
+        let mut total = 0_i64;
+        for mm in self.copper.iter().copied().chain(masks).chain(plies) {
+            let nm = (mm * 1e6).round() as i64;
+            if nm <= 0 { return Err("every copper, mask and dielectric ply thickness must round to at least 1 nm".into()) }
+            if nm > i32::MAX as i64 - total { return Err("total stackup thickness exceeds KiCad's limit of 2147483647 nm".into()) }
+            total += nm;
+        }
+        Ok(())
+    }
+
     /// The names a `layers` patch may use, top to bottom.
     pub fn names(&self) -> Vec<String> {
         let n = self.copper.len(); let mut v = vec![];
@@ -214,16 +229,21 @@ impl Stackup {
         let mut s = Stackup { copper: vec![], dielectrics: vec![], mask: [None, None], silk: [None, None], paste: [false, false], finish: "None".into(), impedance_controlled: false, edge_connector: "none".into(), edge_plating: false, defined: true };
         for l in all.into_iter().filter(|l| !any || l["enabled"] == true) {
             let side = if l["layer"].as_str().unwrap_or("").starts_with("BL_B_") { 1 } else { 0 };
-            let color = color_text(&l["color"]);
+            // KiCad sends the native name alongside its numeric preview. An
+            // explicitly empty name clears the colour, even if a preview exists.
+            let color = match l.get("color_name") {
+                Some(name) => s_opt(name),
+                None => color_text(&l["color"]),
+            };
             match l["type"].as_str().unwrap_or("") {
                 "BSLT_COPPER" => s.copper.push(mm(&l["thickness"])),
                 "BSLT_SILKSCREEN" => s.silk[side] = Some(Silk { material: s_opt(&l["silkscreen"]["material_name"]).or(s_opt(&l["material_name"])), color }),
                 "BSLT_SOLDERPASTE" => s.paste[side] = true,
                 "BSLT_SOLDERMASK" => { let m = &l["soldermask"]; s.mask[side] = Some(Mask { thickness: if m["thickness"].is_object() { mm(&m["thickness"]) } else { mm(&l["thickness"]) }, material: s_opt(&m["material_name"]), epsilon_r: m["epsilon_r"].as_f64().unwrap_or(0.0), loss_tangent: m["loss_tangent"].as_f64().unwrap_or(0.0), color }) }
                 "BSLT_DIELECTRIC" => { let d = &l["dielectric"];
-                    let subs: Vec<Sub> = d["layer"].as_array().into_iter().flatten().map(|p| Sub { thickness: mm(&p["thickness"]), locked: p["thickness_locked"] == true, material: p["material_name"].as_str().unwrap_or("").to_string(), epsilon_r: p["epsilon_r"].as_f64().unwrap_or(0.0), loss_tangent: p["loss_tangent"].as_f64().unwrap_or(0.0),
-                        color: color.clone(), spec_frequency: p["spec_frequency"].as_f64(), model: match p["dielectric_model"].as_str() { Some("DM_DJORDJEVIC_SARKAR") => Some("djordjevic_sarkar".into()), Some("DM_CONSTANT") => Some("constant".into()), _ => None } }).collect();
-                    s.dielectrics.push(Dielectric { kind: if d["type"] == "BSDT_PREPREG" { "prepreg" } else { "core" }.into(), subs: if subs.is_empty() { vec![Sub::fr4(mm(&l["thickness"]))] } else { subs } }) }
+                    let subs: Vec<Sub> = d["layer"].as_array().into_iter().flatten().enumerate().map(|(i, p)| Sub { thickness: mm(&p["thickness"]), locked: p["thickness_locked"] == true, material: p["material_name"].as_str().unwrap_or("").to_string(), epsilon_r: p["epsilon_r"].as_f64().unwrap_or(0.0), loss_tangent: p["loss_tangent"].as_f64().unwrap_or(0.0),
+                        color: if i == 0 { color.clone() } else { s_opt(&p["color_name"]) }, spec_frequency: p["spec_frequency"].as_f64(), model: match p["dielectric_model"].as_str() { Some("DM_DJORDJEVIC_SARKAR") => Some("djordjevic_sarkar".into()), Some("DM_CONSTANT") => Some("constant".into()), _ => None } }).collect();
+                    s.dielectrics.push(Dielectric { kind: if d["type"] == "BSDT_PREPREG" { "prepreg" } else { "core" }.into(), subs: if subs.is_empty() { vec![Sub { color, ..Sub::fr4(mm(&l["thickness"])) }] } else { subs } }) }
                 _ => {}
             }
         }
@@ -237,7 +257,13 @@ impl Stackup {
     /// The `kiapi.board.BoardStackup` of an `UpdateBoardStackup`.
     pub fn to_ipc(&self) -> Value {
         let n = self.copper.len(); let nm = |v: f64| json!({"value_nm": super::nm(v)}); let mut ls = vec![];
-        let with_color = |mut v: Value, c: &Option<String>| { if let Some(c) = c.as_deref().and_then(color_value) { v["color"] = c } v };
+        let with_color = |mut v: Value, c: &Option<String>| {
+            if let Some(name) = c {
+                v["color_name"] = json!(name);
+                if let Some(rgba) = color_value(name) { v["color"] = rgba }
+            }
+            v
+        };
         let silk = |ls: &mut Vec<Value>, s: usize| if let Some(k) = &self.silk[s] { ls.push(with_color(json!({"layer": format!("BL_{}_SilkS", SIDE[s]), "enabled": true, "type": "BSLT_SILKSCREEN", "silkscreen": {"material_name": k.material.clone().unwrap_or_default()}}), &k.color)) };
         let paste = |ls: &mut Vec<Value>, s: usize| if self.paste[s] { ls.push(json!({"layer": format!("BL_{}_Paste", SIDE[s]), "enabled": true, "type": "BSLT_SOLDERPASTE"})) };
         let mask = |ls: &mut Vec<Value>, s: usize| if let Some(m) = &self.mask[s] { ls.push(with_color(json!({"layer": format!("BL_{}_Mask", SIDE[s]), "enabled": true, "type": "BSLT_SOLDERMASK", "thickness": nm(m.thickness),
@@ -246,14 +272,16 @@ impl Stackup {
         for i in 0..n {
             ls.push(json!({"layer": super::layer_enum(&cu_name(i, n)), "enabled": true, "type": "BSLT_COPPER", "thickness": nm(self.copper[i]), "material_name": "copper"}));
             if let Some(d) = self.dielectrics.get(i) {
-                let subs: Vec<Value> = d.subs.iter().map(|s| { let mut p = json!({"epsilon_r": s.epsilon_r, "loss_tangent": s.loss_tangent, "material_name": s.material, "thickness": nm(s.thickness), "thickness_locked": s.locked});
+                let subs: Vec<Value> = d.subs.iter().enumerate().map(|(i, s)| { let mut p = json!({"epsilon_r": s.epsilon_r, "loss_tangent": s.loss_tangent, "material_name": s.material, "thickness": nm(s.thickness), "thickness_locked": s.locked});
+                    // KiCad puts the first ply's colour on the layer, subsequent ones on the ply.
+                    if i > 0 { if let Some(name) = &s.color { p["color_name"] = json!(name) } }
                     if let Some(f) = s.spec_frequency { p["spec_frequency"] = json!(f); p["dielectric_model"] = json!(if s.model.as_deref() == Some("djordjevic_sarkar") { "DM_DJORDJEVIC_SARKAR" } else { "DM_CONSTANT" }) } p }).collect();
                 ls.push(with_color(json!({"layer": "BL_UNDEFINED", "enabled": true, "type": "BSLT_DIELECTRIC", "thickness": nm(d.subs.first().map_or(0.0, |s| s.thickness)),
                     "dielectric": {"type": if d.kind == "prepreg" { "BSDT_PREPREG" } else { "BSDT_CORE" }, "layer": subs}}), &d.subs.first().and_then(|s| s.color.clone())));
             }
         }
         mask(&mut ls, 1); paste(&mut ls, 1); silk(&mut ls, 1);
-        json!({"finish": {"type_name": self.finish}, "impedance": {"is_controlled": self.impedance_controlled},
+        json!({"copper_layer_count": n, "finish": {"type_name": self.finish}, "impedance": {"is_controlled": self.impedance_controlled},
             "edge": {"connector": {"type": match self.edge_connector.as_str() { "yes" => "BECT_PLAIN", "bevelled" => "BECT_BEVELED", _ => "BECT_NONE" }}, "plating": {"has_edge_plating": self.edge_plating}}, "layers": ls})
     }
 }
@@ -264,7 +292,7 @@ fn color_text(c: &Value) -> Option<String> {
     let p = |k: &str, d: f64| (c[k].as_f64().unwrap_or(d).clamp(0.0, 1.0) * 255.0).round() as u8;
     Some(format!("#{:02X}{:02X}{:02X}{:02X}", p("r", 0.0), p("g", 0.0), p("b", 0.0), p("a", 0.0)))
 }
-/// The other way; a named colour ("Green") has no IPC form and is left for KiCad to keep.
+/// Numeric preview for a custom hex colour. Named colours only need color_name.
 fn color_value(s: &str) -> Option<Value> {
     let h = s.strip_prefix('#')?; if h.len() != 6 && h.len() != 8 || !h.is_ascii() { return None }
     let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|v| (v as f64 / 255.0 * 1e4).round() / 1e4);
@@ -332,7 +360,10 @@ fn length(v: &Value, what: &str, oz: bool) -> Result<f64, String> {
             else { take("um", 0.001).or(take("mil", 0.0254)).or(take("mm", 1.0)).or(t.parse().ok()).ok_or_else(bad)? } }
         _ => return Err(bad()),
     };
-    if x > 0.0 && x <= 10.0 { Ok(r(x)) } else { Err(bad()) }
+    if !(x > 0.0 && x <= 10.0) { return Err(bad()) }
+    let rounded = r(x);
+    if rounded == 0.0 { return Err(format!("{what} gives a zero thickness at KiCad's 1 nm resolution")) }
+    Ok(rounded)
 }
 fn ratio(v: &Value, what: &str, min: f64) -> Result<f64, String> { v.as_f64().filter(|x| *x >= min && *x < 1000.0).ok_or(format!("{what} is a number >= {min}, not {v}")) }
 fn text(v: &Value, what: &str) -> Result<String, String> { v.as_str().map(str::to_string).ok_or(format!("{what} is text, not {v}")) }
@@ -356,7 +387,8 @@ fn patch_dielectric(d: &mut Dielectric, v: &Value, what: &str) -> Result<(), Str
     if let Some(subs) = o.get("sublayers") {
         let a = subs.as_array().filter(|a| !a.is_empty()).ok_or(format!("{what}.sublayers is a list of {{thickness, material, epsilon_r, loss_tangent}}, top to bottom"))?;
         if o.contains_key("thickness") { return Err(format!("{what} has sublayers: give each its own thickness, not one for the whole")) }
-        let base = d.subs.first().cloned().unwrap_or_else(|| Sub::fr4(0.1));
+        // New plies may inherit material properties but have their own colour.
+        let base = Sub { color: None, ..d.subs.first().cloned().unwrap_or_else(|| Sub::fr4(0.1)) };
         d.subs = a.iter().enumerate().map(|(k, sv)| { let w = format!("{what}.sublayers[{k}]"); let so = sv.as_object().ok_or(format!("{w} is an object"))?; keys(so, &DIELECTRIC_KEYS[1..7], &w)?;
             let mut s = d.subs.get(k).cloned().unwrap_or_else(|| base.clone()); patch_sub(&mut s, so, &w)?; Ok(s) }).collect::<Result<_, String>>()?;
     } else if d.subs.len() == 1 { patch_sub(&mut d.subs[0], o, what)? }
@@ -465,6 +497,15 @@ pub fn apply(cur: &Stackup, arg: &Value) -> Result<Stackup, String> {
                 _ => return Err(unknown()) } }
         }
     }
+    // Restore matching colours only after both forms of dielectric patch
+    // have rebuilt the plies. An explicit colour (even an empty one) wins.
+    if o.contains_key("preset") || s.copper.len() != cur.copper.len() {
+        for (new, old) in s.dielectrics.iter_mut().zip(&cur.dielectrics) {
+            for (ply, previous) in new.subs.iter_mut().zip(&old.subs) {
+                if ply.color.is_none() { ply.color.clone_from(&previous.color) }
+            }
+        }
+    }
     if let Some(v) = o.get("finish") { s.finish = one_of(v, "finish", FINISHES)? }
     if let Some(v) = o.get("impedance_controlled") { s.impedance_controlled = flag(v, "impedance_controlled")? }
     if let Some(v) = o.get("edge_connector") { s.edge_connector = match v { Value::Bool(b) => if *b { "yes" } else { "none" }.to_string(), _ => one_of(v, "edge_connector", EDGE_CONNECTORS)? } }
@@ -484,6 +525,7 @@ pub fn apply(cur: &Stackup, arg: &Value) -> Result<Stackup, String> {
             for x in free.iter_mut() { x.thickness = r(x.thickness + each) }
         }
     }
+    s.check_thicknesses()?;
     Ok(s)
 }
 
@@ -512,19 +554,97 @@ pub fn unhandled(e: &str) -> bool { e.contains("AS_UNHANDLED") || e.contains("no
 /// Whether the runtime says it writes stackups (its capability list), for a caller choosing between `run` and `run_file` ahead of time.
 pub fn live_capable(caps: &[String]) -> bool { caps.iter().any(|c| { let c = c.to_ascii_lowercase(); c.contains("updateboardstackup") || c == "stackup-write" || c == "board.stackup.write" }) }
 
-/// The op in an open board (inside the edit's commit): reads by `GetBoardStackup`, writes by `UpdateBoardStackup` and reads back what
-/// KiCad made of it. `NEEDS_FILE` when this KiCad cannot write a stackup.
-pub async fn run(c: &dyn Call, doc: &Value, arg: &Value) -> Result<Value, String> {
+/// A write replaces the entire layer set. Preserve every technical/user layer and
+/// never let SetBoardEnabledLayers delete items (removals use splice's occupancy guard).
+fn enabled_layers(response: &Value) -> Result<(usize, Vec<String>), String> {
+    let n = response["copper_layer_count"].as_u64().filter(|n| (2..=32).contains(n) && n % 2 == 0)
+        .ok_or("KiCad returned no valid copper_layer_count")? as usize;
+    let layers = response["layers"].as_array().ok_or("KiCad returned no enabled layer list")?;
+    let mut other = Vec::new();
+    for layer in layers {
+        let name = layer.as_str().filter(|l| l.starts_with("BL_")).ok_or("unknown enabled layer in KiCad response")?;
+        if !name.ends_with("_Cu") { other.push(name.to_owned()) }
+    }
+    if layers.len() - other.len() != n || (0..n).any(|i| !layers.contains(&json!(super::layer_enum(&cu_name(i, n))))) {
+        return Err(format!("KiCad's enabled copper layers disagree with its count of {n}"));
+    }
+    Ok((n, other))
+}
+
+/// KiCad validates the stackup against its design settings. SetBoardEnabledLayers updates
+/// the copper count there, and UpdateBoardStackup derives board thickness from the rows.
+/// Replacing unrelated minimum constraints with SetBoardDesignRules would lose project rules.
+async fn enable_copper(c: &dyn Call, doc: &Value, n: usize, stack: &Value, write_started: &mut bool) -> Result<bool, String> {
+    let get = format!("{B}GetBoardEnabledLayers");
+    let (old, mut other) = enabled_layers(&c.call(&get, json!({"board": doc})).await?)?;
+    if old == n { return Ok(false) }
+    if old > n { return Err(NEEDS_FILE.into()) }
+    for (i, row) in stack["layers"].as_array().into_iter().flatten().enumerate() {
+        // Values inherited from an existing stack bypass the argument parser.
+        // Check them against the live write handler before growing the board.
+        let plies = row["dielectric"]["layer"].as_array().into_iter().flatten();
+        for material in row.get("soldermask").into_iter().chain(plies) {
+            if material["epsilon_r"].as_f64().unwrap_or_default() < 1.0
+                || material["loss_tangent"].as_f64().unwrap_or_default() < 0.0
+                || material["spec_frequency"].as_f64().unwrap_or_default() < 0.0 {
+                return Err(format!("stackup.layers[{i}] needs epsilon_r >= 1 and nonnegative loss_tangent and spec_frequency before enabling more layers"));
+            }
+        }
+        if matches!(row["type"].as_str(), Some("BSLT_SILKSCREEN" | "BSLT_SOLDERMASK" | "BSLT_SOLDERPASTE")) {
+            let layer = row["layer"].as_str().unwrap().to_owned();
+            if !other.contains(&layer) { other.push(layer) }
+        }
+    }
+    let msg = json!({"board": doc, "copper_layer_count": n, "layers": other});
+    *write_started = true;
+    if let Err(e) = c.call(&format!("{B}SetBoardEnabledLayers"), msg).await {
+        if unhandled(&e) { *write_started = false; return Err(NEEDS_FILE.into()) }
+        return Err(format!("could not confirm enabled layers in KiCad: {e}"))
+    }
+    let response = c.call(&get, json!({"board": doc})).await
+        .map_err(|e| format!("requested {n} copper layers in the open board but could not verify them: {e}"))?;
+    let (actual, kept) = enabled_layers(&response)?;
+    if actual != n || !other.iter().all(|l| kept.contains(l)) {
+        return Err(format!("requested {n} copper layers with the board's technical layers preserved, KiCad reports {actual} copper layers and {kept:?}"));
+    }
+    Ok(true)
+}
+
+/// `write_started` distinguishes reads and no-ops from a verified write (Ok)
+/// or a potentially partial one (Err). An unsupported first setter did no work.
+pub(super) async fn run(c: &dyn Call, doc: &Value, arg: &Value, write_started: &mut bool) -> Result<Value, String> {
+    *write_started = false;
     match ask(arg)? {
         Ask::Presets => Ok(presets_json()),
         Ask::Get => Ok(json!({"stackup": Stackup::from_ipc(&c.call(&format!("{B}GetBoardStackup"), json!({"board": doc})).await?)?.to_json()})),
         Ask::Set => {
-            let before = Stackup::from_ipc(&c.call(&format!("{B}GetBoardStackup"), json!({"board": doc})).await?)?;
+            let current = c.call(&format!("{B}GetBoardStackup"), json!({"board": doc})).await?;
+            let before = Stackup::from_ipc(&current)?;
             let want = apply(&before, arg)?;
-            if want == before { return Ok(json!({"stackup": before.to_json(), "changed": [], "note": "the stackup already has these values"})) }
-            let resp = match c.call(&format!("{B}UpdateBoardStackup"), json!({"board": doc, "stackup": want.to_ipc()})).await { Ok(v) => v, Err(e) if unhandled(&e) => return Err(NEEDS_FILE.into()), Err(e) => return Err(e) };
-            // KiCad answers the stackup in its normalized form; an older answer without one is read again
-            let after = match Stackup::from_ipc(&resp) { Ok(s) => s, Err(_) => Stackup::from_ipc(&c.call(&format!("{B}GetBoardStackup"), json!({"board": doc})).await?)? };
+            let n = want.copper.len();
+            let stack = want.to_ipc();
+            // The count on BoardStackup was introduced with the write handler. Don't
+            // modify layers on a read-only runtime before taking the file fallback.
+            let resize = if arg.get("preset").is_some() || arg.get("copper_layers").is_some() {
+                if current["stackup"].get("copper_layer_count").is_none() && current.get("copper_layer_count").is_none() && !live_capable(&c.caps()) {
+                    return Err(NEEDS_FILE.into())
+                }
+                enable_copper(c, doc, n, &stack, write_started).await?
+            } else { false };
+            if !resize && want == before { return Ok(json!({"stackup": before.to_json(), "changed": [], "note": "the stackup already has these values"})) }
+            *write_started = true;
+            let resp = match c.call(&format!("{B}UpdateBoardStackup"), json!({"board": doc, "stackup": stack})).await {
+                Ok(v) => v,
+                Err(e) if resize => return Err(format!("KiCad enabled {n} copper layers in the open board but the physical stackup update was not confirmed: {e}")),
+                Err(e) if unhandled(&e) => { *write_started = false; return Err(NEEDS_FILE.into()) }
+                Err(e) => return Err(e),
+            };
+            // Read the actual board after a layer change, even when the update echoed the requested build.
+            let after = match Stackup::from_ipc(&resp) {
+                Ok(s) if !resize => s,
+                _ => Stackup::from_ipc(&c.call(&format!("{B}GetBoardStackup"), json!({"board": doc})).await?)?,
+            };
+            if after.copper.len() != n { return Err(format!("requested {n} copper layers, but the open board's stackup has {}", after.copper.len())) }
             let mut out = changed(&before, &after, arg);
             if after.to_json() != want.to_json() { out["differs"] = json!("KiCad kept some values differently from what was asked: `stackup` is what the board has now") }
             Ok(out)
@@ -721,6 +841,10 @@ mod tests {
         assert_eq!(m["layers"][4]["dielectric"], json!({"type": "BSDT_PREPREG", "layer": [{"epsilon_r": 4.4, "loss_tangent": 0.02, "material_name": "7628", "thickness": {"value_nm": "210400"}, "thickness_locked": false}]}));
         assert_eq!(m["layers"][2]["color"], json!({"r": 0.0667, "g": 0.1333, "b": 0.2, "a": 0.502}));
         assert_eq!((&m["finish"]["type_name"], &m["impedance"]["is_controlled"], &m["edge"]["connector"]["type"]), (&json!("ENIG"), &json!(true), &json!("BECT_PLAIN")));
+        assert_eq!(m["layers"][2]["color_name"], "#11223380");
+        let mut numeric_only = m.clone();
+        for row in numeric_only["layers"].as_array_mut().unwrap() { row.as_object_mut().unwrap().remove("color_name"); }
+        assert_eq!(Stackup::from_ipc(&numeric_only).unwrap(), s);
         let back = Stackup::from_ipc(&json!({"stackup": m})).unwrap();
         assert_eq!(back, s);
         // KiCad's answer as the bridge decodes it: false, 0 and "" are left out, numbers of nm may be numbers, unused inner layers are listed but not enabled
@@ -745,6 +869,7 @@ mod tests {
                 self.sent.lock().unwrap().push(ty.rsplit('.').next().unwrap().to_string());
                 match ty.rsplit('.').next().unwrap() {
                     "GetBoardStackup" => Ok(json!({"stackup": self.board.lock().unwrap().clone()})),
+                    "GetBoardEnabledLayers" => Ok(json!({"copper_layer_count": 4, "layers": ["BL_F_Cu", "BL_In1_Cu", "BL_In2_Cu", "BL_B_Cu"]})),
                     "UpdateBoardStackup" if self.handles_update => { assert_eq!(msg["board"], json!({"type": "DOCTYPE_PCB"})); *self.board.lock().unwrap() = msg["stackup"].clone(); Ok(json!({"stackup": msg["stackup"]})) }
                     "UpdateBoardStackup" => Err("KiCad answered AS_UNHANDLED: no handler available for request of type kiapi.board.commands.UpdateBoardStackup".into()),
                     other => Err(format!("unexpected {other}")),
@@ -753,7 +878,151 @@ mod tests {
         }
     }
     fn fake(handles_update: bool) -> Fake { Fake { handles_update, board: std::sync::Mutex::new(Stackup::from_file(&board(4)).unwrap().to_ipc()), sent: Default::default() } }
-    fn go(f: &Fake, arg: Value) -> Result<Value, String> { tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(run(f, &json!({"type": "DOCTYPE_PCB"}), &arg)) }
+    fn go(f: &Fake, arg: Value) -> Result<Value, String> { tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(run(f, &json!({"type": "DOCTYPE_PCB"}), &arg, &mut false)) }
+
+    // KiCad validates the stackup against the enabled layer set, independently of the saved descriptor.
+    struct LayerBoard { count: std::sync::Mutex<usize>, stack: std::sync::Mutex<Value>, ignore: bool }
+    impl LayerBoard {
+        fn new() -> Self {
+            Self { count: 2.into(), stack: Stackup::default_for(2, 1.6).to_ipc().into(), ignore: false }
+        }
+        fn set(&self, arg: Value) -> Result<Value, String> {
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(run(self, &json!({"type": "DOCTYPE_PCB"}), &arg, &mut false))
+        }
+    }
+    impl Call for LayerBoard {
+        fn call<'a>(&'a self, ty: &'a str, msg: Value) -> super::super::Fut<'a> {
+            Box::pin(async move {
+                assert_eq!(msg["board"]["type"], "DOCTYPE_PCB");
+                let mut n = self.count.lock().unwrap();
+                let mut stack = self.stack.lock().unwrap();
+                let tech = ["BL_F_SilkS", "BL_B_SilkS", "BL_User_3", "BL_F_Mask", "BL_B_Mask", "BL_F_Paste", "BL_B_Paste"];
+                match ty.rsplit('.').next().unwrap() {
+                    "GetBoardStackup" => { stack["copper_layer_count"] = json!(*n); Ok(json!({"stackup": *stack})) }
+                    "GetBoardEnabledLayers" | "SetBoardEnabledLayers" => {
+                        if ty.ends_with("SetBoardEnabledLayers") {
+                            let requested = msg["copper_layer_count"].as_u64().unwrap() as usize;
+                            assert!(requested > *n, "never remove populated layers through this IPC");
+                            for name in tech { assert!(msg["layers"].as_array().unwrap().contains(&json!(name)), "{msg}") }
+                            if !self.ignore { *n = requested }
+                        }
+                        let mut layers: Vec<_> = (0..*n).map(|i| super::super::layer_enum(&cu_name(i, *n))).collect();
+                        layers.extend(tech.map(String::from));
+                        Ok(json!({"copper_layer_count": *n, "layers": layers}))
+                    }
+                    "UpdateBoardStackup" => {
+                        if Stackup::from_ipc(&msg)?.copper.len() != *n { return Err("Layer count mismatch. Use SetBoardEnabledLayers first".into()) }
+                        *stack = msg["stackup"].clone();
+                        Ok(json!({"stackup": *stack}))
+                    }
+                    other => panic!("unexpected {other}"),
+                }
+            })
+        }
+    }
+
+    #[test] fn live_stackup_enables_copper_before_writing_the_physical_build() {
+        let f = LayerBoard::new();
+        let v = f.set(json!({"preset": "JLC04161H-7628", "finish": "ENIG"})).unwrap();
+        assert_eq!(v["stackup"]["copper_layers"], 4);
+        assert_eq!(v["stackup"]["layers"][3]["material"], "7628");
+        assert_eq!(*f.count.lock().unwrap(), 4);
+        let v = f.set(json!({"copper_layers": 8, "thickness": 2.0})).unwrap();
+        assert_eq!(v["stackup"]["finish"], "ENIG");
+        assert_eq!(v["stackup"]["copper_layers"], 8);
+        assert_eq!(*f.count.lock().unwrap(), 8);
+        assert_eq!(f.set(json!({"copper_layers": 2})).unwrap_err(), NEEDS_FILE);
+        assert_eq!(*f.count.lock().unwrap(), 8);
+    }
+    #[test] fn live_stackup_growth_preserves_named_colors_over_numeric_previews() {
+        for arg in [json!({"copper_layers":4}), json!({"preset":"JLC04161H-7628"})] {
+            let f = LayerBoard::new();
+            {
+                let mut board = f.stack.lock().unwrap();
+                board["layers"][0]["color_name"] = json!("White");
+                board["layers"][2]["color_name"] = json!("Green");
+                board["layers"][2]["color"] = json!({"g":1.0,"a":1.0});
+                board["layers"][4]["color_name"] = json!("FR4 natural");
+                board["layers"][6]["color_name"] = json!("Blue");
+            }
+            let answer = f.set(arg).unwrap();
+            assert_eq!(answer["stackup"]["layers"][1]["color"], "Green");
+            let board = f.stack.lock().unwrap();
+            let rows = &board["layers"];
+            for (index, name) in [(0, "White"), (2, "Green"), (4, "FR4 natural"), (10, "Blue")] {
+                assert_eq!(rows[index]["color_name"], name, "{rows}");
+            }
+            assert!(rows[6].get("color_name").is_none(), "a new layer should not inherit the first layer's color");
+        }
+    }
+
+    #[test] fn growth_keeps_rebuilt_ply_colors_and_respects_overrides() {
+        let plies = json!([{"thickness":0.1}, {"thickness":0.11}]);
+        for (arg, expected) in [
+            (json!({"copper_layers":4, "layers":{"dielectric 1":{"sublayers":plies}}}), "Blue"),
+            (json!({"preset":"JLC04161H-7628", "dielectrics":[{"sublayers":plies},{},{}]}), "Blue"),
+            (json!({"copper_layers":4, "layers":{"dielectric 1":{"sublayers":[{"thickness":0.1},{"thickness":0.11,"color":"Green"}]}}}), "Green"),
+        ] {
+            let f = LayerBoard::new();
+            {
+                let mut board = f.stack.lock().unwrap();
+                let row = &mut board["layers"][4];
+                row["color_name"] = json!("Amber");
+                let mut ply = row["dielectric"]["layer"][0].clone();
+                ply["color_name"] = json!("Blue");
+                row["dielectric"]["layer"].as_array_mut().unwrap().push(ply);
+            }
+            f.set(arg).unwrap();
+            let board = f.stack.lock().unwrap();
+            assert_eq!(board["layers"][4]["color_name"], "Amber");
+            assert_eq!(board["layers"][4]["dielectric"]["layer"][1]["color_name"], expected);
+        }
+    }
+
+    #[test] fn stackup_ipc_keeps_additional_ply_colors_independent() {
+        let mut wire = Stackup::default_for(2, 1.6).to_ipc();
+        let row = &mut wire["layers"][4];
+        row["color_name"] = json!("FR4 natural");
+        let ply = row["dielectric"]["layer"][0].clone();
+        row["dielectric"]["layer"] = json!([ply, ply, ply]);
+        row["dielectric"]["layer"][1]["color_name"] = json!("Amber");
+        let s = Stackup::from_ipc(&wire).unwrap();
+        let colors: Vec<_> = s.dielectrics[0].subs.iter().map(|s| s.color.as_deref()).collect();
+        assert_eq!(colors, [Some("FR4 natural"), Some("Amber"), None]);
+        assert_eq!(s.to_ipc(), wire);
+    }
+
+    #[test] fn live_stackup_refuses_unrepresentable_thickness_before_layer_growth() {
+        for arg in [
+            json!({"copper_layers":4, "outer_copper":0.0000001}),
+            json!({"copper_layers":4, "mask":{"thickness":"0.0001um"}}),
+            json!({"copper_layers":4, "layers":{"dielectric 2":{"sublayers":[{"thickness":0.1}, {"thickness":"1e-7mm"}]}}}),
+            json!({"copper_layers":4, "layers":{"dielectric 2":{"sublayers":vec![json!({"thickness":10}); 215]}}}),
+        ] {
+            let f = LayerBoard::new();
+            let result = f.set(arg.clone());
+            assert_eq!(*f.count.lock().unwrap(), 2, "invalid stackup grew the live board");
+            assert!(result.unwrap_err().contains("thickness"));
+            assert!(validate(&arg, true).is_err());
+        }
+        assert_eq!(length(&json!(0.0000005), "thickness", false).unwrap(), 0.000001);
+    }
+
+    #[test] fn live_stackup_checks_inherited_material_before_enabling_layers() {
+        let f = LayerBoard::new();
+        f.stack.lock().unwrap()["layers"][2]["soldermask"]["epsilon_r"] = json!(0);
+        let err = f.set(json!({"copper_layers":4})).unwrap_err();
+        assert!(err.contains("epsilon_r"), "{err}");
+        assert_eq!(*f.count.lock().unwrap(), 2);
+        f.set(json!({"copper_layers":4, "mask":{"epsilon_r":3.3}})).unwrap();
+        assert_eq!(*f.count.lock().unwrap(), 4);
+    }
+
+    #[test] fn live_stackup_detects_ignored_layer_change() {
+        let f = LayerBoard { ignore: true, ..LayerBoard::new() };
+        let err = f.set(json!({"copper_layers": 6})).unwrap_err();
+        assert!(err.contains("6") && err.contains("2"), "{err}");
+    }
 
     #[test] fn live_it_reads_writes_and_reads_back_through_kicad() {
         let f = fake(true);
@@ -761,12 +1030,12 @@ mod tests {
         let out = go(&f, json!({"preset": "JLC04161H-3313", "finish": "ENIG"})).unwrap();
         assert_eq!(out["stackup"]["layers"][3], json!({"name": "dielectric 1", "type": "prepreg", "thickness": 0.0994, "material": "3313", "epsilon_r": 4.1, "loss_tangent": 0.02}));
         assert!(out.get("differs").is_none(), "{out}");
-        assert_eq!(*f.sent.lock().unwrap(), ["GetBoardStackup", "GetBoardStackup", "UpdateBoardStackup"]);
+        assert_eq!(*f.sent.lock().unwrap(), ["GetBoardStackup", "GetBoardStackup", "GetBoardEnabledLayers", "UpdateBoardStackup"]);
         // nothing to change: nothing sent
         let out = go(&f, json!({"finish": "ENIG"})).unwrap();
-        assert_eq!(out["changed"], json!([])); assert_eq!(f.sent.lock().unwrap().len(), 4);
+        assert_eq!(out["changed"], json!([])); assert_eq!(f.sent.lock().unwrap().len(), 5);
         // presets need no KiCad at all
-        assert_eq!(go(&f, json!("presets")).unwrap()["presets"].as_array().unwrap().len(), PRESETS.len()); assert_eq!(f.sent.lock().unwrap().len(), 4);
+        assert_eq!(go(&f, json!("presets")).unwrap()["presets"].as_array().unwrap().len(), PRESETS.len()); assert_eq!(f.sent.lock().unwrap().len(), 5);
     }
     #[test] fn a_kicad_without_the_write_handler_says_how_to_do_it_instead() {
         let f = fake(false);

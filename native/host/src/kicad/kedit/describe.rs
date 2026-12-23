@@ -108,7 +108,7 @@ pub const OPS: &[OpDoc] = &[
             k("footprint", "\"Lib:Name\": board: the footprint exchanged in place, nets kept; schematic: the symbols' Footprint field"),
             k("value", "text"), k("fields", "{name: text}"), k("at", PT), k("rot", "degrees"),
             k("dnp | in_bom | on_board | in_pos | in_sim", "bool (on_board: symbols only)"),
-            k("width | layer | net", "a track's"), k("clearance | min_width | name | priority | layers | pad_connection", "a zone's"),
+            k("width | layer | net", "a track's"), k("net | clearance | min_width | min_thickness | name | priority | layers | pad_connection | connection | zone_connection | thermal_gap | thermal_bridge_width | thermal_spoke_width | thermal_width", "zone settings (see add.zone). Rule areas take name, priority and layers only"),
             k("size | shape | roundrect_ratio | chamfer_ratio | teardrop | mask_margin | paste_margin | paste_margin_ratio | drill | locked", "a pad's (the target is \"U1.4\" or {kind: \"pad\", ...})"),
             k("visible | justify | text | size | bold | italic | show_name", "a field text's (the target names {ref, field})"),
             k("raw", "{...} merged into KiCad's own item"), SHEET,
@@ -119,7 +119,7 @@ pub const OPS: &[OpDoc] = &[
         .ex(&[r#"{"flip": ["C5", "C6"]}"#]),
     OpDoc::new("add", "layout", On::Both, Mode::Commit, "Add items: tracks, vias, zones, shapes, text, wires, labels, symbols, sheets.", "[{<item>: {...}}, ...]: see {describe: \"add\"} for each item's keys")
         .top(&[SHEET, k("fit", "schematic: [x0, y0, x1, y1] the room new symbols may be moved into, or false to leave them where asked")], true)
-        .ex(&[r#"{"add": [{"symbol": {"lib": "Device:C", "ref": "C5", "value": "100n", "at": [120, 80], "footprint": "Capacitor_SMD:C_0402_1005Metric", "pins": {"1": "+3V3", "2": "GND"}}}]}"#, r#"{"add": [{"zone": {"net": "GND", "layers": ["F.Cu", "B.Cu"], "corners": [[100, 100], [150, 100], [150, 140], [100, 140]]}}]}"#]),
+        .ex(&[r#"{"add": [{"symbol": {"lib": "Device:C", "ref": "C5", "value": "100n", "at": [120, 80], "footprint": "Capacitor_SMD:C_0402_1005Metric", "pins": {"1": "+3V3", "2": "GND"}}}]}"#, r#"{"add": [{"zone": {"net": "GND", "layers": ["F.Cu", "B.Cu"], "outline": [[100, 100], [150, 100], [150, 140], [100, 140]]}}]}"#]),
     OpDoc::new("delete", "layout", On::Both, Mode::Commit, "Delete items by id or by a selector that says more than a kind.", "ids: \"uuid\" or [...], or {kind, ...match}")
         .top(&[k("optional", "true: no match is {deleted: 0}, not an error"), SHEET], true)
         .ex(&[r#"{"delete": {"kind": "track", "net": "/LED1"}}"#, r#"{"delete": {"kind": "footprint", "ref": "R9"}, "optional": true}"#]),
@@ -127,6 +127,18 @@ pub const OPS: &[OpDoc] = &[
         .arg(&[req("type", "the command: \"GetItems\", \"kiapi.board.commands.GetBoardStackup\" (a short name is completed)"), k("message", "its fields; \"$doc\" and \"$project\" stand for the document and its project")], true)
         .ex(&[r#"{"ipc": {"type": "GetBoardStackup", "message": {"board": "$doc"}}}"#])
         .notes(&["What commands and fields exist: kicad_ipc {describe: \"\"} (the index), {describe: \"GetItems\"} (a command's fields and enum values). Never read the binaries for this."]),
+    OpDoc::new("place_board", "layout", On::Board, Mode::Commit, "Default whole-board placement with model-guided Rust bp-placement. Keeps sides, locked parts and fixed anchors.", "guidance object")
+        .top(&[k("dry_run", "true returns proposed moves without editing or saving")], true)
+        .arg(&[req("fixed", "refs already positioned and oriented, including mechanical anchors and key ICs"),
+            k("decaps", "map capacitor pad to supply pin on its net, e.g. C1.1 to U1.4 (2 mm target)"),
+            k("near", "list of [pad, pad, target mm, weight] on the same net"),
+            k("pairs", "list of [positive source, positive sink, negative source, negative sink] pad names"),
+            k("power", "list of power component refs"), k("nets", "map net name to [width mm, weight]"),
+            k("clearance", "extra courtyard gap in mm"), k("keepouts", "list of [[x0,y0],[x1,y1]] rectangles in board mm on both sides"),
+            k("clusters", "map group name to {parts: [refs], zone?: [[x0,y0],[x1,y1]], hard_zone?: bool}")], true)
+        .ex(&[r#"{"place_board":{"fixed":["J1","U1"],"decaps":{"C1.1":"U1.4"},"near":[["L1.1","U1.2",2,3]]},"dry_run":true}"#])
+        .notes(&["Use layout-placement to plan functional groups and pin access. Move and save anchors first. Send this op alone on an unrouted board before pours.",
+            "Provide fixed refs and at least one electrical link or functional cluster. Use REF.PAD for every pin. Remove dry_run to apply. Inspect both sides, DRC and routing access before routing."]),
     OpDoc::new("netclass", "board_setup", On::Both, Mode::Immediate, "Add or change a net class (merged) and the net patterns assigned to it.", "{name, ...}")
         .arg(&[req("name", "the class"), k("clearance", "mm"), k("track_width", "mm"), k("diff_pair_width", "mm"), k("diff_pair_gap", "mm"), k("diff_pair_via_gap", "mm"), k("via_diameter", "mm (with via_drill)"), k("via_drill", "mm (with via_diameter)"), k("patterns", "[\"/USB_D*\", ...] net name patterns put in the class")], true)
         .ex(&[r#"{"netclass": {"name": "USB", "track_width": 0.2, "clearance": 0.15, "diff_pair_width": 0.2, "diff_pair_gap": 0.15, "patterns": ["/USB_D*"]}}"#]),
@@ -135,13 +147,13 @@ pub const OPS: &[OpDoc] = &[
             k("constraints", "[{type, min?, opt?, max?}] lengths in mm; type is KiCad's constraint name: clearance, track_width, via_diameter, hole_size, edge_clearance, hole_clearance, courtyard_clearance, silk_clearance, annular_width, diff_pair_gap, diff_pair_uncoupled, length, skew, via_count, ..."),
             k("layer", "one layer: \"F.Cu\""), en("severity", "", &["error", "warning", "ignore"]), k("remove", "a rule's name: remove it")], true)
         .ex(&[r#"{"rule": {"name": "usb_gap", "condition": "A.NetClass == 'USB'", "constraints": [{"type": "clearance", "min": 0.2}]}}"#]),
-    OpDoc::new("refill", "routing", On::Board, Mode::Immediate, "Refill every zone (a call that changes copper refills by itself).", "true")
+    OpDoc::new("refill", "routing", On::Board, Mode::Immediate, "Run KiCad's full refill with true or [], or name the zones to refill by ID. Copper edits also refill before save.", "true or an array of zone IDs")
         .ex(&[r#"{"refill": true}"#]),
     OpDoc::new("route", "routing", On::Board, Mode::Commit, "Route what is unconnected on nets: tracks and vias at the net class's width and clearance.", "nets or parts: \"/LED*\", [\"/SDA\", \"R3\", \"U1.4\"]")
         .top(&[k("width", "mm (the net class's when left out)"), k("layers", "[\"F.Cu\", \"In1.Cu\"] the layers allowed"), k("vias", "false: no vias"), k("via", "{size, drill} in mm"),
             k("ripup", "true: take the nets' old tracks up first"), k("budget", "search seconds (60; 300 at most)"), k("atomic", "true: a failed net skips every change of this route")], true)
         .ex(&[r#"{"route": ["/SDA", "/SCL"], "layers": ["F.Cu"], "vias": false}"#, r#"{"route": ["/USB_D+", "/USB_D-"], "ripup": true, "atomic": true}"#])
-        .notes(&["Answers per net: length, vias, layers, or `failed` with why. Do not work out track coordinates yourself."]),
+        .notes(&["Avoids track/via keepouts on the board and in footprints, and other nets’ signal-layer pours. Answers per net: length, vias, layers, or `failed` with why. Do not work out track coordinates yourself."]),
     OpDoc::new("optimize", "routing", On::Board, Mode::Commit, "KiCad's Optimize Selected Tracks on the lines of the tracks named: segments merged, corners straightened, pad entries cleaned; the pours refilled after.", "nets or parts: \"/LED*\", [\"R3\", \"U1.4\"]; track ids; {kind: \"track\", net, layer, near: [x, y, r]}; or \"selection\" (what is selected in KiCad)")
         .top(&[k("obtuse", "true: keep the optimized lines to obtuse corners")], true)
         .ex(&[r#"{"optimize": "/LED*"}"#, r#"{"optimize": {"kind": "track", "net": "/SDA", "layer": "F.Cu", "near": [120.5, 80.2, 0.1]}}"#])
@@ -226,7 +238,7 @@ pub const STACKUP: &[OpDoc] = &[
         .ex(&[r#"{"stackup": "get"}"#, r#"{"stackup": "presets"}"#, r#"{"stackup": {"preset": "JLC04161H-7628", "finish": "ENIG", "impedance_controlled": true}}"#, r#"{"stackup": {"layers": {"dielectric 1": {"type": "prepreg", "thickness": 0.0994, "material": "3313", "epsilon_r": 4.1}}}}"#])
         .notes(&[
             "Answers {stackup: {copper_layers, thickness, finish, ..., layers: [rows top to bottom]}, changed: [\"dielectric 1.thickness: 0.48 -> 0.2104\", ...]}.",
-            "Written through KiCad (UpdateBoardStackup) where the runtime handles it. On one that does not, send the stackup ops in a call of their own: Backplane then writes the saved board and KiCad reads it again; mixed with other ops the call is refused, nothing changed.",
+            "Adding copper layers preserves enabled technical layers and updates the physical stackup. Removing layers or using an older runtime requires one stackup op alone with saving enabled and no unsaved edits. Occupied layers cannot be removed.",
             "A preset is the fab's published nominal build: before ordering controlled impedance compare it with the fab's current table. Track widths for an impedance follow from it: set the net classes after.",
         ]),
 ];
@@ -281,16 +293,25 @@ pub fn all(extra: &'static [&'static [OpDoc]]) -> impl Iterator<Item = &'static 
 pub const ADD: &[(&str, On, &[Key], &str)] = &[
     ("track", On::Board, &[req("from", PT), req("to", PT), k("width", "mm (the net class's)"), req("layer", "\"F.Cu\""), k("net", "net name")], r#"{"track": {"from": [100, 100], "to": [110, 100], "width": 0.2, "layer": "F.Cu", "net": "/SDA"}}"#),
     ("via", On::Board, &[req("at", PT), k("size", "mm"), k("drill", "mm"), k("net", "net name"), k("layers", "[\"F.Cu\", \"B.Cu\"] the span (through when left out)")], r#"{"via": {"at": [110, 100], "size": 0.6, "drill": 0.3, "net": "GND"}}"#),
-    ("zone", On::Board, &[req("corners", "[[x, y], ...] the outline in mm"), req("layers", "[\"F.Cu\", ...]"), k("net", "net name (none: an unconnected pour)"), k("name", "text"), k("priority", "number: higher fills first"), k("clearance", "mm"), k("min_width", "mm"),
-        en("pad_connection", "", &["thermal", "full", "pth_thermal", "none", "inherited"]), k("thermal_gap", "mm"), k("thermal_width", "mm"), k("keepout", "{tracks?, vias?, copper?, pads?, footprints?}: a rule area that keeps those out, not copper"), k("teardrop", "bool")],
-        r#"{"zone": {"net": "GND", "layers": ["In1.Cu"], "corners": [[100, 100], [150, 100], [150, 140], [100, 140]]}}"#),
+    ("zone", On::Board, &[
+        req("outline", "[[x, y], ...] at least three corners in mm, or use corners"), k("corners", "alias for outline"),
+        k("layers", "nonempty array of copper layers, default [F.Cu]"), k("layer", "one copper layer instead of layers"),
+        k("name", "text"), k("priority", "unsigned 32-bit integer, higher fills first"),
+        k("net", "net name, omit for unconnected copper"), k("clearance", "mm >= 0"), k("min_width", "positive mm"), k("min_thickness", "alias for min_width"),
+        en("pad_connection", "solid also means full, tht or pth means pth_thermal", &["thermal", "full", "pth_thermal", "none", "inherited"]),
+        k("connection", "alias for pad_connection"), k("zone_connection", "alias for pad_connection"),
+        k("thermal_gap", "positive mm"), k("thermal_bridge_width", "positive mm"), k("thermal_spoke_width", "alias for thermal_bridge_width"), k("thermal_width", "alias for thermal_bridge_width"),
+        k("keepout", "true blocks tracks, vias and pours. Or use {tracks?, vias?, copper?, pads?, footprints?} with only true entries blocked. No copper settings on rule areas"),
+        k("keepout_tracks", "bool, flat flags imply keepout, default true"), k("keepout_vias", "bool, default true"),
+        k("keepout_copper", "bool, default true"), k("keepout_pads", "bool, default false"), k("keepout_footprints", "bool, default false")],
+        r#"{"zone": {"net": "GND", "layers": ["In1.Cu"], "outline": [[100, 100], [150, 100], [150, 140], [100, 140]]}}"#),
     ("shape", On::Board, &[en("shape_type", "", &["segment", "rect", "rounded_rect", "arc", "circle", "poly"]), k("from", PT), k("to", PT), k("mid", "an arc's middle point"), k("center", PT), k("radius", "mm"), k("points", "[[x, y], ...] a poly"), k("layer", "\"Edge.Cuts\", \"F.SilkS\", ..."), k("width", "stroke in mm (0.05)"), k("fill", "bool")],
         r#"{"shape": {"shape_type": "rounded_rect", "from": [20, 20], "to": [50, 40], "radius": 2, "layer": "Edge.Cuts"}}"#),
     ("text", On::Both, &[req("text", "the text"), req("at", PT), k("size", "mm, or [w, h]"), k("rot", "degrees"), en("justify", "", &["left", "center", "right"]), k("layer", "board only (F.SilkS)")], r#"{"text": {"text": "REV A", "at": [25, 25], "size": 1, "layer": "F.SilkS"}}"#),
     ("symbol", On::Schematic, &[req("lib", "\"Lib:Symbol\""), k("ref", "reference"), k("value", "text"), req("at", "[x, y] in mm, or a pin \"U7.2\""), k("rot", "degrees"), en("mirror", "", &["x", "y"]), k("unit", "number"), k("footprint", "\"Lib:Footprint\""), k("fields", "{name: text}"),
         k("pins", "{pin: net}: each pin joined to its net by a short wire and a power symbol or label"), k("allow_empty", "true: accept a symbol KiCad gives with no pins")], r#"{"symbol": {"lib": "Device:R", "ref": "R3", "value": "10k", "at": [100, 60], "pins": {"1": "+3V3", "2": "/EN"}}}"#),
     ("wire", On::Schematic, &[k("<list>", "[[x, y] or \"REF.PIN\", ...] the points; between pins it runs square")], r#"{"wire": ["U1.5", "R3.1"]}"#),
-    ("label", On::Schematic, &[req("text", "the net's name"), req("at", "[x, y] or a pin \"U1.5\""), en("type", "", &["local", "global", "hierarchical"]), en("dir", "the way the text runs from its anchor", &["left", "right", "up", "down"])], r#"{"label": {"text": "SDA", "at": "U1.5", "type": "global", "dir": "right"}}"#),
+    ("label", On::Schematic, &[req("text", "the net's name"), req("at", "[x, y] or a pin \"U1.5\""), en("type", "Use local on one sheet, buses for groups, hierarchical for sheet pins and power symbols for rails. Never use global (legacy only).", &["local", "global", "hierarchical"]), en("dir", "the way the text runs from its anchor", &["left", "right", "up", "down"])], r#"{"label": {"text": "ENABLE", "at": "U1.5", "type": "local", "dir": "right"}}"#),
     ("junction", On::Schematic, &[k("<point>", PT)], r#"{"junction": [100, 60]}"#),
     ("no_connect", On::Schematic, &[k("<point>", "[x, y] or a pin \"U1.7\"")], r#"{"no_connect": "U1.7"}"#),
     ("sheet", On::Schematic, &[req("name", "the sheet's name"), req("file", "a new .kicad_sch below the folder (never one that exists)"), req("at", "the box's top left"), k("size", "[w, h] (made to fit the pins)"), k("pins", "[{name, side: left|right|top|bottom, type: input|output|bidirectional|tri_state|passive}]"), k("parent", "the sheet it goes on"),
@@ -305,7 +326,7 @@ pub const KINDS: &[(&str, On, &str)] = &[
     ("track", On::Board, "id, from, to, width, layer, net"),
     ("arc", On::Board, "id, from, to, width, layer, net"),
     ("via", On::Board, "id, at, size, drill, net"),
-    ("zone", On::Board, "id, name, net, layers, priority, clearance, min_width, corners, type"),
+    ("zone", On::Board, "id, name, net, layers, priority, clearance, min_width, pad_connection, thermal_gap, thermal_bridge_width, corners (count), type"),
     ("shape", On::Board, "id, layer, shape_type, width, fill and its geometry (from, to, mid, center, radius, points)"),
     ("net", On::Board, "name (read only)"),
     ("text", On::Both, "id, text, at, size, rot, justify (+ layer on a board)"),
@@ -331,7 +352,7 @@ pub const WORKFLOW: &[(&str, &str)] = &[
     ("3 schematic", "pins -> plan_check -> plan_apply (the kicad-schematic-capture skill), or add symbols with pins: {pin: net}; then audit and nets. ERC is in every saving call's `check`."),
     ("4 board setup", "stackup (layers, thicknesses, materials, finish, fab presets); netclass; rule (custom DRC rules)."),
     ("5 schematic to board", "import_netlist: true on the board (dry_run first to see what it would do)."),
-    ("6 placement", "find footprints; move / flip / place (a part next to a pin); set footprint: \"Lib:Name\" to exchange one."),
+    ("6 placement", "Default to place_board after positioning anchors. Use move / flip / place (one part by a pin) for local edits. Exchange with set footprint: \"Lib:Name\"."),
     ("7 routing", "route (never compute track coordinates); corridor to measure room; check for a what-if; add zone / via; refill. DRC with schematic parity is in every saving call's `check`."),
     ("8 outputs", "the kistack kicad-export and kicad-gerbers skills (kicad-cli: Gerbers, drill, BOM, position, STEP), viewer_render for pictures."),
 ];
@@ -549,7 +570,8 @@ mod tests {
         let v = describe(&json!("reload_library"), None, None, NONE).unwrap();
         assert_eq!(v["fields"]["type"]["values"], json!(["symbol", "footprint", "design_block"]));
         let v = describe(&json!("add.zone"), None, None, NONE).unwrap();
-        assert_eq!(v["fields"]["pad_connection"]["values"][0], "thermal"); assert_eq!(v["fields"]["corners"]["required"], true);
+        assert_eq!(v["fields"]["pad_connection"]["values"][0], "thermal"); assert_eq!(v["fields"]["outline"]["required"], true);
+        assert_eq!(v["fields"]["corners"]["type"], "alias for outline");
         assert_eq!(describe(&json!(["kinds", "selector", "create", "answer", "workflow", "capabilities", "add"]), None, None, NONE).unwrap().as_array().unwrap().len(), 7);
     }
     #[test] fn a_word_that_is_not_an_op_finds_one() {

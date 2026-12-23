@@ -174,7 +174,7 @@ struct HotPacked {
 static HOT_PACKED: Mutex<Vec<HotPacked>> = Mutex::new(Vec::new());
 const HOT_PACKED_BYTES: usize = 16 << 20;
 const HOT_PACKED_ITEM_MAX: usize = 8 << 20;
-const HOT_PACKED_CAP: usize = 24;
+const HOT_PACKED_CAP: usize = 96;
 
 pub(crate) fn release_hot_packed() {
     let entries = std::mem::take(&mut *HOT_PACKED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -734,6 +734,16 @@ impl Packed {
             }
         }
         self.same_stream(other)
+    }
+
+    /// True while this value is already materialized in memory (`Small`, live `Pending`, or `HOT_PACKED`).
+    #[inline]
+    pub fn is_hot(&self) -> bool {
+        match self {
+            Self::Small(_) => true,
+            Self::Deflated(data, ..) => hot_packed_contains(data),
+            Self::Pending(d) => d.is_hot(),
+        }
     }
 
     pub fn from_ref(value: &serde_json::Value) -> Self {

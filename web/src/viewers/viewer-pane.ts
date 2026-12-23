@@ -13,6 +13,7 @@ import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from 
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
 import { aeLayerSwatchRgb, aePalette, frameKindOf } from "./ae-theme";
 import { boardStylePanel } from "./board-style";
+import { studio, studioBoard, viewerBoard } from "./sexcrandr";
 import { Solid3DViewer } from "./solid3d";
 import { canPopOut } from "../viewer-popout-model";
 import { isSolidCraftCad, SolidCraftWebEmbed, type SolidCraftWebStatus } from "./solidcraft-web";
@@ -59,6 +60,7 @@ interface ViewerFilesReply {
   cad?: string;
   edaBackends?: string[];
   hasGerbers?: boolean;
+  sexcrandr?: boolean;
 }
 
 export interface RailHas {
@@ -68,7 +70,7 @@ export interface RailHas {
   gerbers?: boolean;
 }
 
-function pageHasBacking(page: string, has: RailHas): boolean {
+export function pageHasBacking(page: string, has: RailHas): boolean {
   switch (page) {
     case "board":
     case "3d":
@@ -76,7 +78,7 @@ function pageHasBacking(page: string, has: RailHas): boolean {
     case "schematic":
       return has.schematic !== false;
     case "split":
-      return has.board !== false && has.schematic !== false;
+      return has.board !== false;
     case "mech":
       return has.mech !== false;
     case "gerbers":
@@ -362,6 +364,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
   let plot2d: Plot2DViewer | null = null;
   let activePlotKey = "";
+  let capture: ReturnType<typeof studio> | null = null;
   let solid3d: Solid3DViewer | null = null;
   let scWebEmbed: SolidCraftWebEmbed | null = null;
   let scWebStatus: SolidCraftWebStatus | null = null;
@@ -517,7 +520,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   }
 
   function renderSolidBar(): void {
-    const show = page === "3d" || (page === "mech" && scWebEmbed === null);
+    const show = ((page === "3d" || page === "split") && !!solid3d) || (page === "mech" && scWebEmbed === null);
     solidBarEl.hidden = !show;
     if (!show) return;
     if (solidBarEl.childElementCount > 0) return;
@@ -971,7 +974,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   let filesScope = "";
   function currentFileName(): string {
     if (selectedPath) return basename(selectedPath);
-    if (page === "board" || page === "3d") return basename(filesInfo.pcb);
+    if (page === "board" || page === "3d" || page === "split") return basename(viewerBoard(selectedPath, filesInfo.pcb));
     if (page === "schematic") return basename(filesInfo.sch);
     if (page === "mech") return basename(selectedMech);
     if (page === "files") return filesScope;
@@ -1019,8 +1022,20 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         button.title = t("native.stream.modestream", "Stream from hub");
         button.setAttribute("aria-pressed", String(Boolean(editorOverlay)));
         button.onclick = () => {
-          if (editorOverlay) closeEditor();
-          else editorOverlay = mountEditorStream(stageWrap, api.hub, target, () => { closeEditor(); renderHeader(); });
+          if (editorOverlay) {
+            closeEditor();
+            if (page === "3d" && !solid3d) void startWatch(false);
+          } else {
+            // A late Studio fallback would clear the stage and stop the selected stream.
+            const resumeStudio = !!capture;
+            capture?.destroy();
+            capture = null;
+            editorOverlay = mountEditorStream(stageWrap, api.hub, target, () => {
+              closeEditor();
+              if (resumeStudio) void startWatch(false);
+              else renderHeader();
+            });
+          }
           renderHeader();
         };
         controlsEl.append(button);
@@ -1146,6 +1161,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       fitBtn.addEventListener("click", () => {
         plot2d?.fit();
         solid3d?.fit();
+        capture?.fit();
         scWebEmbed?.fit();
       });
       controlsEl.append(fitBtn);
@@ -1207,7 +1223,18 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       controlsEl.append(gBtn);
     }
 
-    const splitState = api.toggleSplit ? splitControlState(api.getSplitEntry?.(), page) : null;
+    if (["board", "split"].includes(page) && api.openStudio && filesInfo.sexcrandr && studioBoard(selectedPath, filesInfo.pcb)) {
+      const btn = document.createElement("button");
+      btn.className = "bp-v-btn";
+      btn.textContent = "SexyRendr";
+      btn.onclick = () => api.openStudio?.(studioBoard(selectedPath, filesInfo.pcb));
+      controlsEl.append(btn);
+    }
+    // The browser rail omits the desktop's three-pane Split. Our two panes
+    // need just the selected PCB, including on projects with no schematic.
+    const board = viewerBoard(selectedPath, filesInfo.pcb);
+    const layout = api.getSplitEntry?.() ?? (board ? {id:"split", label:"Split", icon:"split", state:"off" as const} : undefined);
+    const splitState = api.toggleSplit ? splitControlState(layout, page) : null;
     if (splitState) {
       const splitBtn = document.createElement("button");
       splitBtn.type = "button";
@@ -1219,7 +1246,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       splitBtn.setAttribute("data-testid", "viewer-split-btn");
       splitBtn.appendChild(makeSplitIcon());
       if (!splitState.disabled) {
-        splitBtn.addEventListener("click", () => api.toggleSplit?.());
+        splitBtn.addEventListener("click", () => api.toggleSplit?.(board));
       }
       controlsEl.append(splitBtn);
     }
@@ -1520,6 +1547,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     activeTerm = null;
     plot2d?.destroy();
     plot2d = null;
+    capture?.destroy();
+    capture = null;
     solid3d?.destroy();
     solid3d = null;
     scWebEmbed?.destroy();
@@ -1542,7 +1571,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     pendingBytes = 0;
   }
 
-  async function startWatch(force: boolean): Promise<void> {
+  async function startWatch(force: boolean, legacy = false): Promise<void> {
     if (!threadId || !page) return;
     const gen = ++watchGen;
     activeKeys.clear();
@@ -1614,6 +1643,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       } catch {}
     }
 
+    if (gen !== watchGen) return;
     if (page === "gerbers" && filesInfo.hasGerbers === false) {
       setOverlay("empty", "No Gerbers in this project", false);
       return;
@@ -1760,22 +1790,45 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       renderHeader();
       renderSolidBar();
       renderScInstallBar();
-    } else if (page === "3d") {
-      solid3d = new Solid3DViewer(stage, {
-        onStatus: (msg, streaming) => {
-          if (streaming) {
-            setOverlay("none");
-            setBanner(msg, false);
-          } else if (msg) {
-            setOverlay("loading", msg);
-          } else {
-            setOverlay("none");
-            setBanner("", false);
-          }
-        },
-        onUserMove: () => void pauseFollowOnUserMove(),
-      });
-      solid3d.setTheme(light);
+    } else if (page === "3d" || page === "split") {
+      let model = stage;
+      if (page === "split") {
+        const pair = document.createElement("div");
+        pair.className = "bp-pcb-split";
+        const board = document.createElement("div");
+        model = document.createElement("div");
+        pair.append(board, model);
+        stage.append(pair);
+        plot2d = new Plot2DViewer(board, { onPick: hit => void onPick2D(hit) });
+        plot2d.setTheme(light);
+      }
+      const pcb = studioBoard(selectedPath, filesInfo.pcb);
+      if (!legacy && filesInfo.sexcrandr && pcb) {
+        setOverlay("none");
+        capture = studio(model, api.hub, threadId, pcb);
+        capture.start(() => { if (gen === watchGen) void startWatch(force, true); });
+        if (page === "3d") {
+          void api.hub.rpc("viewer.watch", {thread: threadId, kind: ""}).catch(() => {});
+          return;
+        }
+      } else {
+        solid3d = new Solid3DViewer(model, {
+          onStatus: (msg, streaming) => {
+            if (streaming) {
+              setOverlay("none");
+              setBanner(msg, false);
+            } else if (msg) {
+              setOverlay("loading", msg);
+            } else {
+              setOverlay("none");
+              setBanner("", false);
+            }
+          },
+          onUserMove: () => void pauseFollowOnUserMove(),
+        });
+        solid3d.setTheme(light);
+        renderSolidBar();
+      }
     } else if (page === "board" || page === "schematic" || page === "gerbers") {
       plot2d = new Plot2DViewer(stage, {
         onMarkup: page==="gerbers" ? undefined : payload=>api.hub.rpc("viewer.redline",{thread:threadId,...payload}),
@@ -1795,7 +1848,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       params.kind = "3d";
       params.path = selectedMech;
     } else {
-      params.kind = page; // "board" | "schematic" | "3d" | "gerbers"
+      params.kind = capture ? "board" : page;
+      if (page === "split" && viewerBoard(selectedPath) && !capture) params.board = selectedPath;
+      if (viewerBoard(selectedPath) && (page === "3d" || capture)) params.path = selectedPath;
       if (selectedPath && (page === "board" || page === "schematic")) {
         params.path = selectedPath;
       }
@@ -1903,6 +1958,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       renderHistoryBar();
     }
 
+    if (page === "split" && key.startsWith("1|")) return;
     if (typeof map.none === "string") {
       handlePlotNone(key, map.none, map.retryable === 1 || (map.retryable as unknown) === true, (map.big as unknown) === true);
       return;

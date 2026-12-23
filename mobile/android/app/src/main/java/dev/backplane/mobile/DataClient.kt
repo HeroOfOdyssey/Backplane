@@ -300,6 +300,7 @@ object DataClient {
     private var sectionsJson: JSONArray? = null
     private var groupsToJson: JSONArray? = null
     private var sideTabsJson: JSONArray? = null
+    private var machinesJson: JSONArray? = null
     private var homeJson: JSONObject? = null
     private var presenceJson: JSONObject? = null
     private var fleetJson: JSONObject? = null
@@ -313,6 +314,7 @@ object DataClient {
         Swarms.reset(); restarting = null; hubBack = null; notice = HubNotice(); star = null; telemetryNotice = null; noProvider = null; migrating = null; migrateOpen = false
         projects = emptyList(); threads = emptyList(); entries = emptyMap(); older = emptyMap(); listsLoaded = false; open = null
         sections = emptyList(); groupsTo = emptyList(); sideTabs = emptyList(); sectionsJson = null; groupsToJson = null; sideTabsJson = null
+        chips = emptyList(); machine = ""; machinesJson = null // another hub's machines
         homeJson = null; presenceJson = null; fleetJson = null; features = emptySet(); bots = emptyList(); rooms = emptyList()
         needsSoundTracker.reset()
         home = null; presence = null; fleet = null
@@ -773,7 +775,7 @@ object DataClient {
                 threads = byId.values.sortedByDescending { it.updatedAt }
             }
             if (removedThreads.isNotEmpty()) deletedThreads.addAll(removedThreads)
-            r.optJSONObject("sections")?.let { s ->
+            if (machine.isEmpty()) r.optJSONObject("sections")?.let { s -> // (not when a machine was picked meanwhile)
                 sectionsJson = s.optJSONArray("sections")
                 groupsToJson = s.optJSONArray("groupsTo")
                 sideTabsJson = s.optJSONArray("tabs") ?: s.optJSONArray("sideTabs")
@@ -781,12 +783,13 @@ object DataClient {
                 observeNeedsSound(sections)
                 groupsTo = DSection.groups(groupsToJson)
                 sideTabs = DSideTab.list(sideTabsJson)
+                chipsOf(s)
             } ?: r.optJSONArray("sections")?.let { a ->
                 sectionsJson = a
                 sections = DSection.list(a)
                 observeNeedsSound(sections)
             }
-            r.optJSONObject("h")?.let { h ->
+            if (machine.isEmpty()) r.optJSONObject("h")?.let { h ->
                 val next = HashMap<String, String>()
                 h.keys().forEach { k -> next[k] = h.optString(k) }
                 shellHashes = next
@@ -891,7 +894,10 @@ object DataClient {
     suspend fun loadSections() {
         if (!has("sections")) return
         if (sectionsOpen.isEmpty()) sectionsOpen = prefs().getStringSet("sections.open", emptySet())?.toSet() ?: emptySet()
-        val r = runCatching { call("sidebar.sections", JSONObject().put("open", openArr())) }.getOrNull() ?: return
+        val asked = machine
+        val r = runCatching { call("sidebar.sections", machineQ(JSONObject().put("open", openArr()))) }.getOrNull() ?: return
+        if (asked != machine) return // another machine was picked meanwhile: its own read is on the way
+        chipsOf(r)
         sectionsJson = r.optJSONArray("sections"); groupsToJson = r.optJSONArray("groupsTo")
         sideTabsJson = r.optJSONArray("tabs") ?: r.optJSONArray("sideTabs")
         sections = DSection.list(sectionsJson); groupsTo = DSection.groups(groupsToJson)
@@ -1040,9 +1046,15 @@ object DataClient {
     /** The machine switcher (docs/PHONE-DATA.md, Your machines): the chips the hub sends with the lists (none with no linked machine), and the one in force. */
     var chips by mutableStateOf<List<DChip>>(emptyList()); private set
     var machine by mutableStateOf(""); private set
-    fun pickMachine(v: String) { if (v == machine) return; machine = v; scope.launch { refresh() } }
+    fun pickMachine(v: String) { if (v == machine) return; machine = v; forgetShell(); needsSoundTracker.reset(); scope.launch { refresh() } }
     private fun machineQ(q: JSONObject) = q.also { if (machine.isNotEmpty()) it.put("machine", machine) }
-    private fun chipsOf(r: JSONObject) { if (r.has("machines")) { chips = parseChips(r.optJSONArray("machines")); chips.firstOrNull { it.on }?.let { if (it.value != machine) machine = it.value } } }
+    /** The lists kept are one machine's now, or no longer: the next `shell.sync` must not say this phone holds every machine's. */
+    private fun forgetShell() { shellHashes.clear(); shellSeq = 0L }
+    private fun chipsOf(r: JSONObject) {
+        val a = r.optJSONArray("machines") ?: return
+        machinesJson = a; chips = parseChips(a)
+        chips.firstOrNull { it.on }?.let { if (it.value != machine) { machine = it.value; forgetShell() } }
+    }
     private suspend fun loadProjects(g: Int) {
         val r = call("projects.list", machineQ(JSONObject().put("limit", 100))); if (g != gen) return; chipsOf(r)
         projects = parseProjects(r.optJSONArray("projects")).sortedByDescending { it.updatedAt }; listsLoaded = true; save()
@@ -1608,7 +1620,7 @@ object DataClient {
     /** The command this draft is, by the hub's own rule (session/composer.rs command_is): the word alone, or followed by a space or a new line. */
     fun commandOf(draft: String): Word? {
         val lead = draft.trimStart()
-        return commands.firstOrNull { w -> lead.startsWith(w.word) && lead.substring(w.word.length).let { r -> r.isBlank() || r[0] == ' ' || r[0] == '\n' } }
+        return commands.firstOrNull { w -> lead.startsWith(w.word) && lead.substring(w.word.length).let { r -> r.isEmpty() || r[0].isWhitespace() } }
     }
     /** Runs it; throws the hub's plain words when it cannot. The answer's `kind` is what became of it. */
     suspend fun runCommand(tid: String, text: String): JSONObject {
@@ -1839,11 +1851,14 @@ object DataClient {
         }
     }
     /** `word`: what goes in the draft, the desktop's word (`>bom-review`, `%demo`), which /give and the reference cards read; "" from an older hub. */
-    data class Mention(val sigil: String, val id: String, val label: String, val detail: String, val word: String = "")
+    data class Mention(val sigil: String, val id: String, val label: String, val detail: String, val word: String = "", val online: Boolean? = null, val local: Boolean = false)
     /** `thread`: whose skills a `$` word is looked up in (the hub's list is the thread's agent's). */
-    suspend fun mentions(q: String, kind: String, thread: String = ""): List<Mention> {
-        val a = call("mentions.list", JSONObject().put("q", q).put("kind", kind).put("limit", 8).also { if (thread.isNotEmpty()) it.put("thread", thread) }).optJSONArray("items") ?: return emptyList()
-        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Mention(it.optString("sigil"), it.optString("id"), it.optString("label"), it.optString("detail"), it.optString("word")) }
+    suspend fun mentions(q: String, kind: String, thread: String = "", before: String = ""): List<Mention> {
+        val a = call("mentions.list", JSONObject().put("q", q).put("kind", kind).put("limit", 8).also {
+            if (thread.isNotEmpty()) it.put("thread", thread)
+            if ((kind == "%" || kind == ">") && '~' in before) it.put("before", before)
+        }).optJSONArray("items") ?: return emptyList()
+        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Mention(it.optString("sigil"), it.optString("id"), it.optString("label"), it.optString("detail"), it.optString("word"), it.opt("online") as? Boolean, it.optBoolean("local")) }
     }
     // ---- pills (feature skillrefs; docs/PHONE-DATA.md, Pills)
     /** The reference words of `text` (every sigil) as the hub resolves them in this thread (`mentions.resolve`): each once, in a sent message's `refs` shape. */
@@ -1859,12 +1874,10 @@ object DataClient {
      * Asks the hub about the draft's reference words it has no answer for yet: only those words go (a long draft costs nothing), and a word
      * the hub gives no ref for (`$HOME`, `#5`, `@nobody`) is kept as null so it is not asked again.
      */
-    suspend fun pillResolve(tid: String, draft: String) {
-        if (!has("skillrefs") || tid.isEmpty()) return
-        val known = pillRefs(tid)
-        val ask = SkillPills.pillTokens(draft).map { it.word }.distinct().filter { it !in known }
-        if (ask.isEmpty()) return
-        val got = mentionsResolve(tid, ask.joinToString(" ")).associateBy { it.word }
+    suspend fun pillResolve(tid: String, tokens: List<PillToken>, ask: List<String>) {
+        if (!has("skillrefs") || tid.isEmpty() || ask.isEmpty()) return
+        val query = if (tokens.any { it.word.startsWith('~') }) tokens.joinToString(" ") { it.word } else ask.joinToString(" ")
+        val got = mentionsResolve(tid, query).associateBy { it.word }
         pillLearn(tid, ask.associateWith { got[it] })
     }
     /**
@@ -1874,7 +1887,9 @@ object DataClient {
     fun pillPicked(tid: String, m: Mention) {
         val kind = m.sigil.firstOrNull()?.let(DPillRef::kindOf).orEmpty()
         if (!has("skillrefs") || tid.isEmpty() || kind.isEmpty() || m.word.length < 2 || !m.word.startsWith(m.sigil) || SkillPills.pillTokens(m.word).singleOrNull()?.word != m.word) return
-        pillLearn(tid, mapOf(m.word to if (kind == "skill") DPillRef(m.word, kind, "", m.word.drop(1), m.detail, "ok") else DPillRef(m.word, kind, "", m.label)))
+        pillLearn(tid, mapOf(m.word to if (kind == "skill") DPillRef(m.word, kind, "", m.word.drop(1), m.detail, "ok") else DPillRef(m.word, kind, if (kind == "project" || kind == "thread") m.id else "", m.label)))
+        // Scoped picks are resolved together by the field. An individual reply could overwrite a later machine choice.
+        if (m.sigil == "%" || m.sigil == ">") return
         val g = gen
         scope.launch { runCatching { mentionsResolve(tid, m.word) }.onSuccess { got -> if (g == gen) got.firstOrNull { it.word == m.word }?.let { pillLearn(tid, mapOf(m.word to it)) } } }
     }
@@ -1913,9 +1928,13 @@ object DataClient {
         if (uberAfterPair) bots.firstOrNull { it.uber && it.thread.isNotEmpty() }?.let { uberAfterPair = false; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it.thread) }
         save()
     }
-    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "")
-    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id")) } } ?: emptyList()
-    suspend fun roomPost(room: String, text: String) { call("room.post", JSONObject().put("room", room).put("text", text).put("clientId", UUID.randomUUID().toString())) }
+    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "", val images: List<String> = emptyList())
+    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id"), SwarmParse.images(it)) } } ?: emptyList()
+    suspend fun roomPost(room: String, text: String, images: List<ByteArray> = emptyList(), swarm: Boolean = false) {
+        val p = JSONObject().put("room", room).put("text", text).put("clientId", UUID.randomUUID().toString())
+        if (images.isNotEmpty()) p.put("attachments", withContext(Dispatchers.Default) { attachmentsJson(images) })
+        call(if (swarm) "swarm.post" else "room.post", p)
+    }
     /** Delete bot (`bot.delete`; the row asked first): the hub stops its chat, and the list is read again. */
     suspend fun botDelete(bot: String) { call("bot.delete", JSONObject().put("bot", bot)); loadBots() }
     /** Delete room (`room.delete`; the row asked first), and the list is read again. */
@@ -2050,7 +2069,7 @@ object DataClient {
     /** A board of the viewer's picker (the hub's `boards`): `pcb` and `sch` are the paths its pages watch, "" for the project's own board (`default`), whose pages follow the project. */
     /** `project`: what the panels beside this board are of (`mgmt.watch`), from the hub; an older hub sends none, and the board's file (or the root) stands in. */
     data class BoardRow(val label: String, val value: String, val default: Boolean, val pcb: String, val sch: String, val project: String = "")
-    data class ProjectFiles(val root: String, val pcb: String, val sch: String, val boards: List<BoardRow> = emptyList(), val cad: String = "", val edaBackends: List<String> = emptyList(), val activeBoard: String = "") {
+    data class ProjectFiles(val root: String, val pcb: String, val sch: String, val boards: List<BoardRow> = emptyList(), val cad: String = "", val edaBackends: List<String> = emptyList(), val activeBoard: String = "", val sexcrandr: Boolean = false) {
         /** The board on show: the one picked, else the active board, else the project's own, else the first listed; null when the hub lists no picker (one board or none). */
         fun board(picked: String): BoardRow? {
             val key = BoardPreference.resolve(
@@ -2066,7 +2085,7 @@ object DataClient {
     private fun parseProjectFiles(r: JSONObject): ProjectFiles {
         val boards = r.optJSONArray("boards")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { BoardRow(it.optString("label"), it.optString("value"), it.optBoolean("default"), it.optString("pcb"), it.optString("sch"), it.optString("project")) } }.orEmpty()
         val edaBackends = r.optJSONArray("edaBackends")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { s -> s.isNotEmpty() } } }.orEmpty()
-        return ProjectFiles(r.optString("root"), r.optString("pcb"), r.optString("sch"), boards, r.optString("cad"), edaBackends, r.optString("activeBoard"))
+        return ProjectFiles(r.optString("root"), r.optString("pcb"), r.optString("sch"), boards, r.optString("cad"), edaBackends, r.optString("activeBoard"), r.optBoolean("sexcrandr", false))
     }
     suspend fun viewerFiles(tid: String): ProjectFiles = parseProjectFiles(call("viewer.files", JSONObject().put("thread", tid)))
     suspend fun setViewerEda(tid: String, backend: String): ProjectFiles = parseProjectFiles(call("viewer.eda", JSONObject().put("thread", tid).put("backend", backend)))
@@ -2302,7 +2321,7 @@ object DataClient {
 
     // ---- pictures
     private val pictures = object : android.util.LruCache<String, ByteArray>(16 shl 20) { override fun sizeOf(k: String, v: ByteArray) = v.size }
-    private fun httpGetBlob(path: String, owner: String? = link): ByteArray? =
+    internal fun httpGetBlob(path: String, owner: String? = link): ByteArray? =
         if (path.startsWith("/blob/")) httpGet(path, "", owner) else null
     suspend fun picture(id: String): ByteArray? {
         pictures.get(id)?.let { return it }
@@ -2405,6 +2424,9 @@ object DataClient {
             bots = snap.bots
             rooms = snap.rooms
             shellHashes = HashMap(snap.shellHashes)
+            // the pick is not kept: every machine again. A snapshot from before the machines were kept asks for the sections once more
+            machinesJson = snap.machinesJson
+            if (snap.machinesJson != null) chips = parseChips(snap.machinesJson).map { it.copy(on = it.value.isEmpty()) } else shellHashes.remove("@sections")
             activeRoute = snap.activeRoute
             scrollAnchors.clear(); scrollAnchors.putAll(snap.scrollAnchors)
             listsLoaded = threads.isNotEmpty() || projects.isNotEmpty() || sectionsJson != null || bots.isNotEmpty()
@@ -2483,6 +2505,7 @@ object DataClient {
                 h.keys().forEach { k -> next[k] = h.optString(k) }
                 val cp = c.optJSONArray("projects")
                 if (cp != null && (0 until cp.length()).any { cp.optJSONObject(it)?.has("key") == false }) next.keys.removeAll { it.startsWith("p:") }
+                next.remove("@sections") // it kept no machines
                 shellHashes = next
             }
             listsLoaded = threads.isNotEmpty() || projects.isNotEmpty() || sections.isNotEmpty()
@@ -2502,6 +2525,7 @@ object DataClient {
         sectionsJson = sectionsJson,
         groupsToJson = groupsToJson,
         sideTabsJson = sideTabsJson,
+        machinesJson = machinesJson,
         homeJson = homeJson,
         presenceJson = presenceJson,
         fleetJson = fleetJson,
