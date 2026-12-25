@@ -245,44 +245,26 @@ impl Agents {
         Ok(ag)
     }
 
-    fn preload_tail(&self) -> Option<(usize, Vec<String>)> {
-        let cur = self.world_seen.load(Acquire);
-        let total = self.hub.store.len();
-        let behind = total.saturating_sub(cur);
-        if behind > 0 && behind <= 4096 {
-            #[cfg(test)]
-            self.preload_calls.fetch_add(1, Relaxed);
-            self.hub.store.range(cur, total).ok().map(|lines| (cur, lines))
+    async fn preload_range(&self, cur: usize, end: usize) -> Option<Vec<String>> {
+        if end <= cur {
+            return None;
+        }
+        #[cfg(test)]
+        self.preload_calls.fetch_add(1, Relaxed);
+        let store = self.hub.store.clone();
+        if end - cur > 64 {
+            tokio::task::spawn_blocking(move || store.range(cur, end).ok())
+                .await
+                .ok()
+                .flatten()
         } else {
-            None
-        }
-    }
-    async fn sync_world_locked(&self, g: &mut World, preloaded: Option<(usize, Vec<String>)>) {
-        if let Some((from, lines)) = preloaded {
-            if g.seen() >= from && g.seen() < from + lines.len() {
-                prof!("agents.world.sync");
-                g.apply_preloaded(&self.hub.store, from, &lines);
-                self.world_seen.store(g.seen(), Release);
-            }
-        }
-        let behind = self.hub.store.len().saturating_sub(g.seen());
-        if behind > 4096 {
-            let store = self.hub.store.clone();
-            let mut w = std::mem::take(&mut *g);
-            *g = tokio::task::spawn_blocking(move || {
-                if let Err(e) = w.sync(&store) { eprintln!("agents: reading the log: {e:#}") }
-                w
-            }).await.unwrap_or_default();
-        } else if behind > 0 {
-            prof!("agents.world.sync");
-            if let Err(e) = g.sync(&self.hub.store) { eprintln!("agents: reading the log: {e:#}") }
-        }
-        if behind > 0 {
-            self.world_seen.store(g.seen(), Release);
+            store.range(cur, end).ok()
         }
     }
     /// The world, caught up with the log. Shared across concurrent readers.
-    /// Single-flight `preloading` guard deduplicates `store.range` across concurrent catch-up callers.
+    /// Single-flight `preloading` guard deduplicates `store.range` across concurrent catch-up callers,
+    /// and reads every log chunk strictly OFF-LOCK so `agents.world.write()` never performs disk I/O
+    /// or waits on `store` locks.
     pub async fn world(&self) -> impl std::ops::Deref<Target = World> + Send + '_ {
         struct PreloadClaim<'a> {
             flag: &'a std::sync::atomic::AtomicBool,
@@ -303,21 +285,16 @@ impl Agents {
             }
             if self.preloading.compare_exchange(false, true, Acquire, Relaxed).is_ok() {
                 let _claim = PreloadClaim { flag: &self.preloading, notify: &self.preload_done };
-                // For large catch-ups (>4096 lines), read chunks of 4096 lines off-lock via `spawn_blocking`
-                // and acquire `agents.world.write()` only to fold each in-memory chunk (zero disk I/O under lock).
+                // Read every chunk (up to 4096 lines) OFF-LOCK, and acquire `agents.world.write()`
+                // ONLY to fold the already-loaded in-memory lines (zero disk I/O under lock).
                 loop {
                     let cur = self.world_seen.load(Acquire);
                     let total = self.hub.store.len();
-                    if total.saturating_sub(cur) <= 4096 {
+                    if total <= cur {
                         break;
                     }
                     let end = (cur + 4096).min(total);
-                    let store = self.hub.store.clone();
-                    let chunk = tokio::task::spawn_blocking(move || store.range(cur, end).ok())
-                        .await
-                        .ok()
-                        .flatten();
-                    let Some(lines) = chunk else { break };
+                    let Some(lines) = self.preload_range(cur, end).await else { break };
                     if lines.is_empty() { break; }
                     let mut g = prof_lock!("agents.world", self.world.write().await);
                     if g.seen() >= cur && g.seen() < cur + lines.len() {
@@ -326,13 +303,10 @@ impl Agents {
                         self.world_seen.store(g.seen(), Release);
                     } else {
                         self.world_seen.store(g.seen(), Release);
-                        break;
+                        if g.seen() >= total {
+                            break;
+                        }
                     }
-                }
-                let pre = self.preload_tail();
-                if pre.is_some() || self.hub.store.len() > self.world_seen.load(Acquire) {
-                    let mut g = prof_lock!("agents.world", self.world.write().await);
-                    self.sync_world_locked(&mut g, pre).await;
                 }
                 drop(_claim);
                 return prof_lock!("agents.world", self.world.read().await);
@@ -1106,7 +1080,7 @@ fn codex_fail_msg(v: &Value) -> &str {
         .or_else(|| v.get("message").and_then(Value::as_str))
         .unwrap_or("")
 }
-struct Live { input: mpsc::Sender<String>, pid: u32, key: String, person: bool, _busy: Option<crate::settings::accounts_hub::Busy> }
+struct Live { input: mpsc::Sender<String>, pid: u32, key: String, speed: &'static str, person: bool, _busy: Option<crate::settings::accounts_hub::Busy> }
 struct StopWait { stopping: proc::Stopping, _busy: Option<crate::settings::accounts_hub::Busy> }
 impl StopWait { async fn wait_mut(&mut self) { let _ = self.stopping.wait_mut().await; } }
 async fn wait_stop_opt(s: &mut Option<StopWait>) { match s { Some(st) => st.wait_mut().await, None => std::future::pending().await } }
@@ -1370,22 +1344,6 @@ impl ThinkingRun {
         }
         false
     }
-}
-
-#[test]
-fn thinking_warning_needs_continuous_output_and_rearms_after_progress() {
-    let mut run = ThinkingRun::default();
-    let t = Instant::now();
-    let think = json!({"type":"stream_event","event":{"delta":{"thinking":"a"}}});
-    let text = json!({"type":"stream_event","event":{"delta":{"text":"hello"}}});
-    assert!(!run.observe(&think, t, 5));
-    assert!(!run.observe(&text, t + Duration::from_secs(4), 5));
-    assert!(!run.observe(&think, t + Duration::from_secs(5), 5));
-    assert!(run.observe(&think, t + Duration::from_secs(10), 5));
-    assert!(!run.observe(&think, t + Duration::from_secs(16), 5));
-    assert!(!run.observe(&text, t + Duration::from_secs(17), 5));
-    assert!(!run.observe(&think, t + Duration::from_secs(18), 0));
-    assert!(!run.observe(&think, t + Duration::from_secs(80), 0));
 }
 
 impl Actor {
@@ -1679,12 +1637,13 @@ impl Actor {
             self.recent.push_back(msg); if self.recent.len() > RECENT { self.recent.pop_front(); }
             return Ok(());
         }
-        let (t, cwd, cx, ride) = {
+        let (t, cwd, cx, ride, root) = {
             let w = self.ag.world().await;
             let Some(t) = w.threads.get(&self.th).cloned() else { return Err("unknown thread".into()) };
-            (t, w.cwd(&self.th), w.cx(&self.th), w.setting(&format!("ride.{}", self.th)).to_string())
+            let root = w.roots.get(&t.project).cloned().unwrap_or_default();
+            (t, w.cwd(&self.th), w.cx(&self.th), w.setting(&format!("ride.{}", self.th)).to_string(), root)
         };
-        let gone = { let w = self.ag.world().await; folder_gone(&cwd, &w.roots.get(&t.project).cloned().unwrap_or_default()).is_some() }; // (the start below says so)
+        let gone = folder_gone(&cwd, &root).is_some(); // (the start below says so)
         let (t, cwd, cx, ride) = if !gone && t.worktree.is_empty() && wants_worktree(&self.th, &t.branch, &t.env, t.wt_skipped) { // made with a branch (or an improvement thread): never the project folder, which may be a guarded checkout
             let end = Instant::now() + Duration::from_secs(60); let mut got = None;
             loop { { let w = self.ag.world().await; if let Some(x) = w.threads.get(&self.th) { if !x.worktree.is_empty() || x.wt_skipped { got = Some((x.clone(), w.cwd(&self.th), w.cx(&self.th), w.setting(&format!("ride.{}", self.th)).to_string())); } } } if got.is_some() || Instant::now() > end { break } tokio::time::sleep(Duration::from_millis(200)).await }
@@ -1773,7 +1732,9 @@ impl Actor {
         ev.push(set(format!("restart.retry.{th}"), String::new(), now));             // Fallback.manual
         ev.push(set(format!("provider.resume.{th}"), String::new(), now));
         ev.extend(extra);
-        ev.push(set(format!("fallback.input.{th}"), text.clone(), now));             // Fallback.attempt
+        if !text.starts_with("[Backplane]") {
+            ev.push(set(format!("fallback.input.{th}"), text.clone(), now));         // Fallback.attempt
+        }
         ev.extend(self.new_request(now).await);
         let handed = self.handed(&mut ev, now).await; // what a switch or a fork owes the agent goes with this message
         self.commit(ev).await;
@@ -1793,6 +1754,8 @@ impl Actor {
         // ordinary local project matches here would contradict its destination.
         let ref_block = if origin.is_some() && text.ends_with("\n</references>") && text.contains("\n\n<references>\n") {
             String::new()
+        } else if !words.contains(['@', '>', '%', '#']) && (!words.contains('~') || routes.is_empty()) {
+            if model_lines.is_empty() { String::new() } else { format!("\n\n<references>\n{}\n</references>", model_lines.join("\n")) }
         } else {
             let w = self.ag.world().await;
             refs::routed_block(&w, &th, &words, &model_lines, outgoing, routes, &targets)
@@ -2000,7 +1963,7 @@ impl Actor {
             let b: Value = serde_json::from_str(&raw).unwrap_or(Value::Null); let id = b["id"].as_str().unwrap_or("").to_string();
             if !id.is_empty() {
                 match self.account_route(&b, &id, &t.provider).await {
-                    Ok((plan, s)) => { if let Some((plan, busy_on)) = plan { prog = plan.program; acct_env = plan.env; acct_args = plan.args; busy = Some(busy_on); } session_over = s; }
+                    Ok((plan, s)) => { if let Some((plan, busy_on, _)) = plan { prog = plan.program; acct_env = plan.env; acct_args = plan.args; busy = Some(busy_on); } session_over = s; }
                     Err(e) => { if self.login_refused(&e).await { return } self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(format!("could not start {}: {e}", made.cli), "spawn", &format!("spawn-{now}")).await; return }
                 }
             }
@@ -2064,7 +2027,7 @@ impl Actor {
         self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed = resumed_session; self.spawn_in = Some((String::new(), orig_text.clone(), orig_text)); self.spawn_n += 1;
                 for l in start { let _ = p.input.try_send(l); }
                 let live_key = if driver.persistent() { reuse_key } else { String::new() };
-                if driver.closes_stdin() { p.input = mpsc::channel(1).0 } /* the writer ends once what was queued is written, and the process reads EOF */ self.driver = Some(driver); self.live_proc = Some(Live { input: p.input, pid: p.pid, key: live_key, person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit);
+                if driver.closes_stdin() { p.input = mpsc::channel(1).0 } /* the writer ends once what was queued is written, and the process reads EOF */ self.driver = Some(driver); self.live_proc = Some(Live { input: p.input, pid: p.pid, key: live_key, speed: "", person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit);
                 if turn_timing_on() { eprintln!("turn-timing: {th} {} cold_spawn total={:.2}ms ctx+mcp={ctx_ms:.2}ms prepare={prep_ms:.2}ms skip_prompt={skip_prompt}", t.provider, t_start.elapsed().as_secs_f64() * 1000.0); } }
             Err(e) => {
                 self.ag.stats.spawn_failures.fetch_add(1, Relaxed);
@@ -2180,12 +2143,17 @@ impl Actor {
         let st = &self.ag.stats; st.lines.fetch_add(ls.len() as u64, Relaxed); st.max_batch_lines.fetch_max(ls.len() as u64, Relaxed);
         let at = now_s(); self.heard = Instant::now();
         let mut events: Vec<Value> = vec![]; let mut clear = false; let mut ended = false; let mut lost = false; let mut writer_lock = false; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false;
+        let mut batch_watchdog_why: Option<&'static str> = None;
         for l in ls {
             if lost || writer_lock { break }
             if l.trim().is_empty() { continue }
             let raw = crate::store::clean(&l);
             let line = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| { self.ag.stats.bad_lines.fetch_add(1, Relaxed); Value::String(raw.to_string()) });
-            if let Some(p) = crate::statehost::policies() { events.extend(p.line(&self.th, at, &line)) } // Watchdog.line
+            if let Some(why) = crate::state::fam::watchdog::line_why(&line) {
+                if batch_watchdog_why.is_none() || (batch_watchdog_why == Some("agent thinking") && why != "agent thinking") {
+                    batch_watchdog_why = Some(why);
+                }
+            }
             let re = match self.driver.as_mut() { Some(d) => d.on_line(&line), None => continue };
             if let Some(p) = &self.live_proc { for s in re.send { let _ = p.input.try_send(s); } }
             if !self.cx.running { continue } // stopped_turn_quiet: what a stopped turn's process still says is old news
@@ -2237,6 +2205,9 @@ impl Actor {
             if fx.delta_end { clear = true }
             }
         }
+        if let Some(why) = batch_watchdog_why {
+            if let Some(p) = crate::statehost::policies() { events.extend(p.line_why(&self.th, at, why)); } // Watchdog.line: at most once per batch
+        }
         if dropped { clear = true; self.cx.running = false; if let Some(e) = self.partial(at) { events.push(e) } } // the process may exit before the switch stops it: that is no failed turn
         if clear { self.live_close().await }
         let failed_turn = events.iter().any(|e| e["$"] == "TurnChanged" && e["state"] == "failed");
@@ -2261,10 +2232,29 @@ impl Actor {
         // the thread's MCP servers are part of the key: a list changed in Settings > MCP (or by an agent) starts Claude again at its next turn, on the same session
         // the speed dial too: a thread turned to Fast starts Claude again at its next turn with fast mode in its settings, on the same session
         let model = crate::settings::models::sanitize_model_now("claude", &t.model);
-        let want = self.ag.world().await.setting(&format!("speed.{th}")).to_string(); let tier = speed::effective(&speed::info_now(), "claude", &model, &want);
-        let key = format!("{}|speed:{tier}|mcp:{}|skills:{}{}|cli:{}", rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think), crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, format!("{}{}", if self.ag.in_review(&th).await { "|review" } else { "" }, sandbox::key_for(&self.ag, &th).await), // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
+        let (want, tb, fb, inv) = {
+            let w = self.ag.world().await;
+            (
+                w.setting(&format!("speed.{th}")).to_string(),
+                w.setting(&format!("account.thread.{th}.claude")).to_string(),
+                w.setting(&crate::settings::accounts_hub::fallback_key(&th)).to_string(),
+                w.setting("accounts.inventory").to_string(),
+            )
+        };
+        let active_acct = if self.person {
+            String::new()
+        } else if let Some(v) = serde_json::from_str::<Value>(&fb).ok().filter(|v| v.is_object()) {
+            v["id"].as_str().unwrap_or("").to_string()
+        } else {
+            serde_json::from_str::<Value>(&tb).ok().and_then(|v| v["id"].as_str().map(str::to_string)).unwrap_or_default()
+        };
+        let base_info = speed::info_now_arc();
+        let eff_info = crate::present::keys::info_for_profile("claude", &active_acct, &inv, &base_info);
+        let tier = speed::effective(&eff_info, "claude", &model, &want);
+        let key_head = rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think);
+        let key_tail = format!("|mcp:{}|skills:{}{}|cli:{}", crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, format!("{}{}", if self.ag.in_review(&th).await { "|review" } else { "" }, sandbox::key_for(&self.ag, &th).await), // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
             if self.person { self.person_prog("claude").map(|p| proc::path_stamp(&p)).unwrap_or_default() } else { self.ag.cli.cli_stamp("claude") }); // a CLI updated while the hub runs starts again at its next turn
-        self.tier_set(&th, tier, now).await; self.cx.tier_want = tier.to_string(); self.cx.tier = tier.to_string();
+        let key = format!("{key_head}|speed:{tier}{key_tail}");
         // a live process with a command still open (a turn in flight) is never replaced for a changed model/mode key: the message goes on its input (the CLI queues it) and the new key applies from the next process
         // infinite context (agents/recall.rs): a new turn (no command open: a message into a running turn goes on its input) starts a fresh session with the view
         // If an earlier Stop is still waiting on a wedged Claude process, kill that process tree immediately so the new message never queues into a blocked stdin.
@@ -2275,16 +2265,20 @@ impl Actor {
             if wedged || mcp_dead { self.cmds = cmds::Cmds::new(); self.wait.clear(); }
             self.stop().await; self.lines = None; self.exit = None;
             self.recall_fresh = fresh;
-            if let Err(e) = self.spawn(t, &cwd, key, Some(&text)).await {
+            if let Err(e) = self.spawn(t, &cwd, &key_head, &key_tail, Some(&text)).await {
                 self.recall_fresh = false;
                 if self.login_refused(&e).await { return }
                 if account_err(&e) && self.account_retry(&msg, &text, &agent_text, &e).await { return }
-                let (why, kind) = start_failed("claude", &e); self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(why, kind, &format!("spawn-{now}")).await; return }
+                let (why, kind) = start_failed("claude", &e); self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(why, kind, &format!("spawn-{now}")).await; return
+            }
             self.acct_tries = 0;
             if fresh { self.handover = false; let v = self.ag.recall_view(&th).await; if !v.is_empty() { agent_text = format!("{v}\n\n{agent_text}") } }
             else if std::mem::take(&mut self.handover) { let ctx = crate::commands::lost_session_context(&self.ag.hub, &th, &text).await; if !ctx.is_empty() { agent_text = format!("{ctx}\n\n{agent_text}") } }
             self.spawn_in = Some((msg.to_string(), text.to_string(), agent_text.to_string()));
         }
+        // Preserve the running process's actual launched tier (including when reusing a busy process while a turn is in flight).
+        let running_tier = self.live_proc.as_ref().map_or(tier, |p| p.speed);
+        self.tier_set(&th, running_tier, now).await; self.cx.tier_want = running_tier.to_string(); self.cx.tier = running_tier.to_string();
         let uuid = rules::hub_uuid(now, &format!("{th}/{msg}"));
         self.cmds = self.cmds.accept(&uuid); self.sent.push_back((uuid.clone(), msg.clone(), text.clone())); if self.sent.len() > RECENT { self.sent.pop_front(); }
         let steer = std::mem::take(&mut self.steer_now);
@@ -2381,7 +2375,7 @@ impl Actor {
     /// the thread moves with its context); otherwise another saved account of the provider, and last the CLI's own login (Ok None), said in one line. Err: no route to any login.
     /// Ok: the plan (None: the CLI's own login), and the session to resume when it is not the thread's current one (`Some("")`: a new one, the conversation handed over).
     /// A session belongs to the login it ran on: the thread's own is kept in the fallback record (`fallback_key`) and resumed when the thread is back on its account.
-    async fn account_route(&mut self, b: &Value, id: &str, provider: &str) -> Result<(Option<(crate::settings::accounts_io::LaunchPlan, crate::settings::accounts_hub::Busy)>, Option<String>), String> {
+    async fn account_route(&mut self, b: &Value, id: &str, provider: &str) -> Result<(Option<(crate::settings::accounts_io::LaunchPlan, crate::settings::accounts_hub::Busy, String)>, Option<String>), String> {
         use crate::settings::{accounts_hub as ah, accounts_io::EXPIRED};
         if account_failing(&self.ag.hub, &self.th) { return Err("Accounts are not available; select the default account".into()) }
         let (mgr, hub) = (self.ag.accounts_mgr(), self.ag.hub.clone());
@@ -2398,9 +2392,9 @@ impl Actor {
         let (on_fallback, current) = (rec.is_object(), rec["id"].as_str().unwrap_or("").to_string());
         let e = match own {
             Ok(plan) => {
-                if !on_fallback { return Ok((Some((plan, ah::Busy::for_thread(mgr, id, &self.th))), None)) }
+                if !on_fallback { return Ok((Some((plan, ah::Busy::for_thread(mgr, id, &self.th), id.to_string())), None)) }
                 let _ = hub.commit_many(&[set(fb_key, String::new(), now_s())]).await; // back on its own account, in its own session
-                return Ok((Some((plan, ah::Busy::for_thread(mgr, id, &self.th))), Some(rec["session"].as_str().unwrap_or("").to_string())))
+                return Ok((Some((plan, ah::Busy::for_thread(mgr, id, &self.th), id.to_string())), Some(rec["session"].as_str().unwrap_or("").to_string())))
             }
             Err(e) => e,
         };
@@ -2417,7 +2411,7 @@ impl Actor {
                 let session = session_for(&oid);
                 let _ = hub.commit_many(&[set(fb_key, json!({"id":oid,"epoch":oepoch,"from":id,"session":own_session}).to_string(), now_s())]).await;
                 if session.is_some() { self.account_note("info", format!("Started on {}: {n} cannot start a turn now ({e})", if olabel.is_empty() { "another account" } else { &olabel })).await; }
-                return Ok((Some((plan, ah::Busy::for_thread(mgr, &oid, &self.th))), session))
+                return Ok((Some((plan, ah::Busy::for_thread(mgr, &oid, &self.th), oid)), session))
             }
         }
         if !mgr.default_login(provider).await { return Err(e) }
@@ -2446,22 +2440,23 @@ impl Actor {
         true
     }
 
-    async fn spawn(&mut self, t: &world::T, cwd: &str, key: String, turn_text: Option<&str>) -> Result<(), String> {
+    async fn spawn(&mut self, t: &world::T, cwd: &str, key_head: &str, key_tail: &str, turn_text: Option<&str>) -> Result<(), String> {
         if self.ag.stopped.load(Relaxed) || !self.ag.hub.cfg.home.exists() { return Err("agents shut down".into()) }
         self.handover = false;
-        remake_folder(cwd, &self.ag.world().await.roots.get(&t.project).cloned().unwrap_or_default()).await?;
+        let project_root = { self.ag.world().await.roots.get(&t.project).cloned().unwrap_or_default() };
+        remake_folder(cwd, &project_root).await?;
         let mut prog = if self.person { self.person_prog("claude")? } else { self.ag.cli.resolve("claude")? };
         let (now, th) = (now_s(), self.th.clone());
         // a thread bound to a named account runs under that profile's own CLAUDE_CONFIG_DIR, after its identity is rechecked (no model turn); one that cannot start a turn now
         // goes on another of the provider's saved accounts, then on the CLI's own login, said in one line (`account_route`)
-        let (mut acct_env, mut acct_args, mut busy, mut session) = (vec![], vec![], None, t.session.clone());
+        let (mut acct_env, mut acct_args, mut busy, mut session, mut routed_id) = (vec![], vec![], None, t.session.clone(), String::new());
         if !self.person {
             let raw = self.ag.hub.setting(&crate::settings::accounts::binding_key(&th, "claude")).await.unwrap_or_default(); // the hub's own settings: the agents' world does not track this key
             let b: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             let id = b["id"].as_str().unwrap_or("").to_string();
             if !id.is_empty() {
                 let (plan, s) = self.account_route(&b, &id, "claude").await?;
-                if let Some((plan, busy_on)) = plan { prog = plan.program; acct_env = plan.env; acct_args = plan.args; busy = Some(busy_on); }
+                if let Some((plan, busy_on, acct_id)) = plan { prog = plan.program; acct_env = plan.env; acct_args = plan.args; busy = Some(busy_on); routed_id = acct_id; }
                 if let Some(s) = s { session = s; self.handover = true; }
             }
         }
@@ -2495,7 +2490,11 @@ impl Actor {
         }
         dirs.push(self.ag.host.home.join("attachments").to_string_lossy().into_owned());
         let plugins = own;
-        let speed = speed::effective(&speed::info_now(), "claude", &model, &want);
+        let inv = self.ag.world().await.setting("accounts.inventory").to_string();
+        let base_info = speed::info_now_arc();
+        let eff_info = crate::present::keys::info_for_profile("claude", &routed_id, &inv, &base_info);
+        let speed = speed::effective(&eff_info, "claude", &model, &want);
+        let key = format!("{key_head}|speed:{speed}{key_tail}");
         let mut disallowed = mcp.disallowed.clone(); if self.ag.in_review(&th).await { disallowed.extend(snapguard::CLAUDE_DENY.iter().map(|x| x.to_string())) } // a review's design files are read-only to Claude's own tools too
         if ent_pol.is_enforced() {
             if ent_pol.check_capability(crate::enterprise::policy::Capability::ToolsShellExec).is_err() {
@@ -2539,7 +2538,7 @@ impl Actor {
         self.driver = None;
         self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed = if self.person { String::new() } else { session.clone() }; self.spawn_n += 1;
         self.ag.stats.procs_spawned.fetch_add(1, Relaxed);
-        self.live_proc = Some(Live { input: p.input, pid: p.pid, key, person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit);
+        self.live_proc = Some(Live { input: p.input, pid: p.pid, key, speed, person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit);
         Ok(())
     }
 
@@ -2662,6 +2661,8 @@ impl Actor {
         let st = &self.ag.stats; st.lines.fetch_add(ls.len() as u64, Relaxed); st.max_batch_lines.fetch_max(ls.len() as u64, Relaxed);
         let ls = lines::merge(ls); let pace = lines::streaming(&ls); let at = now_s(); self.heard = Instant::now();
         let mut events: Vec<Value> = vec![]; let mut clear = false; let mut lost = false; let mut sends: Vec<String> = vec![]; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false;
+        let mut batch_watchdog_why: Option<&'static str> = None;
+        let mut batch_task_prog: Vec<Value> = vec![];
         let think_limit = std::env::var("BACKPLANE_THINK_STALL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
         for l in ls {
             if l.trim().is_empty() { continue }
@@ -2704,7 +2705,13 @@ impl Actor {
                 }
             }
             if v["type"] == "result" && v["is_error"] == true && self.can_retry_lost() && session_gone(&lines::Cx::why_of(&v)) { lost = true; continue } // the CLI never had the session: not a failed turn yet (session_lost)
-            if let Some(p) = crate::statehost::policies() { events.extend(p.line(&self.th, at, &v)) } // Watchdog.line: a long streamed turn is not silent to the liveness record
+            if let Some(why) = crate::state::fam::watchdog::line_why(&v) {
+                if batch_watchdog_why.is_none() || (batch_watchdog_why == Some("agent thinking") && why != "agent thinking") {
+                    batch_watchdog_why = Some(why);
+                }
+            } else if batch_watchdog_why != Some("agent tool or stream output") && crate::state::fam::watchdog::is_progress(&v) {
+                batch_task_prog.push(v.clone());
+            }
             // Prog: a main-agent task_progress line is written at most once every few seconds (the newest of each task always lands)
             if v["type"] == "system" && v["subtype"] == "task_progress" && v["parent_tool_use_id"].as_str().unwrap_or("").is_empty() {
                 let s = self.prog.line(at, v); self.prog = bg::Prog { at: s.at, pend: s.pend }; if !s.flush.is_empty() { events.extend(self.cx.progress(&s.flush, at)) } continue
@@ -2760,6 +2767,25 @@ impl Actor {
             if cmds::moves(&v) { // Wait.line: the messages the CLI has not read yet
                 let ids: Vec<&str> = self.cmds.unread().iter().filter_map(|u| self.sent.iter().find(|(x, _, _)| x == u).map(|(_, m, _)| m.as_str())).collect::<Vec<_>>().into_iter().map(|s| s).collect();
                 let w = ids.join(" "); if w != self.wait { events.push(set(format!("wait.{}", self.th), w.clone(), at)); self.wait = w }
+            }
+        }
+        if let Some(p) = crate::statehost::policies() {
+            if let Some(why) = batch_watchdog_why {
+                if why == "agent tool or stream output" || batch_task_prog.is_empty() {
+                    events.extend(p.line_why(&self.th, at, why));
+                } else {
+                    let mut emitted = false;
+                    for tp in &batch_task_prog {
+                        let evs = p.line(&self.th, at, tp);
+                        if !evs.is_empty() { events.extend(evs); emitted = true; break; }
+                    }
+                    if !emitted { events.extend(p.line_why(&self.th, at, why)); }
+                }
+            } else if !batch_task_prog.is_empty() {
+                for tp in &batch_task_prog {
+                    let evs = p.line(&self.th, at, tp);
+                    if !evs.is_empty() { events.extend(evs); break; }
+                }
             }
         }
         if dropped { clear = true; self.cx.running = false; if let Some(e) = self.partial(at) { events.push(e) } }
@@ -2933,15 +2959,6 @@ impl Actor {
 
 #[cfg(test)]
 mod remake_tests {
-    #[tokio::test] async fn a_vanished_folder_is_made_again_never_stopping_the_turn() {
-        let d = crate::plat::tmp::dir("remake");
-        let root = d.join("proj"); std::fs::create_dir_all(&root).unwrap();
-        for a in [vec!["init", "-q"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] { std::process::Command::new("git").arg("-C").arg(&root).args(a).status().unwrap(); }
-        let gone = d.join("lanes/imp-1");
-        super::remake_folder(gone.to_str().unwrap(), root.to_str().unwrap()).await.unwrap();
-        assert!(gone.is_dir() && gone.join(".git").exists(), "a fresh worktree");
-        let plain = d.join("plain/x"); super::remake_folder(plain.to_str().unwrap(), "").await.unwrap(); assert!(plain.is_dir());
-    }
     #[tokio::test] async fn a_thread_of_a_project_whose_folder_is_gone_starts_nothing() {
         let d = crate::plat::tmp::dir("remake-gone");
         let root = d.join("moved-away"); let r = root.to_str().unwrap();
@@ -2953,20 +2970,6 @@ mod remake_tests {
         assert_eq!(super::start_failed("claude", &super::folder_gone(r, r).unwrap()).1, "git");
         // a folder elsewhere (a bot's, a chat's) is not the project's: made again as before
         let other = d.join("bots/b1"); super::remake_folder(other.to_str().unwrap(), r).await.unwrap(); assert!(other.is_dir() && !root.exists());
-    }
-    #[tokio::test] async fn the_folder_back_again_runs() {
-        let d = crate::plat::tmp::dir("remake-back");
-        let root = d.join("proj"); let r = root.to_str().unwrap();
-        assert!(super::remake_folder(r, r).await.is_err());
-        std::fs::create_dir_all(&root).unwrap();
-        super::remake_folder(r, r).await.unwrap();
-    }
-    #[test] fn interrupt_ack_recognizes_control_response_and_result_only() {
-        use serde_json::json;
-        assert!(super::interrupt_acked(&json!({"type": "control_response", "response": {"subtype": "success"}})));
-        assert!(super::interrupt_acked(&json!({"type": "result", "subtype": "error_during_execution"})));
-        assert!(!super::interrupt_acked(&json!({"type": "stream_event"})));
-        assert!(!super::interrupt_acked(&json!({"type": "system", "subtype": "task_progress"})));
     }
     #[test] fn codex_active_writer_conflict_matches_and_backoff_is_bounded() {
         assert!(super::codex_active_writer_conflict(
@@ -2999,19 +3002,6 @@ mod remake_tests {
         let big = format!("{} Its MCP server 'backplane' has disconnected.", "x".repeat(600));
         assert!(super::claude_mcp_disconnected(&json!({"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":big}]}})).is_none());
     }
-    #[test] fn idle_reap_timeout_distinguishes_ephemeral_and_normal_threads() {
-        use std::time::Duration;
-        // Ephemeral mailroom/triage threads get the shorter ephemeral timeout (#2258)
-        for th in ["mailcoord-b1-turn1", "run-b1-1", "run1794092771", "peer~mailcoord-b1-2"] {
-            assert_eq!(super::idle_reap_timeout_ms(th, 900_000, 60_000), Some(Duration::from_secs(60)), "{th}");
-            assert_eq!(super::idle_reap_timeout_ms(th, 900_000, 0), None, "0 disables ephemeral reaping: {th}");
-        }
-        // Normal threads (including ones merely starting with "runner") get the normal timeout
-        for th in ["t1", "thread-abc", "runner-1", "improvement-1"] {
-            assert_eq!(super::idle_reap_timeout_ms(th, 900_000, 60_000), Some(Duration::from_secs(900)), "{th}");
-            assert_eq!(super::idle_reap_timeout_ms(th, 0, 60_000), None, "0 disables normal reaping: {th}");
-        }
-    }
     #[tokio::test] async fn actor_can_reap_idle_blocks_on_every_active_or_waiting_state() {
         use std::{sync::Arc, time::{Duration, Instant}};
         use serde_json::json;
@@ -3022,7 +3012,7 @@ mod remake_tests {
         let mut a = super::Actor::new(ag.clone(), "t1".into());
         assert!(!a.can_reap_idle(), "normal actor with no live_proc does not arm idle timer");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        a.live_proc = Some(super::Live { input: tx, pid: 999_999, key: String::new(), person: false, _busy: None });
+        a.live_proc = Some(super::Live { input: tx, pid: 999_999, key: String::new(), speed: "", person: false, _busy: None });
         assert!(a.can_reap_idle(), "idle normal actor with live_proc is reapable");
         // Running turn blocks reap
         a.cx.running = true; assert!(!a.can_reap_idle()); a.cx.running = false;

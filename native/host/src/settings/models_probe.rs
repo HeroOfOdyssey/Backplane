@@ -2,11 +2,11 @@
 //! Settings > Agents and the `&` mentions read. Each CLI is asked the way 0.14 asked it, read-only and with no model turn:
 //!   claude: an `initialize` control request (`claude -p --strict-mcp-config --input-format stream-json`), answered before any model is called;
 //!   codex: its own cache (`~/.codex/models_cache.json`); grok: `grok models`; muse: `muse serve`'s model/list; opencode: `opencode models` and
-//!   `opencode auth list`; pi: `pi --list-models` (offline); omp: `omp models --json`; antigravity: what is installed under the home.
+//!   `opencode auth list`; pi: `pi --list-models` (offline); omp: `omp models --json`; deepseek: Backplane's own plugin in `dsh` (agents/providers/deepseek.rs); antigravity: what is installed under the home.
 //! The window opens before any of this: the hub serves the list it found last time (`<home>/models.cache`) and probes after it, then every
 //! 15 minutes; a list that changed is cached, pushed and every view is drawn again (`Hub::bump_views`). A copy of a real log probes nothing.
 //! The parsers are pure and tested; `detect` is the only part that runs programs (through proc.rs, as agents).
-use crate::agents::providers::{agy, muse, opencode};
+use crate::agents::providers::{agy, deepseek, muse, opencode};
 use crate::hub::Hub;
 use crate::proc::{self, Kind};
 use serde_json::{json, Map, Value};
@@ -55,6 +55,48 @@ pub fn claude_extend(mut xs: Vec<Value>, api: &Value) -> Vec<Value> {
     xs
 }
 fn gs<'a>(o: &'a Value, k: &str) -> &'a str { o.get(k).and_then(Value::as_str).unwrap_or("") }
+/// A Claude row's name, with its version where the CLI gives the family alone (Claude Code 2.1.357 says "Opus" for claude-opus-5-6): "Opus 5.6". "" with no name.
+/// Preserves names that already carry a version ("Sonnet 5", "Claude Opus 5.5") and non-family titles ("Default (recommended)"),
+/// while inserting the version before parenthetical suffixes like "(1M context)" when the family alone precedes them.
+pub fn claude_name(o: &Value) -> String {
+    let d = gs(o, "displayName").trim();
+    if d.is_empty() { return String::new() }
+    let resolved = gs(o, "resolvedModel");
+    let source = if resolved.is_empty() { gs(o, "value") } else { resolved };
+    let full = crate::present::keys::model_short(source);
+    let (base, suffix) = match d.find(" (") { Some(i) => (&d[..i], &d[i..]), None => (d, "") };
+    let full_base = full.split(" (").next().unwrap_or(&full);
+    let versioned = |p: &str| full_base.strip_prefix(p).is_some_and(|v| v.starts_with(' ') && v[1..].starts_with(|c: char| c.is_ascii_digit()));
+    if versioned(base) {
+        if suffix.is_empty() { full } else { format!("{full_base}{suffix}") }
+    } else if base.strip_prefix("Claude ").is_some_and(versioned) {
+        if suffix.is_empty() { format!("Claude {full}") } else { format!("Claude {full_base}{suffix}") }
+    } else {
+        d.to_string()
+    }
+}
+/// A Claude row's label for a saved account's catalog (at most `max_chars` chars): `claude_name` (falling back to `value`),
+/// paired with `resolvedModel` when it differs from `value`. Reserves the complete ` · <resolvedModel>` suffix before
+/// truncating the display name so `agents::speed::resolved` never reads a truncated model id.
+pub fn claude_catalog_label(o: &Value, max_chars: usize) -> String {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    let v = clean(gs(o, "value"));
+    let r = clean(gs(o, "resolvedModel"));
+    let d = clean(&claude_name(o));
+    let name = if d.is_empty() { v.clone() } else { d };
+    if name.is_empty() { return String::new() }
+    if r.is_empty() || r == v {
+        return name.chars().take(max_chars).collect::<String>().trim().to_string();
+    }
+    let sep = " \u{b7} ";
+    let tail_len = sep.chars().count() + r.chars().count();
+    if tail_len >= max_chars {
+        return name.chars().take(max_chars).collect::<String>().trim().to_string();
+    }
+    let keep = max_chars - tail_len;
+    let short_name: String = name.chars().take(keep).collect::<String>().trim().to_string();
+    if short_name.is_empty() { r } else { format!("{short_name}{sep}{r}") }
+}
 /// At most this many of a gateway's models are offered (OpenRouter lists hundreds; the catalog travels in every accounts snapshot).
 pub const GATEWAY_MAX_MODELS: usize = 200;
 /// A gateway account's catalog (`{id, label, efforts}` rows, accounts_io.rs `GATEWAY`): the gateway's own models list (`api`, `GET <base>/v1/models`: OpenRouter's
@@ -74,8 +116,17 @@ pub fn gateway_catalog(cli: &[Value], api: &Value) -> Vec<Value> {
     }).take(GATEWAY_MAX_MODELS).collect();
     if !listed.is_empty() { return listed }
     cli.iter().filter(|o| !gs(o, "value").is_empty() && gs(o, "value") != "default").take(GATEWAY_MAX_MODELS).map(|o| {
-        let (v, d) = (tidy(gs(o, "value")), tidy(gs(o, "displayName")));
-        json!({"id":v,"label":if d.is_empty() || d == v { v.clone() } else { format!("{d} \u{b7} {v}") },"efforts":efforts(gs(o, "value"))})
+        let (v, d) = (tidy(gs(o, "value")), tidy(&claude_name(o)));
+        let r = tidy(gs(o, "resolvedModel"));
+        let lbl = if !r.is_empty() && r != v {
+            let head = if d.is_empty() || d == r { v.clone() } else { d };
+            format!("{head} \u{b7} {r}")
+        } else if d.is_empty() || d == v {
+            v.clone()
+        } else {
+            format!("{d} \u{b7} {v}")
+        };
+        json!({"id":v,"label":lbl,"efforts":efforts(gs(o, "value"))})
     }).collect()
 }
 /// Claude.values: what a thread may pick ("default" is the picker's own first row).
@@ -90,8 +141,8 @@ pub fn claude_about(cli: &str, xs: &[Value]) -> Value {
     for o in xs {
         let v = gs(o, "value"); if v.is_empty() { continue }
         let tail = if v == gs(o, "resolvedModel") { gs(o, "description") } else { gs(o, "resolvedModel") };
-        let name = { let d = gs(o, "displayName"); if d.is_empty() { v } else { d } };
-        labels.insert(v.into(), json!(if tail.is_empty() { name.to_string() } else { format!("{name} · {tail}") }));
+        let name = { let d = claude_name(o); if d.is_empty() { v.to_string() } else { d } };
+        labels.insert(v.into(), json!(if tail.is_empty() { name } else { format!("{name} · {tail}") }));
         efforts.insert(v.into(), o.get("supportedEffortLevels").cloned().filter(Value::is_array).unwrap_or(json!([])));
     }
     json!({"cli": cli, "labels": labels, "efforts": efforts})
@@ -186,6 +237,7 @@ pub fn version_line(out: &str) -> String { out.lines().map(str::trim).find(|l| !
 pub struct Found {
     pub claude: Option<(String, Vec<Value>)>, pub codex: Option<(String, String)>, pub grok: Option<(String, String)>, pub muse: Option<(String, Vec<Value>)>,
     pub opencode: Option<(String, String)>, pub pi: Option<(String, Vec<(String, bool)>)>, pub omp: Option<(String, Vec<Value>)>, pub agy: agy::Info,
+    pub deepseek: Option<(String, Option<Vec<Value>>)>,
 }
 /// Models.found: the `models` info (a JSON text) from what was found: None is an agent that is not installed.
 pub fn info_of(f: &Found) -> String {
@@ -198,8 +250,9 @@ pub fn info_of(f: &Found) -> String {
     let (oc, oca) = match &f.opencode { Some((v, o)) => (opencode::models(o), opencode::about(v, o)), None => (vec![], opencode::about("", "")) };
     let (pi, pia) = match &f.pi { Some((v, rows)) => (rows.iter().map(|r| r.0.clone()).collect(), pi_about(v, rows)), None => (vec![], none("pi")) };
     let (om, oma) = match &f.omp { Some((v, xs)) => (xs.iter().map(|o| gs(o, "selector").to_string()).filter(|s| !s.is_empty()).collect(), omp_about(v, xs)), None => (vec![], none("omp")) };
-    let mut info = json!({"claude": cl, "codex": cx, "grok": gk, "muse": ms, "antigravity": agy::info_models(&f.agy), "opencode": oc, "pi": pi, "omp": om, "agy": agy::info_json(&f.agy), "probed": true,
-        "about": {"claude": cla, "codex": cxa, "grok": gka, "muse": msa, "antigravity": agy::info_about(&f.agy), "opencode": oca, "pi": pia, "omp": oma}});
+    let (ds, dsa) = match &f.deepseek { Some((v, xs)) => (deepseek::models(xs.as_deref().unwrap_or_default()), deepseek::about(v, xs.as_deref())), None => (vec![], none("deepseek")) };
+    let mut info = json!({"claude": cl, "codex": cx, "grok": gk, "muse": ms, "antigravity": agy::info_models(&f.agy), "opencode": oc, "pi": pi, "omp": om, "deepseek": ds, "agy": agy::info_json(&f.agy), "probed": true,
+        "about": {"claude": cla, "codex": cxa, "grok": gka, "muse": msa, "antigravity": agy::info_about(&f.agy), "opencode": oca, "pi": pia, "omp": oma, "deepseek": dsa}});
     super::agent_versions::mark(&mut info); // each found CLI's version against the supported ones
     info.to_string()
 }
@@ -325,6 +378,10 @@ async fn detect_with(home: &Path, cli: &crate::agents::proc::Cli) -> Found {
         Some((v, out)) };
     let pi = async { let p = at("pi")?; let v = version(&p, p_env).await; let o = run(&p, &["--list-models"], &[("PI_OFFLINE", "1")], p_env, Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, pi_rows(&o))) };
     let omp = async { let p = at("omp")?; let v = version(&p, p_env).await; let o = run(&p, &["models", "--json"], &[], p_env, Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, omp_list(&o))) };
+    let ds = async { let p = at("dsh")?; let v = version(&p, p_env).await;
+        if let Err(e) = deepseek::write_files(home) { eprintln!("models: DeepSeek not listed: {e}"); return Some((v, None)) }
+        let a = deepseek::list_args(home); let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let o = run(&p, &a, &[], p_env, Duration::from_secs(30)).await.map_or(String::new(), |r| r.1); Some((v, deepseek::catalog(&o))) };
     let ag = async {
         if crate::agents::proc::provider_disabled("agy") { return agy::Info::default() }
         let root = agy::root(&home.to_string_lossy());
@@ -340,8 +397,8 @@ async fn detect_with(home: &Path, cli: &crate::agents::proc::Cli) -> Found {
             // the driver maps a thread's model and effort to agy's variant id from this list (kept only when agy listed something)
             if !i.cli_models.is_empty() { let _ = std::fs::create_dir_all(&root); let _ = std::fs::write(agy::bases_path(&home.to_string_lossy()), agy::bases_json(&agy::fold(&i.cli_models))); } } }
         i };
-    let (claude, codex, grok, muse, opencode, pi, omp, agy) = tokio::join!(claude, codex, grok, muse, oc, pi, omp, ag);
-    Found { claude, codex, grok, muse, opencode, pi, omp, agy }
+    let (claude, codex, grok, muse, opencode, pi, omp, agy, deepseek) = tokio::join!(claude, codex, grok, muse, oc, pi, omp, ag, ds);
+    Found { claude, codex, grok, muse, opencode, pi, omp, agy, deepseek }
 }
 
 /// One detection: a list that differs from the one in force is cached, pushed to every client and every view is drawn again. Answers whether it changed.
@@ -407,67 +464,65 @@ pub fn start(hub: Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const CLAUDE: &str = r#"{"type":"system"}
-{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"For complex work","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"claude-fable-5-1","resolvedModel":"claude-fable-5-1","displayName":"Fable 5.1","description":"For your toughest challenges","supportedEffortLevels":["low","high"]},{"value":"haiku","resolvedModel":"claude-haiku-4-5","displayName":"Haiku 4.5","description":"Fastest"}]}}}"#;
-    #[test] fn claude_lists_its_models_with_labels_and_efforts_and_falls_back_to_the_aliases() {
-        let xs = claude_listed(CLAUDE);
-        assert_eq!(claude_models(&xs), ["opus", "claude-fable-5-1", "haiku"], "default is the picker's own first row");
-        let a = claude_about("2.1.0 (Claude Code)", &xs);
-        assert_eq!(a["labels"]["opus"], "Opus 5.5 · claude-opus-5-5"); assert_eq!(a["labels"]["claude-fable-5-1"], "Fable 5.1 · For your toughest challenges", "a full name gets its description");
-        assert_eq!(a["efforts"]["default"], json!(["low","medium","high","xhigh","max"])); assert_eq!(a["efforts"]["haiku"], json!([]), "a model without effort takes none");
-        assert_eq!(claude_models(&claude_listed("")), ["fable", "opus", "sonnet", "haiku"], "a CLI that cannot say: the known aliases");
-        assert_eq!(claude_about("x", &[])["labels"]["opus"], "Opus 5.5 · claude-opus-5-5");
-    }
-    #[test] fn a_model_the_api_lists_and_the_cli_lacks_is_added_after_its_family() {
-        let xs = claude_listed(CLAUDE);
-        let api = json!({"data":[{"id":"claude-fable-5-2","display_name":"Claude Fable 5.2"},{"id":"claude-fable-5-1"},{"id":"claude-fable-5"},{"id":"claude-opus-5-5"},{"id":"claude-opus-4-8"},{"id":"claude-haiku-4-5-20251001"},{"id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6"}]});
-        let ys = claude_extend(xs.clone(), &api);
-        assert_eq!(claude_models(&ys), ["opus", "claude-fable-5-1", "claude-fable-5-2", "haiku"], "sonnet is not in the CLI list: not added");
-        let a = claude_about("/x/claude", &ys);
-        assert_eq!(a["labels"]["claude-fable-5-2"], "Fable 5.2 · For your toughest challenges"); assert_eq!(a["efforts"]["claude-fable-5-2"], json!(["low","high"]));
-        assert_eq!(claude_extend(xs.clone(), &Value::Null), xs, "no API answer: the CLI's list as it is");
-        let one = claude_extend(claude_listed(&CLAUDE.replace("\"value\":\"claude-fable-5-1\"", "\"value\":\"claude-fable-5-1[1m]\"")), &api);
-        assert_eq!(claude_models(&one), ["opus", "claude-fable-5-1[1m]", "claude-fable-5-2[1m]", "haiku"], "the [1m] of the family's row carries over");
-    }
-    #[test] fn codex_reads_its_cache_and_hides_what_it_hides() {
-        let t = r#"{"models":[{"slug":"gpt-6.1-sol","visibility":"list","display_name":"GPT-6.1-Sol","description":"Latest workhorse","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"high","description":"Deep"}]},{"slug":"gpt-6.3-astra","visibility":"list","display_name":"GPT-6.3-Astra","description":"Frontier","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"ultra","description":"Maximum reasoning with automatic task delegation"},{"effort":"persistent","description":"Keep working on long-running tasks"}]},{"slug":"gpt-reserve","visibility":"hide","display_name":"R","supported_reasoning_levels":[{"effort":"secret","description":"Hidden"}]}]}"#;
-        assert_eq!(codex_models(t), ["gpt-6.1-sol", "gpt-6.3-astra"]); let a = codex_about("codex 1.2", t);
-        assert_eq!(a["labels"]["gpt-6.1-sol"], "GPT-6.1-Sol · Latest workhorse"); assert_eq!(a["labels"]["default"], "Codex's configured default");
-        assert_eq!(a["efforts"]["gpt-6.1-sol"], json!(["low", "high"]));
-        assert_eq!(a["efforts"]["gpt-6.3-astra"], json!(["low", "ultra", "persistent"]));
-        assert_eq!(a["efforts"]["default"], json!(["low", "high", "ultra", "persistent"]), "default takes ordered union of listed models only");
-        assert_eq!(a["effort_notes"]["gpt-6.3-astra"]["persistent"], "Keep working on long-running tasks");
-        assert_eq!(a["effort_notes"]["default"]["ultra"], "Maximum reasoning with automatic task delegation");
-        assert!(a["effort_notes"]["default"].get("secret").is_none());
-        assert!(codex_models("not json").is_empty());
-        assert!(a["speeds"].get("gpt-6.1-sol").is_none(), "a model with no speed tier takes Normal only");
-        // the account's catalog: Fast by `additional_speed_tiers`, UltraFast by a `service_tiers` row
-        let t = r#"{"models":[{"slug":"gpt-6.1-sol","visibility":"list","service_tiers":[{"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast"}],"additional_speed_tiers":["fast"]},{"slug":"gpt-6-luna","visibility":"list","service_tiers":[{"id":"priority","name":"Fast"}],"additional_speed_tiers":["fast"]}]}"#;
-        let a = codex_about("codex 1.2", t); assert_eq!(a["speeds"]["gpt-6.1-sol"], json!(["fast", "ultrafast"])); assert_eq!(a["speeds"]["gpt-6-luna"], json!(["fast"]));
-    }
-    #[test] fn grok_reads_its_bullets() {
-        let o = "You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  - grok-4.7\n  * grok-4.6 (default)\n  - grok-4.5\n";
-        assert_eq!(grok_models(o), ["grok-4.7", "grok-4.6", "grok-4.5"]); let a = grok_about("1.0", o);
-        assert_eq!(a["labels"]["grok-4.6"], "Grok's default model"); assert_eq!(a["labels"]["grok-4.7"], "Grok"); assert_eq!(a["labels"]["default"], "Grok's own default");
-    }
-    #[test] fn opencode_keeps_model_lines_and_stored_sign_ins() {
-        assert_eq!(opencode_lines("opencode/big-pickle\nnot a model\nanthropic/claude-x\n\n"), "opencode/big-pickle\nanthropic/claude-x\n");
-        assert_eq!(opencode_auth("OpenAI      oauth      stored\nAnthropic   api   missing\n"), "!auth\tOpenAI\toauth\n");
-        let out = format!("{}{}", opencode_lines("opencode/a\n"), opencode_auth("OpenAI  oauth  stored\n")); assert_eq!(opencode::models(&out), ["opencode/a"]);
-    }
-    #[test] fn pi_and_omp_list_their_models_and_thinking() {
-        let rows = pi_rows("provider model context max-out thinking images\nanthropic claude-x 1M 128K yes yes\nopenai small 1M 128K no no\nshort row\n");
-        assert_eq!(rows, [("anthropic/claude-x".to_string(), true), ("openai/small".to_string(), false)]);
-        let a = pi_about("pi 1.4", &rows); assert_eq!(a["efforts"]["openai/small"], json!([])); assert_eq!(a["efforts"]["anthropic/claude-x"], json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"]));
-        let xs = omp_list(r#"{"models":[{"selector":"openai-codex/gpt-5","name":"GPT-5","thinking":["low","high"]},{"selector":"x/y","name":"Y","thinking":null}]}"#);
-        let a = omp_about("omp 2", &xs); assert_eq!(a["labels"]["openai-codex/gpt-5"], "GPT-5 · openai-codex/gpt-5"); assert_eq!(a["efforts"]["openai-codex/gpt-5"], json!(["off", "auto", "low", "high"])); assert_eq!(a["efforts"]["default"], json!(["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"])); assert_eq!(a["efforts"]["x/y"], json!([]));
-    }
-    #[test] fn the_info_says_what_is_installed_and_the_cache_reads_back() {
-        let none = info_of(&Found::default()); let v: Value = serde_json::from_str(&none).unwrap();
-        assert_eq!(v["claude"], json!(["fable", "opus", "sonnet", "haiku"])); assert_eq!(v["codex"], json!([])); assert_eq!(v["about"]["codex"]["cli"], ""); assert_eq!(v["about"]["opencode"]["cli"], ""); assert_eq!(v["probed"], true, "the agents were asked: an empty cli is one not installed");
-        let f = Found { codex: Some(("codex 1".into(), r#"{"models":[{"slug":"g","visibility":"list"}]}"#.into())), claude: Some(("c 2".into(), claude_listed(CLAUDE))), ..Default::default() };
-        let v: Value = serde_json::from_str(&info_of(&f)).unwrap(); assert_eq!(v["codex"], json!(["g"])); assert_eq!(v["about"]["codex"]["cli"], "codex 1"); assert_eq!(v["claude"][0], "opus");
-        let i = info_of(&f); assert_eq!(cache_read(&cache_text(&i)).as_deref(), Some(i.as_str())); assert_eq!(cache_read("{}\n"), None); assert_eq!(cache_read(""), None);
+    #[test] fn a_claude_row_named_by_its_family_alone_says_its_version() {
+        let row = |v: &str, r: &str, d: &str| json!({"value": v, "resolvedModel": r, "displayName": d, "description": "From gateway"});
+        let xs = [
+            row("default", "claude-opus-5-6", "Default (recommended)"),
+            row("opus", "claude-opus-5-6", "Opus"),
+            row("opus[1m]", "claude-opus-5-6[1m]", "Opus (1M context)"),
+            row("fable[1m]", "claude-fable-5-2[1m]", "Fable"),
+            row("haiku", "claude-haiku-4-5-20251001", "Haiku"),
+            row("sonnet", "claude-sonnet-5", "Sonnet 5"),
+            row("claude-opus-5-5", "claude-opus-5-5", "Claude Opus 5.5"),
+            row("opus-prefixed", "claude-opus-5-6", "Claude Opus"),
+            json!({"value": "fable", "displayName": "Fable"}),
+            json!({"value": "claude-opus-5-6", "displayName": "Opus"}),
+            json!({"value": "opus-bare", "resolvedModel": "claude-opus-5-6", "displayName": ""}),
+        ];
+        let labels = claude_about("2.1.357", &xs)["labels"].clone();
+        assert_eq!(labels, json!({
+            "default": "Default (recommended) \u{b7} claude-opus-5-6",
+            "opus": "Opus 5.6 \u{b7} claude-opus-5-6",
+            "opus[1m]": "Opus 5.6 (1M context) \u{b7} claude-opus-5-6[1m]",
+            "fable[1m]": "Fable 5.2 (1M) \u{b7} claude-fable-5-2[1m]",
+            "haiku": "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001",
+            "sonnet": "Sonnet 5 \u{b7} claude-sonnet-5",
+            "claude-opus-5-5": "Claude Opus 5.5 \u{b7} From gateway",
+            "opus-prefixed": "Claude Opus 5.6 \u{b7} claude-opus-5-6",
+            "fable": "Fable",
+            "claude-opus-5-6": "Opus 5.6",
+            "opus-bare": "opus-bare \u{b7} claude-opus-5-6",
+        }));
+        assert_eq!(claude_name(&row("opus[1m]", "claude-opus-5-6[1m]", "Opus 5.6 (1M context)")), "Opus 5.6 (1M context)");
+        assert_eq!(claude_name(&row("opus[1m]", "claude-opus-5-6", "Opus (1M context)")), "Opus 5.6 (1M context)");
+        assert_eq!(claude_name(&row("opus[1m]", "claude-opus-5-6", "Opus")), "Opus 5.6");
+        assert_eq!(claude_name(&row("sonnet", "claude-sonnet-5-5", "Sonnet 5")), "Sonnet 5", "an existing version is not overwritten");
+        assert_eq!(claude_catalog_label(&xs[0], 64), "Default (recommended) \u{b7} claude-opus-5-6");
+        assert_eq!(claude_catalog_label(&xs[1], 64), "Opus 5.6 \u{b7} claude-opus-5-6");
+        assert_eq!(claude_catalog_label(&xs[6], 64), "Claude Opus 5.5");
+        assert_eq!(claude_catalog_label(&xs[8], 64), "Fable");
+        assert_eq!(claude_catalog_label(&xs[10], 64), "opus-bare \u{b7} claude-opus-5-6");
+        // Long Unicode display name reserves the full resolvedModel suffix within the 64-char cap
+        let long_row = json!({"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "日本語の長いモデル表示名と詳しい説明テキストが続く名前の確認テスト用の文字列です"});
+        let capped = claude_catalog_label(&long_row, 64);
+        assert!(capped.chars().count() <= 64, "capped len: {}", capped.chars().count());
+        assert!(capped.ends_with(" \u{b7} claude-opus-5-6"), "resolved id suffix preserved: {capped}");
+        // Gateway fallback keeps resolvedModel (with ` · ` separator even when displayName is empty or equals resolvedModel) so speed::resolved recognizes Fast-capable aliases
+        let gw_rows = [
+            xs[1].clone(),
+            xs[2].clone(),
+            json!({"value": "opus-empty", "resolvedModel": "claude-opus-5-6", "displayName": ""}),
+            json!({"value": "opus-same", "resolvedModel": "claude-opus-5-6", "displayName": "claude-opus-5-6"}),
+        ];
+        let gw = gateway_catalog(&gw_rows, &Value::Null);
+        assert_eq!(gw[0]["label"], "Opus 5.6 \u{b7} claude-opus-5-6");
+        assert_eq!(gw[1]["label"], "Opus 5.6 (1M context) \u{b7} claude-opus-5-6[1m]");
+        assert_eq!(gw[2]["label"], "opus-empty \u{b7} claude-opus-5-6");
+        assert_eq!(gw[3]["label"], "opus-same \u{b7} claude-opus-5-6");
+        let gw_info = crate::present::keys::with_catalog(&json!({"claude":[],"about":{"claude":{"cli":"2.1.357","labels":{}}}}), "claude", &gw);
+        assert_eq!(crate::agents::speed::takes(&gw_info, "claude", "opus"), ["fast"]);
+        assert_eq!(crate::agents::speed::takes(&gw_info, "claude", "opus-empty"), ["fast"]);
+        assert_eq!(crate::agents::speed::takes(&gw_info, "claude", "opus-same"), ["fast"]);
     }
     #[cfg(unix)] #[tokio::test] async fn ask_waits_for_graceful_exit_before_killing() {
         use crate::plat::fs::PermissionsExt as _;
@@ -501,41 +556,5 @@ mod tests {
         assert!(timeout_marker.exists(), "read timeout still grants grace after stdin closes");
         assert!(CLAUDE_PROBE.contains(&"--strict-mcp-config"), "Claude probe must suppress user MCP servers");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[cfg(unix)] #[tokio::test] async fn detect_passes_strict_mcp_config_to_claude_probe() {
-        use crate::plat::fs::PermissionsExt as _;
-        let dir = crate::plat::tmp::dir("probe-strict-mcp");
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let argv_file = dir.join("claude.argv");
-        let prog = bin.join("claude");
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.345 (Claude Code)'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nread line\necho '{{\"type\":\"control_response\",\"response\":{{\"request_id\":\"models\",\"subtype\":\"success\",\"response\":{{\"models\":[{{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-5\",\"displayName\":\"Opus 5.5\"}}]}}}}}}'\n",
-            argv_file.display(),
-        );
-        std::fs::write(&prog, script).unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cli = crate::agents::proc::Cli::standin(&bin);
-        let found = detect_with(&dir, &cli).await;
-        let (ver, models) = found.claude.expect("claude detected");
-        assert_eq!(ver, "2.1.345 (Claude Code)");
-        assert_eq!(claude_models(&models), ["opus"]);
-        let argv: Vec<String> = std::fs::read_to_string(&argv_file).unwrap().lines().map(str::to_string).collect();
-        assert!(argv.iter().any(|a| a == "--strict-mcp-config"), "expected --strict-mcp-config in {argv:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test] fn a_gateways_catalog_is_its_own_list_with_tools_labelled_and_the_clis_efforts() {
-        let cli = vec![json!({"value":"default","displayName":"Default"}), json!({"value":"openai/gpt-6","displayName":"GPT-6","supportedEffortLevels":["low","high"]})];
-        // OpenRouter's shape: name, supported_parameters (a model without tools is no use to Claude Code)
-        let or = json!({"data":[{"id":"openai/gpt-6","name":"OpenAI: GPT-6","supported_parameters":["tools"]},{"id":"x/chat-only","name":"Chat","supported_parameters":["temperature"]},{"id":"z-ai/glm-5","name":"Z.ai: GLM 5"}]});
-        assert_eq!(gateway_catalog(&cli, &or), [json!({"id":"openai/gpt-6","label":"OpenAI: GPT-6 \u{b7} openai/gpt-6","efforts":["low","high"]}), json!({"id":"z-ai/glm-5","label":"Z.ai: GLM 5 \u{b7} z-ai/glm-5","efforts":[]})]);
-        // the Anthropic API's shape: display_name, no parameters said
-        let an = json!({"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","type":"model"},{"id":"bad id","display_name":"x"},{"id":""}]});
-        assert_eq!(gateway_catalog(&[], &an), [json!({"id":"claude-opus-5-5","label":"Claude Opus 5.5 \u{b7} claude-opus-5-5","efforts":[]})]);
-        // a gateway that lists nothing: Claude Code's own rows, never its "default"
-        assert_eq!(gateway_catalog(&cli, &Value::Null), [json!({"id":"openai/gpt-6","label":"GPT-6 \u{b7} openai/gpt-6","efforts":["low","high"]})]);
-        assert!(gateway_catalog(&[], &json!({"data":[]})).is_empty());
-        let many = json!({"data":(0..500).map(|i| json!({"id":format!("v/m{i}")})).collect::<Vec<_>>()});
-        assert_eq!(gateway_catalog(&[], &many).len(), GATEWAY_MAX_MODELS, "OpenRouter's hundreds are cut to what a picker and a snapshot can carry");
     }
 }

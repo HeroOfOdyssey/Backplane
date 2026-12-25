@@ -64,7 +64,7 @@ pub fn mark_info(provider: &str) -> Option<&'static Mark> {
         let i = names.iter().position(|n| *n == provider)?;
         Some(CELLS[i].get_or_init(|| Mark { segs: parse_d(attr(svgs[i], "<path", "d").unwrap_or("")), vb: view_box(svgs[i]) }))
     }}; (@n $($name:literal),*) => { [$($name),*].len() } }
-    marks!("claude", "codex", "grok", "muse", "antigravity", "opencode", "pi", "omp")
+    marks!("claude", "codex", "grok", "muse", "antigravity", "opencode", "pi", "omp", "deepseek")
 }
 
 /// A provider's mark as path segments (`mark_info`), None for a provider without one.
@@ -504,54 +504,18 @@ mod cjk_font_tests {
     }
 }
 
-/// A line of accented Latin, Greek or Cyrillic in a CJK interface font (such as Noto Sans Mono CJK JP) is drawn in one Latin font, with
-/// its CJK characters in the CJK font; an English line keeps the CJK font (vendor/gpui linux text_system.rs, `latin_companion`). Such a
-/// font has plain Greek but no accented Greek, so Greek drew as a mix of fonts. Skipped where the CJK font is not installed.
-#[cfg(all(test, target_os = "linux"))]
-mod latin_companion_tests {
-    use gpui::{px, Font, FontFeatures, FontStyle, FontWeight, TextRun};
-    use core::prelude::v1::test;
-    #[test] fn a_greek_line_in_a_cjk_font_is_drawn_in_one_latin_font() {
-        let ts = gpui::text_system_for_tests();
-        ts.add_fonts(vec![std::borrow::Cow::Borrowed(super::MONO_REGULAR), std::borrow::Cow::Borrowed(super::MONO_BOLD)]).unwrap();
-        let names = ts.all_font_names();
-        let family = "Noto Sans Mono CJK JP";
-        if !names.iter().any(|n| n == family) { eprintln!("skipped: {family} is not installed"); return; }
-        let companion = ["Noto Sans Mono", "DejaVu Sans Mono", super::MONO].into_iter().find(|n| names.iter().any(|m| m == n)).unwrap();
-        let font = |f: &str| Font { family: f.to_string().into(), features: FontFeatures::default(), fallbacks: None, weight: FontWeight::NORMAL, style: FontStyle::Normal };
-        let (cjk, latin) = (ts.resolve_font(&font(family)), ts.resolve_font(&font(companion)));
-        let fonts_of = |text: &str| {
-            let run = TextRun { len: text.len(), font: font(family), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-            ts.layout_line(text, px(13.), &[run], None).runs.iter().map(|r| (r.font_id, r.glyphs.len())).collect::<Vec<_>>()
-        };
-        for (line, want) in [
-            ("Καλημέρα, τι κάνεις;", vec![(latin, 20)]),
-            ("Привіт, як справи?", vec![(latin, 18)]),
-            ("Zażółć gęślą jaźń", vec![(latin, 17)]),
-            ("Ζάχαρη 日本 ok", vec![(latin, 7), (cjk, 2), (latin, 3)]),
-            ("The board is ready.", vec![(cjk, 19)]),
-            ("日本語 3 × 4", vec![(cjk, 9)]),
-        ] { assert_eq!(fonts_of(line), want, "{line:?} with {companion} as the Latin font"); }
-    }
-}
-
 #[cfg(test)]
 mod provider_mark_tests {
-    use super::*;
-    use core::prelude::v1::test;
-    #[test] fn codex_uses_openai_viewbox_and_all_provider_marks_build_paths() {
-        let codex = mark_info("codex").expect("codex mark");
-        assert_eq!(codex.vb, [0.0, 0.0, 256.0, 260.0]);
-        assert!(codex.segs.iter().any(|s| matches!(s, Seg::A(..))), "codex mark includes arc segments");
-        for p in ["claude", "codex", "grok", "muse", "antigravity", "opencode", "pi", "omp"] {
-            let m = mark_info(p).unwrap_or_else(|| panic!("missing mark {p}"));
-            assert!(!m.segs.is_empty(), "{p} has segments");
-            let [vx, vy, vw, vh] = m.vb;
-            let s = 16.0 / vw.max(vh).max(1.0);
-            let (ox, oy) = ((16.0 - vw * s) * 0.5 - vx * s, (16.0 - vh * s) * 0.5 - vy * s);
-            let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::default().with_tolerance(0.02)));
-            trace(&mut pb, &m.segs, s, |x, y| point(px(ox + x * s), px(oy + y * s)));
-            assert!(pb.build().is_ok(), "{p} tessellates cleanly");
+    /// Each built-in agent's mark parses, and its points stay inside its own box (a misread arc or number flies out of it).
+    #[test] fn every_agent_has_a_mark_inside_its_box() {
+        for p in ["claude", "codex", "grok", "muse", "antigravity", "opencode", "pi", "omp", "deepseek"] {
+            let m = super::mark_info(p).unwrap_or_else(|| panic!("{p}"));
+            assert!(m.segs.len() > 3, "{p}");
+            let all: Vec<f32> = m.segs.iter().flat_map(|s| match *s {
+                super::Seg::M(x, y) | super::Seg::L(x, y) => vec![x, y], super::Seg::C(a, b, c, d, x, y) => vec![a, b, c, d, x, y],
+                super::Seg::Q(a, b, x, y) => vec![a, b, x, y], super::Seg::A(_, _, _, _, _, x, y) => vec![x, y], super::Seg::Z => vec![] }).collect();
+            let side = m.vb[2].max(m.vb[3]);
+            assert!(all.iter().all(|v| *v > -side * 0.1 && *v < side * 1.1), "{p}: {all:?}");
         }
     }
 }

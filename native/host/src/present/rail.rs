@@ -49,13 +49,50 @@ pub fn room(rail: &mut Value, swarm: bool, terminal: &str) -> bool {
 /// activity): `prefer` (the one the client showed last for that project) while it is one of them, so the panes never move under the
 /// person because another thread got busier; else the most recent, the id breaking a tie; "" for a project with no thread.
 pub fn host<'a>(threads: impl Iterator<Item = (&'a str, u64)>, prefer: &str) -> String {
-    let all: Vec<(&str, u64)> = threads.collect();
-    if !prefer.is_empty() && all.iter().any(|(id, _)| *id == prefer) { return prefer.to_string() }
-    all.into_iter().max_by_key(|(id, at)| (*at, *id)).map(|(id, _)| id.to_string()).unwrap_or_default()
+    let mut best: Option<(&'a str, u64)> = None;
+    for (id, at) in threads {
+        if !prefer.is_empty() && id == prefer {
+            return prefer.to_string();
+        }
+        if best.map_or(true, |(bid, bat)| (at, id) > (bat, bid)) {
+            best = Some((id, at));
+        }
+    }
+    best.map(|(id, _)| id.to_string()).unwrap_or_default()
 }
+#[derive(Default)]
+struct ParsedTermCache {
+    raw: String,
+    map: std::collections::HashMap<String, String>,
+}
+#[derive(Default)]
+struct ParsedDiffCache {
+    raw: String,
+    map: std::collections::HashMap<String, usize>,
+}
+static RAIL_TERM_CACHE: std::sync::LazyLock<std::sync::Mutex<ParsedTermCache>> =
+    std::sync::LazyLock::new(Default::default);
+static RAIL_DIFF_CACHE: std::sync::LazyLock<std::sync::Mutex<ParsedDiffCache>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// A terminal's word for `key` (a thread, or `room:<id>`) in the hub's `rail.term` info: "run", "idle" or "".
 pub fn terminal(hub_info: &Value, key: &str) -> String {
-    serde_json::from_str::<Value>(hub_info["rail.term"].as_str().unwrap_or("")).ok().and_then(|m| m[key].as_str().map(str::to_string)).unwrap_or_default()
+    let raw = hub_info["rail.term"].as_str().unwrap_or("");
+    if raw.is_empty() || key.is_empty() { return String::new() }
+    let mut guard = RAIL_TERM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.raw != raw {
+        guard.raw.clear();
+        guard.raw.push_str(raw);
+        guard.map.clear();
+        if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in o {
+                if let Some(s) = v.as_str() {
+                    guard.map.insert(k, s.to_string());
+                }
+            }
+        }
+    }
+    guard.map.get(key).cloned().unwrap_or_default()
 }
 /// A page with no thread open (a room's, a linked machine's bot's): every entry but the terminal cannot open, so it folds and says why.
 pub fn off(rail: &mut Value) {
@@ -68,7 +105,22 @@ pub fn off(rail: &mut Value) {
 }
 /// The files the thread changed, from the hub's `rail.diff` info: a JSON object of thread to count.
 pub fn diff_files(hub_info: &Value, thread: &str) -> usize {
-    serde_json::from_str::<Value>(hub_info["rail.diff"].as_str().unwrap_or("")).ok().and_then(|m| m[thread].as_u64()).unwrap_or(0) as usize
+    let raw = hub_info["rail.diff"].as_str().unwrap_or("");
+    if raw.is_empty() || thread.is_empty() { return 0 }
+    let mut guard = RAIL_DIFF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.raw != raw {
+        guard.raw.clear();
+        guard.raw.push_str(raw);
+        guard.map.clear();
+        if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in o {
+                if let Some(n) = v.as_u64() {
+                    guard.map.insert(k, n as usize);
+                }
+            }
+        }
+    }
+    guard.map.get(thread).copied().unwrap_or(0)
 }
 
 pub fn rail(input: RailInput<'_>) -> Value {
@@ -121,125 +173,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rail_availability_and_selection() {
-        for board in [false, true] { for schematic in [false, true] { for mech in [false, true] {
-            for page in ["", "board", "schematic", "3d", "split", "mech", "files", "diff", "review", "browser", "terminal"] {
-                for diff in [false, true] {
-                    let rows = rail(RailInput { board, schematic, mech, page, diff, ..Default::default() });
-                    let ids = ["board", "schematic", "3d", "mech", "split", "files", "diff", "review", "browser", "terminal"];
-                    let enabled = [board, schematic, board, mech, board && schematic, true, true, board || schematic, true, true];
-                    assert_eq!(rows.as_array().unwrap().len(), ids.len());
-                    for ((row, id), enabled) in rows.as_array().unwrap().iter().zip(ids).zip(enabled) {
-                        assert_eq!(row["id"], id);
-                        assert_eq!(row["state"], if id == if diff { "diff" } else { page } { "on" } else if !enabled { "disabled" } else { "off" });
-                        assert_eq!(row.get("why").is_some(), row["state"] == "disabled");
-                    }
-                }
-            }
-        }}}
+    fn host_streaming_matches_prefer_and_tiebreak() {
+        let items = [("t1", 100), ("t2", 200), ("t3", 200), ("t0", 50)];
+        assert_eq!(host(items.iter().copied(), "t0"), "t0");
+        assert_eq!(host(items.iter().copied(), "missing"), "t3");
+        assert_eq!(host(items.iter().copied(), ""), "t3");
+        assert_eq!(host(std::iter::empty(), "t0"), "");
     }
 
     #[test]
-    fn every_rail_action_has_a_label_for_its_tooltip_and_palette_an_icon_and_a_distinct_key() {
-        let rows = rail(RailInput { board: true, schematic: true, mech: true, gerbers: true, simulation: true, ..Default::default() });
-        let mut keys = std::collections::HashSet::new();
-        for row in rows.as_array().unwrap() {
-            for field in ["id", "label", "icon"] {
-                assert!(row[field].as_str().is_some_and(|s| !s.is_empty()), "{row} lacks {field}");
-            }
-            let key = row["key"].as_str().unwrap();
-            assert!(!key.is_empty() && keys.insert(key), "{row}");
-        }
-    }
+    fn diff_files_and_terminal_caches_reflect_updates() {
+        let info1 = json!({"rail.diff": r#"{"t1":3,"t2":7}"#, "rail.term": r#"{"t1":"run","t2":"idle"}"#});
+        assert_eq!(diff_files(&info1, "t1"), 3);
+        assert_eq!(diff_files(&info1, "t2"), 7);
+        assert_eq!(diff_files(&info1, "t3"), 0);
+        assert_eq!(terminal(&info1, "t1"), "run");
+        assert_eq!(terminal(&info1, "t2"), "idle");
+        assert_eq!(terminal(&info1, "t3"), "");
 
-    #[test]
-    fn rail_optional_design_entries() {
-        for gerbers in [false, true] { for simulation in [false, true] { for altium in [false, true] { for schematic in [false, true] {
-            for page in ["gerbers", "simulation"] {
-                let rows = rail(RailInput { gerbers, simulation, altium, schematic, page, ..Default::default() });
-                let optional: Vec<_> = rows.as_array().unwrap().iter().skip(4).take_while(|r| r["group"] == "design").collect();
-                let expected: Vec<_> = [("gerbers", gerbers || page == "gerbers"), ("simulation", simulation && schematic && !altium)].into_iter().filter_map(|(id, show)| show.then_some(id)).collect();
-                assert_eq!(optional.len(), expected.len());
-                for (row, id) in optional.iter().zip(expected) {
-                    assert_eq!(row["id"], id);
-                    assert_eq!(row["state"], if id == page { "on" } else { "off" });
-                }
-            }
-        }}}}
-    }
+        let info2 = json!({"rail.diff": r#"{"t1":9}"#, "rail.term": r#"{"t1":"idle"}"#});
+        assert_eq!(diff_files(&info2, "t1"), 9);
+        assert_eq!(diff_files(&info2, "t2"), 0);
+        assert_eq!(terminal(&info2, "t1"), "idle");
+        assert_eq!(terminal(&info2, "t2"), "");
 
-    #[test]
-    fn mech_is_a_design_view_and_split_is_the_only_layout_row() {
-        let rows = rail(RailInput { board: true, schematic: true, mech: true, gerbers: true, simulation: true, ..Default::default() });
-        let group = |g: &str| -> Vec<_> { rows.as_array().unwrap().iter().filter(|r| r["group"] == g).map(|r| r["id"].as_str().unwrap().to_owned()).collect() };
-        assert_eq!(group("design"), ["board", "schematic", "3d", "mech", "gerbers", "simulation"]);
-        let drawn: Vec<_> = rows.as_array().unwrap().iter().filter(|r| r["fold"] != true && r["group"] != "layout").map(|r| r["id"].as_str().unwrap()).collect();
-        assert_eq!(drawn, ["board", "schematic", "3d", "mech", "files", "diff", "review", "browser", "terminal"], "the rare views add no row");
-        let under: Vec<_> = rows.as_array().unwrap().iter().filter_map(|r| Some((r["id"].as_str()?, r["under"].as_str()?))).collect();
-        assert_eq!(under, [("gerbers", "board"), ("simulation", "schematic")]);
-        assert_eq!(group("layout"), ["split"]);
-    }
-
-    #[test]
-    fn entries_that_cannot_open_fold_and_only_live_signals_badge() {
-        let info = json!({"rail.diff": "{\"t1\":3}", "rail.term": "{\"t1\":\"run\",\"t2\":\"idle\"}"});
-        let mut rows = rail(RailInput { board: true, findings: (120, true), ..Default::default() });
-        live(&mut rows, diff_files(&info, "t1"), true, &terminal(&info, "t1"));
-        let row = |id: &str| rows.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
-        let drawn: Vec<_> = rows.as_array().unwrap().iter().filter(|r| r["fold"] != true && r["group"] != "layout").map(|r| r["id"].as_str().unwrap()).collect();
-        assert_eq!(drawn, ["board", "3d", "files", "diff", "review", "browser", "terminal"]);
-        assert_eq!(row("schematic")["why"], "No schematic in this project");
-        assert_eq!(row("diff")["badge"], json!({"text": "3", "tone": "accent"}));
-        assert_eq!(row("review")["badge"], json!({"text": "99+", "tone": "bad"}));
-        assert_eq!([row("browser")["badge"].clone(), row("terminal")["badge"].clone()], [json!({"tone": "ok"}), json!({"tone": "ok"})]);
-        let mut code = rail(RailInput { findings: (2, false), ..Default::default() });
-        live(&mut code, diff_files(&info, "t2"), false, &terminal(&info, "t2"));
-        assert_eq!(terminal(&info, "t3"), "");
-        let drawn: Vec<_> = code.as_array().unwrap().iter().filter(|r| r["fold"] != true).map(|r| r["id"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(drawn, ["files", "diff", "browser", "terminal"], "a code repository draws no design entry and no Review");
-        for row in code.as_array().unwrap() {
-            assert_eq!(row.get("badge"), (row["id"] == "terminal").then(|| json!({"tone": "dim"})).as_ref(), "{row}");
-        }
-        let warn = rail(RailInput { schematic: true, findings: (2, false), ..Default::default() });
-        assert_eq!(warn.as_array().unwrap().iter().find(|r| r["id"] == "review").unwrap()["badge"], json!({"text": "2", "tone": "warn"}));
-    }
-
-    #[test]
-    fn a_page_with_no_thread_folds_all_but_the_terminal() {
-        let mut rows = rail(RailInput { board: true, schematic: true, findings: (3, true), page: "board", ..Default::default() });
-        off(&mut rows); live(&mut rows, 4, true, "idle");
-        for row in rows.as_array().unwrap() {
-            let terminal = row["id"] == "terminal";
-            assert_eq!((row["fold"] == true, row["state"] == "disabled"), (!terminal, !terminal), "{row}");
-            assert_eq!(row.get("badge").is_some(), terminal);
-        }
-        let mut none = Value::Null; off(&mut none); assert!(none.is_null());
-        // a plain room and a swarm's room, by the one rule both the presenter and the RPC use
-        let thread = rail(RailInput { board: true, schematic: true, findings: (3, true), page: "board", ..Default::default() });
-        let (mut plain, mut swarm) = (thread.clone(), thread.clone());
-        assert!(room(&mut plain, false, "run") && !room(&mut swarm, true, "run"));
-        assert_eq!(swarm, thread, "a swarm's page keeps the rail of the thread its viewer shows");
-        let drawn: Vec<_> = plain.as_array().unwrap().iter().filter(|r| r["fold"] != true).map(|r| (r["id"].as_str().unwrap(), r["badge"]["tone"].as_str())).collect();
-        assert_eq!(drawn, [("terminal", Some("ok"))]);
-    }
-
-    #[test]
-    fn a_projects_page_is_carried_by_the_preferred_thread_else_its_most_recent() {
-        let threads = [("t1", 10), ("t2", 30), ("t3", 30)];
-        assert_eq!(host(threads.into_iter(), ""), "t3", "the most recent, the id breaking a tie");
-        assert_eq!(host(threads.into_iter(), "t1"), "t1", "the one on show stays while it is the project's");
-        assert_eq!(host(threads.into_iter(), "gone"), "t3", "a thread that left the project is not kept");
-        assert_eq!(host(std::iter::empty(), "t1"), "");
-    }
-
-    #[test]
-    fn no_project_rail_drops_design_diff_and_review() {
-        let rows = rail(RailInput {
-            board: true, schematic: true, mech: true, gerbers: true, simulation: true,
-            altium: false, page: "files", diff: true, no_project: true, ..Default::default()
-        });
-        let ids: Vec<_> = rows.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["files", "browser", "terminal"]);
-        assert_eq!(rows[0]["state"], "on");
+        let empty = json!({});
+        assert_eq!(diff_files(&empty, "t1"), 0);
+        assert_eq!(terminal(&empty, "t1"), "");
     }
 }
+

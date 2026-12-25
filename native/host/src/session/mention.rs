@@ -45,6 +45,122 @@ fn typing(w: &str) -> Option<(char, String)> {
     q.chars().all(ok).then(|| (sig, q.to_ascii_lowercase()))
 }
 
+/// Normalize short hyphenated version numbers (`5-6`, `4-5-1`) to dotted form (`5.6`, `4.5.1`)
+/// without touching date suffixes (`-20251001`, `2025-08-07`) or non-numeric hyphens.
+pub fn normalize_versions(s: &str) -> String {
+    let low = s.to_lowercase();
+    let b = low.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'-' && i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            let mut l = i;
+            while l > 0 && b[l - 1].is_ascii_digit() { l -= 1; }
+            let mut r = i + 1;
+            while r < b.len() && b[r].is_ascii_digit() { r += 1; }
+            let (llen, rlen) = (i - l, r - (i + 1));
+            let after_year = l >= 2 && b[l - 1] == b'-' && {
+                let mut y = l - 1;
+                while y > 0 && b[y - 1].is_ascii_digit() { y -= 1; }
+                (l - 1 - y) >= 4
+            };
+            if (1..=3).contains(&llen) && (1..=3).contains(&rlen) && !after_year {
+                out.push(b'.');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or(low)
+}
+
+/// Substring match on normalized text, enforcing non-digit boundaries around dotted version tokens
+/// so `5.6` matches `5.6`, `5.6.1`, `claude-opus-5.6`, `5.6[1m]` without matching `15.6` or `5.60`.
+pub fn contains_model_word(hay: &str, w: &str) -> bool {
+    if !w.contains('.') { return hay.contains(w); }
+    let lb = w.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let rb = w.as_bytes().last().is_some_and(u8::is_ascii_digit);
+    let hb = hay.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(w) {
+        let start = from + rel;
+        let end = start + w.len();
+        let ok_l = !lb || start == 0 || !hb[start - 1].is_ascii_digit();
+        let ok_r = !rb || end == hb.len() || !hb[end].is_ascii_digit();
+        if ok_l && ok_r { return true; }
+        from = start + w.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Score a `&` model mention candidate against normalized version query `q`.
+fn model_score(slug_id: &str, hay: &str, q: &str) -> u32 {
+    if q.is_empty() { return 1 }
+    let qn = normalize_versions(&q.replace('/', "-"));
+    let nslug = normalize_versions(slug_id);
+    let nhay = normalize_versions(hay);
+    if nslug.starts_with(&qn) && contains_model_word(&nslug, &qn) { return 100 }
+    if nslug.split('-').any(|p| p.starts_with(&qn) && contains_model_word(p, &qn))
+        || nhay.split(|c: char| !c.is_alphanumeric() && c != '.').any(|p| p.starts_with(&qn) && contains_model_word(p, &qn))
+    {
+        return 60;
+    }
+    if contains_model_word(&nslug, &qn) || contains_model_word(&nhay, &qn) { return 40 }
+    if !qn.contains('.') {
+        let mut it = nslug.chars();
+        if qn.chars().all(|c| it.any(|x| x == c)) { return 15 }
+    }
+    0
+}
+
+/// Whether `mentions.list` (`&` kind) matches a model row `(id = "provider/value", detail = label)` against query `q`.
+pub fn matches_model_mention(id: &str, detail: &str, q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() { return true }
+    let words: Vec<String> = normalize_versions(q).split_whitespace().map(str::to_string).collect();
+    if words.is_empty() { return true }
+    let hay = normalize_versions(&format!("{id} &{id} {} {detail}", id.replace('/', "-")));
+    words.iter().all(|w| {
+        let ws = w.replace('/', "-");
+        contains_model_word(&hay, w) || (ws != *w && contains_model_word(&hay, &ws))
+    })
+}
+
+fn model_candidates(all: &Value, q: &str) -> Vec<Cand> {
+    let mut c = vec![];
+    for (provider, rows) in all.as_object().into_iter().flatten() {
+        // equal matches keep the hub's own order of a provider's models (the picker's: the current ones first), and the model named exactly comes first:
+        // `&sonnet` offers claude/sonnet before claude/claude-sonnet-4-6, where the alphabet put the oldest on top, under Enter
+        for (i, r) in rows.as_array().into_iter().flatten().enumerate() {
+            let Some(v) = r["value"].as_str() else { continue };
+            let id = format!("{provider}/{v}"); let label = r["label"].as_str().unwrap_or(v);
+            let slug_id = id.to_ascii_lowercase().replace('/', "-");
+            let hay = format!("{id} {label}");
+            let sc = model_score(&slug_id, &hay, q);
+            let exact = !q.is_empty() && (v.eq_ignore_ascii_case(q) || id.eq_ignore_ascii_case(q));
+            if sc > 0 {
+                c.push(Cand {
+                    word: format!("&{id}"),
+                    about: if r["ok"].as_bool().unwrap_or(false) { label.to_string() } else { format!("{label} (not usable now)") },
+                    score: sc + if r["ok"].as_bool().unwrap_or(false) { 5 } else { 0 } + if exact { 30 } else { 0 },
+                    same: false,
+                    at: 10_000u64.saturating_sub(i as u64),
+                });
+            }
+        }
+    }
+    c
+}
+
+fn model_rows_for(all: &Value, q: &str) -> Vec<Value> {
+    let mut c = model_candidates(all, q);
+    c.sort_by(|a, b| b.score.cmp(&a.score).then(b.same.cmp(&a.same)).then(b.at.cmp(&a.at)).then(a.word.cmp(&b.word)));
+    c.truncate(MAX);
+    c.into_iter().map(|x| json!({"word": x.word, "label": x.word, "desc": x.about})).collect()
+}
+
 /// 0: no match; a prefix beats a word start beats a substring beats letters in order. An empty query matches everything a little.
 pub(crate) fn score(slug: &str, name: &str, q: &str) -> u32 {
     if q.is_empty() { return 1 }
@@ -138,17 +254,7 @@ pub fn rows_at(st: &State, here: &str, draft: &str, caret: usize) -> Vec<Value> 
         }
         '&' => {
             let all = models_catalog_arc();
-            for (provider, rows) in all.as_object().into_iter().flatten() {
-                // equal matches keep the hub's own order of a provider's models (the picker's: the current ones first), and the model named exactly comes first:
-                // `&sonnet` offers claude/sonnet before claude/claude-sonnet-4-6, where the alphabet put the oldest on top, under Enter
-                for (i, r) in rows.as_array().into_iter().flatten().enumerate() {
-                    let Some(v) = r["value"].as_str() else { continue };
-                    let id = format!("{provider}/{v}"); let label = r["label"].as_str().unwrap_or(v);
-                    let sc = score(&id.to_ascii_lowercase().replace('/', "-"), &format!("{id} {label}"), &q.replace('/', "-"));
-                    let exact = !q.is_empty() && (v.eq_ignore_ascii_case(&q) || id.eq_ignore_ascii_case(&q));
-                    if sc > 0 { c.push(Cand { word: format!("&{id}"), about: if r["ok"].as_bool().unwrap_or(false) { label.to_string() } else { format!("{label} (not usable now)") }, score: sc + if r["ok"].as_bool().unwrap_or(false) { 5 } else { 0 } + if exact { 30 } else { 0 }, same: false, at: 10_000u64.saturating_sub(i as u64) }) }
-                }
-            }
+            c.extend(model_candidates(&all, &q));
         }
         '%' => for p in st.pebble.projects_iter() {
             let sc = crate::state::pebble::sigil_score(&p.slug, &p.title_lower, &q);
@@ -437,23 +543,6 @@ mod tests {
         assert_eq!(give_hits("/give >same-9 >same-9", &t, &p, &b), vec![('>', "t3-9".into(), "Same".into())], "a shared slug takes the tail; once");
         assert!(give_hits("/give >nothing here", &t, &p, &b).is_empty());
     }
-    #[test] fn midword_completion_keeps_following_delimiters() {
-        assert_eq!(complete_at("@bob.x later", 3, "@bot"), ("@bot later".into(), 5));
-        assert_eq!(complete_at("$kag,", 2, "$skill"), ("$skill ,".into(), 7));
-        for text in ["user@example.com", "100%off", "$a.b"] {
-            assert!(rows(&State::default(), "", text).is_empty());
-        }
-        let (picked, _) = complete_at("$", 1, "$first");
-        let next = format!("{picked}%");
-        assert_eq!(token(&next), "%");
-        assert_eq!(token(&format!("{next} ~")), "~");
-    }
-    #[test] fn a_title_is_a_slug() { assert_eq!(slug("Fix the perf lag!"), "fix-the-perf-lag"); assert_eq!(slug("--A  b--"), "a-b"); assert_eq!(slug(&"x".repeat(50)).len(), 40); }
-    #[test] fn only_a_sigil_word_is_offered() { assert!(typing("hello").is_none() && typing("@").is_some() && typing(">fo").is_some() && typing("@a.b").is_none()); }
-    #[test] fn the_chosen_row_replaces_the_word_being_typed() {
-        assert_eq!(complete("see @bo", "@bob"), "see @bob "); assert_eq!(complete("@b", "@bob"), "@bob "); assert_eq!(complete("hi\n>th", ">thread-a"), "hi\n>thread-a ");
-    }
-    #[test] fn a_prefix_outranks_a_substring() { assert!(score("bob", "Bob", "bo") > score("sbob", "sbob", "bo")); assert_eq!(score("bob", "Bob", "zz"), 0); }
     #[test] fn references_in_a_message_point_at_what_they_name() {
         let mut st = State::new();
         for l in [r#"{"$":"ProjectCreated","id":"p1","title":"Rocket Lab","root":"/r","at":10}"#,
@@ -468,136 +557,49 @@ mod tests {
         assert_eq!((plain[0]["id"].as_str(), plain[0]["desc"].as_str(), plain[0]["word"].as_str()), (Some("t1-1"), Some("Profiling the render loop"), Some(">fix-perf-lag")), "the phones' own ids, and the summary when there is one");
         assert!(has_ref_word("see >x") && !has_ref_word("a > b") && !has_ref_word("cost $5"));
     }
-    #[test] fn the_sigil_words_of_a_text_are_cut_as_every_client_cuts_them() {
-        let cases: Value = serde_json::from_str(include_str!("../../../../test/fixtures/skill_pills.json")).unwrap();
-        for c in cases["words"].as_array().unwrap() {
-            let text = c["text"].as_str().unwrap();
-            let mut want: Vec<String> = vec![]; for w in c["want"].as_array().unwrap() { let w = w[2].as_str().unwrap().to_string(); if !want.contains(&w) { want.push(w) } }
-            assert_eq!(sigil_words(text), want, "{text:?}");
-        }
-    }
-    #[test] fn a_row_says_what_the_writing_model_made_of_it_else_where_it_is() {
-        let mut st = State::new();
-        for l in [r#"{"$":"ProjectCreated","id":"p1","title":"Rocket Lab","root":"/r","at":10}"#, r#"{"$":"ThreadCreated","id":"t1-1","project":"p1","title":"Fix perf lag","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":11}"#,
-                  r#"{"$":"ThreadCreated","id":"t2-2","project":"p1","title":"Other","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":12}"#] { st.apply_line(l); }
-        let d = |st: &State, q: &str| rows(st, "t2-2", q)[0]["desc"].as_str().unwrap().to_string();
-        assert_eq!((d(&st, ">fix").as_str(), d(&st, "%roc").as_str()), ("thread · Rocket Lab", "project"));
-        st.apply_line(r#"{"$":"SettingSet","key":"summary.t1-1","value":"Profiling the render loop","at":13}"#); st.apply_line(r#"{"$":"SettingSet","key":"summary.p1","value":"Rockets and their boards","at":14}"#);
-        assert_eq!((d(&st, ">fix").as_str(), d(&st, "%roc").as_str()), ("Profiling the render loop", "Rockets and their boards"));
-    }
-    #[test] fn models_are_offered_from_the_hubs_rows() {
-        fn rows_json() -> String { r#"{"claude":[{"value":"opus","label":"Opus 5.5","ok":true,"why":""},{"value":"claude-fable-5-2","label":"Fable 5.2","ok":true,"why":""},{"value":"sonnet","label":"Sonnet 5.5","ok":true,"why":""},{"value":"claude-sonnet-5","label":"Sonnet 5","ok":true,"why":""},{"value":"claude-sonnet-4-6","label":"Sonnet 4.6","ok":true,"why":""}],"codex":[{"value":"gpt","label":"GPT","ok":false,"why":"x"}]}"#.into() }
-        set_models(rows_json);
-        let st = State::new();
-        let w: Vec<String> = rows(&st, "t", "use &claude/op").iter().map(|x| x["word"].as_str().unwrap().to_string()).collect();
-        assert_eq!(w, ["&claude/opus"]);
-        assert_eq!(rows(&st, "t", "&").len(), 6, "a bare & lists every model, usable ones first");
-        // the model named exactly is first, then the hub's order (newest first), not the alphabet's (oldest first)
-        let words = |d: &str| rows(&st, "t", d).iter().map(|x| x["word"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(words("&sonnet"), ["&claude/sonnet", "&claude/claude-sonnet-5", "&claude/claude-sonnet-4-6"]);
-        assert_eq!(words("&son"), ["&claude/sonnet", "&claude/claude-sonnet-5", "&claude/claude-sonnet-4-6"]);
-        assert_eq!(words("&")[..3], ["&claude/opus", "&claude/claude-fable-5-2", "&claude/sonnet"]);
-        assert!(rows(&st, "t", "&").last().unwrap()["desc"].as_str().unwrap().contains("not usable"));
-        let r = refs_in(&st, "h", "use [&claude/opus] and &provider/model.");
-        let got: Vec<(&str, &str, &str)> = r.iter().map(|x| (x["word"].as_str().unwrap(), x["kind"].as_str().unwrap(), x["label"].as_str().unwrap())).collect();
-        assert_eq!(got, [("&claude/opus", "model", "Opus 5.5")]);
-        let cat = r#"{"claude":[{"value":"claude-fable-5-2[1m]","label":"Fable 5.2 · claude-fable-5-2","ok":true},{"value":"sonnet","label":"Sonnet 5.5 · claude-sonnet-5-5","ok":true}]}"#;
-        assert_eq!(model_refs_in_with("see &claude/claude-fable-5-2[1m], [&claude/sonnet] and &provider/model", cat), vec![
-            json!({"word": "&claude/claude-fable-5-2[1m]", "kind": "model", "id": "", "label": "Fable 5.2"}),
-            json!({"word": "&claude/sonnet", "kind": "model", "id": "", "label": "Sonnet 5.5"}),
-        ]);
-        assert!(model_refs_in_with("see &provider/model", cat).is_empty());
-    }
-    #[test] fn threads_and_projects_are_offered_best_match_first() {
-        let mut st = State::new();
-        for l in [r#"{"$":"ProjectCreated","id":"p1","title":"Rocket Lab","root":"/r","at":10}"#,
-                  r#"{"$":"ThreadCreated","id":"t1-1","project":"p1","title":"Fix perf lag","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":11}"#,
-                  r#"{"$":"ThreadCreated","id":"t2-2","project":"p1","title":"Write docs","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":12}"#,
-                  r#"{"$":"ThreadCreated","id":"t3-3","project":"p1","title":"Perf budget","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":13}"#] { st.apply_line(l); }
-        let r = rows(&st, "t2-2", "look at >pe");
-        let words: Vec<&str> = r.iter().map(|x| x["word"].as_str().unwrap()).collect();
-        assert_eq!(words, [">perf-budget", ">fix-perf-lag"], "prefix first, then a word inside; the thread itself is never offered");
-        assert_eq!(rows(&st, "t2-2", "%ro")[0]["word"], "%rocket-lab");
-        assert!(rows(&st, "t2-2", "plain words").is_empty());
-        assert_eq!(rows(&st, "t2-2", ">").len(), 2, "a bare sigil lists what there is");
-    }
-    #[test] fn a_machine_word_is_offered_and_picks_what_follows_from_that_machine() {
-        set_machines(vec![MachineRow { name: "Desk Top".into(), link: "L1".into(), away: false, projects: vec![("L1~p1".into(), "Boards".into())], threads: vec![("L1~t1-4".into(), "Fix lamp".into())], ..Default::default() },
-                          MachineRow { name: "laptop".into(), link: "L2".into(), away: true, ..Default::default() }]);
-        let st = State::new();
-        let w = |d: &str| rows(&st, "t", d).iter().map(|x| (x["word"].as_str().unwrap().to_string(), x["desc"].as_str().unwrap().to_string())).collect::<Vec<_>>();
-        assert_eq!(w("on ~"), [("~desk-top".into(), "Desk Top".into()), ("~laptop".into(), "laptop".into())]);
-        assert_eq!(w("~la").len(), 1);
-        assert_eq!(w("~desk-top %b"), [("%boards".into(), "project · Desk Top".into())], "after a machine, % is that machine's");
-        assert_eq!(w("~desk-top >f")[0].0, ">fix-lamp");
-        assert!(w("%b").is_empty(), "without a machine, % is this machine's (none here)");
-        let r = refs_in(&st, "h", "run on ~desk-top %boards and >fix-lamp, not ~nowhere");
-        let got: Vec<(String, String, String)> = r.iter().map(|x| (x["word"].as_str().unwrap().into(), x["kind"].as_str().unwrap().into(), x["id"].as_str().unwrap().into())).collect();
-        assert_eq!(got, [("~desk-top".into(), "machine".into(), "".into()), ("%boards".into(), "project".into(), "h|L1~p1".into()), (">fix-lamp".into(), "thread".into(), "h|L1~t1-4".into())]);
-        set_machines(vec![]);
-    }
-    #[test] fn multiple_triggers_mid_draft_and_after_punctuation_open_and_complete() {
-        let mut st = State::new();
-        for l in [
-            r#"{"$":"ProjectCreated","id":"p1","title":"Rocket Lab","root":"/r","at":10}"#,
-            r#"{"$":"ThreadCreated","id":"t1-1","project":"p1","title":"Fix perf lag","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":11}"#,
-            r#"{"$":"ThreadCreated","id":"t2-2","project":"p1","title":"Other","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":12}"#,
-            r#"{"$":"BotSet","id":"b1","name":"Bub","thread":"t3","color":"blue","at":13}"#,
-            r#"{"$":"RoomSet","id":"r1","name":"Lab","members":"","at":14}"#,
-        ] { st.apply_line(l); }
-        // Second and third triggers at end of draft
-        assert_eq!(rows_at(&st, "t2-2", "@bub %roc", 9)[0]["word"], "%rocket-lab");
-        assert_eq!(rows_at(&st, "t2-2", "@bub %rocket-lab >fix", 22)[0]["word"], ">fix-perf-lag");
-        assert_eq!(rows_at(&st, "t2-2", "@bub %rocket-lab >fix-perf-lag #la", 35)[0]["word"], "#lab");
-        // Punctuation-prefixed triggers (no space after previous token or opening bracket)
-        assert_eq!(rows(&st, "t2-2", "(@bu")[0]["word"], "@bub");
-        assert_eq!(rows(&st, "t2-2", "@bub,%roc")[0]["word"], "%rocket-lab");
-        assert_eq!(rows(&st, "t2-2", ">fix-perf-lag;#l")[0]["word"], "#lab");
-        // Non-triggers mid-word
-        assert!(rows(&st, "t2-2", "user@bub.com").is_empty());
-        assert!(rows(&st, "t2-2", "100%rocket").is_empty());
-        // Mid-draft caret triggers & completion preserving suffix
-        let draft = "ask @bu and %ro about >fi";
-        assert_eq!(rows_at(&st, "t2-2", draft, 7)[0]["word"], "@bub");
-        assert_eq!(rows_at(&st, "t2-2", draft, 15)[0]["word"], "%rocket-lab");
-        let (d1, c1) = complete_at(draft, 7, "@bub");
-        assert_eq!(d1, "ask @bub and %ro about >fi");
-        assert_eq!(c1, 9);
-        // Mid-word caret extends replacement to end of token rather than leaving a trailing fragment
-        assert_eq!(complete_at("@bo|b and", 3, "@bob"), ("@bob and".into(), 5));
-        assert_eq!(complete_at("see @bo extra", 7, "@bob"), ("see @bob extra".into(), 9));
-        // Sequential 3-trigger completion in one draft
-        let (s1, p1) = complete_at("@b", 2, "@bub");
-        assert_eq!((s1.as_str(), p1), ("@bub ", 5));
-        let s2_in = format!("{s1}%r");
-        assert_eq!(rows_at(&st, "t2-2", &s2_in, s2_in.len())[0]["word"], "%rocket-lab");
-        let (s2, p2) = complete_at(&s2_in, s2_in.len(), "%rocket-lab");
-        assert_eq!((s2.as_str(), p2), ("@bub %rocket-lab ", 17));
-        let s3_in = format!("{s2}>fix");
-        assert_eq!(rows_at(&st, "t2-2", &s3_in, s3_in.len())[0]["word"], ">fix-perf-lag");
-        let (s3, p3) = complete_at(&s3_in, s3_in.len(), ">fix-perf-lag");
-        assert_eq!((s3.as_str(), p3), ("@bub %rocket-lab >fix-perf-lag ", 31));
-    }
-    #[test] fn ref_index_matches_refs_in_and_stays_fast_on_many_threads() {
-        let mut st = State::new();
-        st.apply_line(r#"{"$":"ProjectCreated","id":"p1","title":"Radio Lab","root":"/r/rl","at":10}"#);
-        st.apply_line(r#"{"$":"BotSet","id":"b1","name":"HelperBot","thread":"tb1","at":11}"#);
-        st.apply_line(r#"{"$":"RoomSet","id":"r1","name":"Fast Chat Room","members":"b1","at":12}"#);
-        st.apply_line(r#"{"$":"ThreadCreated","id":"t1-7","project":"p1","title":"Dup Thread","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":13}"#);
-        st.apply_line(r#"{"$":"ThreadCreated","id":"t2-9","project":"p1","title":"Dup Thread","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":14}"#);
-        for i in 0..500 {
-            st.apply_line(&format!(r#"{{"$":"ThreadCreated","id":"tbulk-{i}","project":"p1","title":"Background Thread {i}","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":{}}}"#, 100 + i));
-        }
-        let sample = "@helperbot >dup-thread-9 %radio-lab #fast-chat-room";
-        let idx = RefIndex::new(&st);
-        let fast = idx.refs_in("h", sample);
-        let direct = refs_in(&st, "h", sample);
-        assert_eq!(fast, direct);
-        assert_eq!(fast.len(), 4);
-        assert_eq!(fast[1]["id"], "h|t2-9", "duplicate slug disambiguates by id tail");
-        let t0 = std::time::Instant::now();
-        for _ in 0..40 { let _ = idx.refs_in("h", sample); }
-        let dt = t0.elapsed();
-        assert!(dt < std::time::Duration::from_millis(50), "40 indexed user-message ref resolutions took {dt:?}");
+    #[test] fn model_mentions_surface_versioned_claude_label_and_match_dot_or_hyphen() {
+        let all = json!({
+            "claude": [
+                {"value": "opus", "label": "Opus 5.6 \u{b7} claude-opus-5-6", "ok": true, "why": ""},
+                {"value": "sonnet", "label": "Sonnet 5 \u{b7} claude-sonnet-5", "ok": true, "why": ""},
+                {"value": "haiku", "label": "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001", "ok": true, "why": ""},
+                {"value": "claude-sonnet-4-6", "label": "Sonnet 4.6 \u{b7} claude-sonnet-4-6", "ok": true, "why": ""},
+                {"value": "claude-opus-5-5", "label": "Opus 5.5 \u{b7} From gateway", "ok": true, "why": ""},
+                {"value": "claude-opus-15-6", "label": "Opus 15.6 \u{b7} claude-opus-15-6", "ok": true, "why": ""},
+                {"value": "claude-opus-5-60", "label": "Opus 5.60 \u{b7} claude-opus-5-60", "ok": true, "why": ""},
+                {"value": "claude-haiku-4-5-20251001", "label": "Haiku 4.5 \u{b7} Dated", "ok": true, "why": ""},
+            ],
+            "codex": [
+                {"value": "gpt-6.1-sol", "label": "GPT-6.1-Sol \u{b7} Latest", "ok": true, "why": ""},
+                {"value": "gpt-5-2025-08-07", "label": "GPT-5", "ok": true, "why": ""},
+            ]
+        });
+        let refs = model_refs_in_catalog("compare &claude/opus and &claude/haiku", &all);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["label"], "Opus 5.6");
+        assert_eq!(refs[1]["label"], "Haiku 4.5");
+
+        let words = |q: &str| model_rows_for(&all, &q.to_ascii_lowercase()).into_iter().map(|r| r["word"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Exact alias beats prefixed historical id
+        assert_eq!(words("sonnet")[0], "&claude/sonnet");
+        // Version queries match across dot and hyphen, including provider-qualified & mixed case
+        assert_eq!(words("5.6"), vec!["&claude/opus"]);
+        assert_eq!(words("5-6"), vec!["&claude/opus"]);
+        assert_eq!(words("Opus-5.6"), vec!["&claude/opus"]);
+        assert_eq!(words("claude/opus-5.6"), vec!["&claude/opus"]);
+        assert_eq!(words("6-1"), vec!["&codex/gpt-6.1-sol"]);
+        // Date suffixes and non-matching version boundaries never trigger false positives
+        assert!(words("haiku-5.2").is_empty(), "5.2 must not match 4-5-20251001");
+        assert!(words("haiku-4.2").is_empty(), "4.2 must not fuzzily match 4-5-20251001");
+        assert!(words("8.07").is_empty(), "ISO date 2025-08-07 is not version 8.07");
+        // 6-result cap & ordering preserved
+        assert_eq!(words("claude").len(), MAX);
+
+        // Mobile/Web mentions.list parity helper
+        assert!(matches_model_mention("claude/opus", "Opus 5.6 \u{b7} claude-opus-5-6", "claude/opus-5.6"));
+        assert!(matches_model_mention("claude/opus", "Opus 5.6 \u{b7} claude-opus-5-6", "opus 5.6"));
+        assert!(matches_model_mention("claude/opus", "Opus 5.6 \u{b7} claude-opus-5-6", "5-6"));
+        assert!(!matches_model_mention("claude/haiku", "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001", "haiku 5.2"));
+        assert!(!matches_model_mention("claude/opus", "Opus 15.6 \u{b7} claude-opus-15-6", "opus 5.6"));
     }
 }

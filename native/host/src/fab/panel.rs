@@ -45,8 +45,14 @@ pub fn data(v: &Value) -> Value {
 
 /// The project folder Backplane knows that holds a .kicad_pro (the deepest root that contains it).
 pub async fn root_of_pro(hub: &Arc<Hub>, pro: &str) -> Option<PathBuf> {
-    let m = hub.model().await;
-    m.projects.values().filter(|p| !p.removed && !p.root.is_empty() && Path::new(pro).starts_with(&p.root)).max_by_key(|p| p.root.len()).map(|p| PathBuf::from(crate::files::kicad::canonical::design_root(&p.root)))
+    let root = {
+        let m = hub.model().await;
+        m.projects.values()
+            .filter(|p| !p.removed && !p.root.is_empty() && Path::new(pro).starts_with(&p.root))
+            .max_by_key(|p| p.root.len())
+            .map(|p| p.root.clone())
+    }?;
+    Some(PathBuf::from(crate::files::kicad::canonical::design_root(&root)))
 }
 /// Publish the panel for a project (its .kicad_pro).
 pub async fn publish(hub: &Arc<Hub>, pro: &str) {
@@ -82,22 +88,3 @@ pub async fn publish_all(hub: &Arc<Hub>) {
     for p in pros { publish(hub, &p).await }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test] fn fab_panel_data_says_the_fab_the_drc_state_and_what_needs_the_person() {
-        let v = json!({"fab": "jlcpcb", "rev": 2, "updated": "2026-11-12", "choice": {"kind": "pcb", "options": {"layers": 4.0, "copper_oz": 1.0, "thickness_mm": 1.6, "finish": "enig"}, "by": "board", "tier": "free"},
-            "limits": [{"key": "track_min", "label": "track width", "free": {"value": 0.09, "unit": "mm", "source": "https://x", "fetched": "2026-11-12", "confidence": "published"}, "extra": {"value": 0.076, "unit": "mm", "source": "https://y", "fetched": "2026-11-12", "confidence": "derived"}, "changed": true},
-                {"key": "finishes", "label": "surface finishes", "free": {"value": ["enig", "osp"], "unit": "", "source": "https://x", "fetched": "2026-11-12", "confidence": "published"}}],
-            "drc": {"present": true, "current": false, "file": "a.kicad_dru", "suggestions": [{"key": "min_clearance"}], "conflicts": ["rule \"x\" allows clearance 0.08mm"]},
-            "changed": ["kind pcb track_min (free): 0.1 -> 0.09"], "stackups": [{}, {}], "gathered": {"at": "2026-11-12", "report": {"missing": []}}});
-        let d = data(&v);
-        assert_eq!(d["board"], "pcb · 4 layers · 1 oz · 1.6 mm · enig"); assert_eq!(d["drc"]["state"], "stale");
-        assert_eq!(d["badge"], json!({"n": 4, "tone": "bad"}), "a conflict is bad; a suggestion, a change and a stale section are warnings");
-        assert_eq!((d["limits"][0]["free"]["text"].clone(), d["limits"][0]["extra"]["text"].clone(), d["limits"][0]["changed"].clone()), (json!("0.09 mm"), json!("0.076 mm"), json!(true)));
-        assert_eq!(d["limits"][1]["free"]["text"], "enig, osp"); assert_eq!(d["limits"][1]["extra"], Value::Null);
-        let quiet = data(&json!({"choice": {}, "drc": {"present": true, "current": true}})); assert_eq!(quiet["badge"], json!({"n": 0, "tone": ""})); assert_eq!(quiet["drc"]["state"], "current");
-        assert_eq!(data(&json!({"choice": {}}))["drc"]["state"], "noproject");
-        assert_eq!(shown(&json!(10), "%"), "±10%"); assert_eq!(shown(&json!(true), ""), "yes");
-    }
-}

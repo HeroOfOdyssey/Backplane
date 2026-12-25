@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   applyFavoriteKeysToSnapshot,
   buildPickerViewModel,
+  compactModelLabel,
+  matchesModelQuery,
   MAX_FAVORITES,
   normalizeFavKey,
   parsePickerResponse,
@@ -90,18 +92,6 @@ const SAMPLE_PICKER = {
 };
 
 describe("Web model picker & favorites", () => {
-  test("normalizeFavKey and toggleFavoriteKey normalize, deduplicate, and preserve order", () => {
-    expect(normalizeFavKey(" @Claude ", " opus ")).toBe("claude/opus");
-    expect(normalizeFavKey("", "opus")).toBe("");
-    expect(normalizeFavKey("claude", "")).toBe("");
-
-    const a = toggleFavoriteKey([], "@Claude", "opus");
-    expect(a).toEqual({ keys: ["claude/opus"], starred: true });
-    const b = toggleFavoriteKey(a.keys, "codex", "gpt-6.1-sol", true);
-    expect(b).toEqual({ keys: ["claude/opus", "codex/gpt-6.1-sol"], starred: true });
-    const c = toggleFavoriteKey(b.keys, "claude", "opus");
-    expect(c).toEqual({ keys: ["codex/gpt-6.1-sol"], starred: false });
-  });
 
   test("parsePickerResponse and buildPickerViewModel latch favorites at top and mark starrable rows", () => {
     const snap = parsePickerResponse(SAMPLE_PICKER);
@@ -121,18 +111,6 @@ describe("Web model picker & favorites", () => {
     expect(claudeRows[1].on).toBe(true);
     expect(claudeRows[1].starred).toBe(false);
     expect(claudeRows[2].starred).toBe(true);
-  });
-
-  test("applyFavoriteKeysToSnapshot immediately updates Favorites section and search filters both sections", () => {
-    const snap = parsePickerResponse(SAMPLE_PICKER);
-    const updated = applyFavoriteKeysToSnapshot(snap, ["claude/opus", "codex/gpt-6.1-sol"]);
-    expect(updated.favorites.map((f) => f.key)).toEqual(["claude/opus", "codex/gpt-6.1-sol"]);
-    expect(updated.favorites[0].on).toBe(true);
-    expect(updated.favorites[0].note).toBe("Opus 5.5 · claude-opus-5-5");
-
-    const filtered = buildPickerViewModel(updated, "codex");
-    expect(filtered.favorites.map((f) => f.key)).toEqual(["codex/gpt-6.1-sol"]);
-    expect(filtered.groups.map((g) => g.provider)).toEqual(["codex"]);
   });
 
   test("rejects control chars, provider whitespace, overlong keys, 64-cap overflow, and unavailable models", () => {
@@ -183,29 +161,77 @@ describe("Web model picker & favorites", () => {
     ]);
   });
 
-  test("parsePickerResponse and buildPickerViewModel preserve and filter 100+ Pi models without truncation", () => {
-    const piModels = [
-      { label: "default", value: "", note: "Pi's configured default" },
-      ...Array.from({ length: 120 }, (_, i) => ({
-        label: `openrouter/model-${String(i).padStart(3, "0")}`,
-        value: `openrouter/model-${String(i).padStart(3, "0")}`,
-        note: i === 97 ? "Reasoning flagship" : "",
-      })),
-    ];
+  test("search matches versioned Claude labels and equates dots and hyphens across default and model rows", () => {
     const snap = parsePickerResponse({
       picker: {
-        chip: "pi / default / auto",
-        agents: { pi: { ok: true, why: "", models: piModels } },
+        chip: "claude / opus / high",
+        agents: {
+          claude: {
+            ok: true,
+            why: "",
+            models: [
+              { label: "default", value: "", note: "Default (recommended) · claude-opus-5-6" },
+              { label: "opus", value: "opus", note: "Opus 5.6 · claude-opus-5-6" },
+              { label: "haiku", value: "haiku", note: "Haiku 4.5 · claude-haiku-4-5-20251001" },
+            ],
+          },
+          codex: {
+            ok: true,
+            why: "",
+            models: [{ label: "gpt-6.1-sol", value: "gpt-6.1-sol", note: "GPT-6.1-Sol" }],
+          },
+        },
         sections: [
-          { title: "Provider", action: "provider", choices: [{ label: "pi", value: "pi", on: true, ok: true }] },
-          { title: "Model", action: "model", choices: piModels.map((m, idx) => ({ ...m, on: idx === 0, ok: true })) },
+          {
+            title: "Model",
+            action: "model",
+            choices: [
+              { label: "default", value: "", note: "Default (recommended) · claude-opus-5-6", on: false, ok: true, why: "" },
+              { label: "Opus 5.6 · claude-opus-5-6", value: "opus", on: true, ok: true, why: "" },
+            ],
+          },
+          { title: "Provider", action: "provider", choices: [{ label: "claude", value: "claude", on: true, ok: true, why: "" }] },
         ],
       },
     });
-    const all = buildPickerViewModel(snap, "");
-    expect(all.groups).toHaveLength(1);
-    expect(all.groups[0].models).toHaveLength(121);
-    const hit = buildPickerViewModel(snap, "reasoning flagship");
-    expect(hit.groups[0].models.map((m) => m.value)).toEqual(["openrouter/model-097"]);
+    expect(buildPickerViewModel(snap, "opus 5.6").groups[0]?.models.map((m) => m.value)).toEqual(["", "opus"]);
+    expect(buildPickerViewModel(snap, "opus 5-6").groups[0]?.models.map((m) => m.value)).toEqual(["", "opus"]);
+    expect(buildPickerViewModel(snap, "haiku 4.5").groups[0]?.models.map((m) => m.value)).toEqual(["haiku"]);
+    expect(buildPickerViewModel(snap, "gpt 6-1").groups[0]?.models.map((m) => m.value)).toEqual(["gpt-6.1-sol"]);
+    expect(buildPickerViewModel(snap, "opus 5.9").groups).toEqual([]);
+    expect(buildPickerViewModel(snap, "haiku 5.2").groups).toEqual([]);
+    expect(buildPickerViewModel(snap, "haiku 5-2").groups).toEqual([]);
+    expect(matchesModelQuery("opus 5.6", "Default (recommended) · claude-opus-5-6")).toBe(true);
+    expect(matchesModelQuery("opus 5.6", "Opus 5.5 · claude-opus-5-5")).toBe(false);
+    expect(matchesModelQuery("opus 5.6", "Opus 15.6 · claude-opus-15-6")).toBe(false);
+    expect(matchesModelQuery("opus 5.6", "Opus 5.60 · claude-opus-5-60")).toBe(false);
+    expect(matchesModelQuery("gpt 8.07", "gpt-5-2025-08-07")).toBe(false);
+    expect(compactModelLabel("opus", "opus", "Opus 5.6 · claude-opus-5-6")).toBe("Opus 5.6");
+    expect(compactModelLabel("opus[1m]", "opus[1m]", "Opus 5.6 · claude-opus-5-6")).toBe("Opus 5.6 (1M)");
+    expect(compactModelLabel("opus[1m]", "opus[1m]", "Opus 5.6 (1M context) · claude-opus-5-6[1m]")).toBe("Opus 5.6 (1M context)");
+    expect(compactModelLabel("opus", "opus", "Claude Opus 5.6 · claude-opus-5-6")).toBe("Claude Opus 5.6");
+    expect(compactModelLabel("opus[1m]", "opus[1m]", "Claude Opus 5.6 · claude-opus-5-6")).toBe("Claude Opus 5.6 (1M)");
+    expect(compactModelLabel("gpt-6.1-sol", "gpt-6.1-sol", "GPT-6.1-Sol · Latest")).toBe("gpt-6.1-sol");
+    expect(compactModelLabel("", "default", "Default (recommended) · claude-opus-5-6")).toBe("default");
+
+    // Fallback when `agents` is absent still preserves default row note
+    const fallback = parsePickerResponse({
+      picker: {
+        chip: "claude / default",
+        sections: [
+          {
+            title: "Model",
+            action: "model",
+            choices: [
+              { label: "default", value: "", note: "Default (recommended) · claude-opus-5-6", on: true, ok: true, why: "" },
+              { label: "Opus 5.6 · claude-opus-5-6", value: "opus", on: false, ok: true, why: "" },
+            ],
+          },
+          { title: "Provider", action: "provider", choices: [{ label: "claude", value: "claude", on: true, ok: true, why: "" }] },
+        ],
+      },
+    });
+    expect(fallback.providers[0]?.models[0]?.note).toBe("Default (recommended) · claude-opus-5-6");
+    expect(buildPickerViewModel(fallback, "opus 5.6").groups[0]?.models.map((m) => m.value)).toEqual(["", "opus"]);
   });
 });

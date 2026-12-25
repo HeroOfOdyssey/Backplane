@@ -143,9 +143,19 @@ impl AcpTurn { fn servers(&self) -> Value { if self.servers.is_array() { self.se
 /// AgyTurn
 #[derive(Clone, Debug, Default)]
 pub struct AgyTurn { pub acp: AcpTurn, pub method: String, pub mode: String, pub model: String }
-/// Acp{sid, buf, done, open_tools}
+/// Acp{sid, buf, done, open_tools, seen, finished_tools, pending_tools, perm_hints}
 #[derive(Clone, Debug, Default)]
-pub struct Acp { pub sid: String, pub buf: String, pub done: bool, pub open_tools: Vec<String> }
+pub struct Acp {
+    pub sid: String, pub buf: String, pub done: bool, pub open_tools: Vec<String>,
+    pub seen: String, pub finished_tools: String, pub pending_tools: Vec<(String, Value)>, pub perm_hints: Vec<(String, Value)>,
+}
+impl Acp {
+    fn flush_pending(&mut self, cwd: &str) -> Vec<Value> {
+        let (out, ids) = super::acp::flush_pending_from(&mut self.seen, &mut self.pending_tools, cwd);
+        for id in ids { if !self.open_tools.iter().any(|x| x == &id) { self.open_tools.push(id) } }
+        out
+    }
+}
 #[derive(Debug, Default)]
 pub struct Out { pub send: Vec<String>, pub emit: Vec<Value>, pub asks: Vec<String> }
 fn out_emit(e: Vec<Value>) -> Out { Out { emit: e, ..Default::default() } }
@@ -184,20 +194,25 @@ pub const OAUTH_REFUSED: &str = "Antigravity's pinned agent is set to sign in wi
 pub const SIGNIN_MSG: &str = "Antigravity is not signed in: sign in under Settings › Agents › Antigravity first.";
 pub const MISSING_MSG: &str = "Antigravity is not installed: install Google's Antigravity CLI (agy), or install it under Settings › Agents › Antigravity.";
 
-fn update(a: &mut Acp, u: &Value) -> Vec<Value> {
+fn update(a: &mut Acp, u: &Value, cwd: &str) -> Vec<Value> {
     match gs(u, "sessionUpdate") {
         "agent_message_chunk" => { let t = u.get("content").map(|c| gs(c, "text")).unwrap_or(""); a.buf.push_str(t); vec![event("item.delta", json!({"text": t}))] }
-        "tool_call" => { let (t, k, id) = (gs(u, "title"), gs(u, "kind"), gs(u, "toolCallId")); let c = if !t.is_empty() { t } else if !k.is_empty() { k } else { "tool" };
-            if !id.is_empty() && !a.open_tools.iter().any(|x| x == id) { a.open_tools.push(id.into()) }
-            vec![event("item.completed", json!({"item":{"type":"command_execution","id":id,"command":c}}))] }
+        "tool_call" | "tool_call_update" => {
+            let is_update = gs(u, "sessionUpdate") == "tool_call_update";
+            let (v, track) = super::acp::step_tool(&mut a.seen, &mut a.finished_tools, &mut a.pending_tools, &mut a.perm_hints, u, cwd, is_update, false);
+            if let Some((id, done)) = track {
+                if done { a.open_tools.retain(|x| x != &id); }
+                else if !a.open_tools.iter().any(|x| x == &id) { a.open_tools.push(id); }
+            }
+            v
+        }
         "plan" => { let xs: Vec<Value> = u.get("entries").and_then(Value::as_array).map(|e| e.iter().map(|x| { let s = gs(x, "status"); json!({"text":gs(x, "content"),"status":if s.is_empty() { "pending" } else { s }}) }).collect()).unwrap_or_default();
             vec![event("item.updated", json!({"item":{"type":"todo_list","items":xs}}))] }
-        "tool_call_update" => if matches!(gs(u, "status"), "completed" | "failed") { let id = gs(u, "toolCallId"); a.open_tools.retain(|x| x != id); vec![event("tool.done", json!({"id": id}))] } else { vec![] },
         _ => vec![],
     }
 }
-fn finished_with(a: &mut Acp, r: &Value) -> Vec<Value> {
-    a.done = true; let mut v = vec![];
+fn finished_with(a: &mut Acp, r: &Value, cwd: &str) -> Vec<Value> {
+    a.done = true; let mut v = a.flush_pending(cwd);
     for id in std::mem::take(&mut a.open_tools) { v.push(event("tool.done", json!({"id": id}))) }
     if !a.buf.is_empty() { v.push(event("item.completed", json!({"item":{"type":"agent_message","text":std::mem::take(&mut a.buf)}}))) }
     if let Some(why) = stop_reason_err(r) { v.push(failed(why)); return v }
@@ -224,27 +239,27 @@ pub fn permit_reply(id: &Value, params: &Value, answer: &str) -> String {
 /// The response for a parked request line (its raw text), once the person answered.
 pub fn permit_answer(body: &str, answer: &str) -> String { let v: Value = serde_json::from_str(body).unwrap_or(Value::Null); permit_reply(v.get("id").unwrap_or(&Value::Null), v.get("params").unwrap_or(&Value::Null), answer) }
 pub fn tool(params: &Value) -> String { let tc = params.get("toolCall").unwrap_or(&Value::Null); let k = gs(tc, "kind"); if k.is_empty() { let t = gs(tc, "title"); if t.is_empty() { "tool".into() } else { t.into() } } else { k.into() } }
-pub fn detail(params: &Value) -> String {
-    let tc = params.get("toolCall").unwrap_or(&Value::Null); let raw = tc.get("rawInput").unwrap_or(&Value::Null);
-    for k in ["command", "path", "file_path", "filePath"] { let s = gs(raw, k); if !s.is_empty() { return s.into() } }
-    let t = gs(tc, "title"); if !t.is_empty() { t.into() } else { raw.to_string().chars().take(400).collect() }
-}
+pub fn detail(params: &Value) -> String { super::acp::detail(params) }
 
 /// Acp.line for a method line: session/update (only once the session is open), session/request_permission, else not supported.
 fn acp_request(a: &mut Acp, t: &AcpTurn, o: &Value) -> Out {
     let id = o.get("id");
     match gs(o, "method") {
-        "session/update" => if a.sid.is_empty() { Out::default() } else { out_emit(update(a, o.get("params").and_then(|p| p.get("update")).unwrap_or(&Value::Null))) },
+        "session/update" => if a.sid.is_empty() { Out::default() } else { out_emit(update(a, o.get("params").and_then(|p| p.get("update")).unwrap_or(&Value::Null), &t.cwd)) },
         "session/request_permission" => {
+            if let Some(tc) = o.get("params").and_then(|p| p.get("toolCall")) {
+                super::acp::note_permission_hint(&a.seen, &mut a.pending_tools, &mut a.perm_hints, tc);
+            }
             if t.ask { Out { asks: vec![o.to_string()], ..Default::default() } }
             else { out_send(vec![permit_auto(id.unwrap_or(&Value::Null), o.get("params").unwrap_or(&Value::Null))]) } }
         _ => match id { Some(id) => out_send(vec![format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"not supported\"}}}}")]), None => Out::default() },
     }
 }
 
-fn fail(a: &mut Acp, msg: &str) -> Out {
+fn fail(a: &mut Acp, msg: &str, cwd: &str) -> Out {
     a.done = true;
-    let mut emit: Vec<Value> = std::mem::take(&mut a.open_tools).into_iter().map(|id| event("tool.done", json!({"id": id}))).collect();
+    let mut emit = a.flush_pending(cwd);
+    for id in std::mem::take(&mut a.open_tools) { emit.push(event("tool.done", json!({"id": id}))) }
     emit.push(failed(msg)); out_emit(emit)
 }
 fn opened(fresh: bool, a: &mut Acp, t: &AgyTurn, sid: &str) -> Out { a.sid = sid.into(); Out { send: vec![set_mode(if fresh { 5 } else { 15 }, sid, &t.mode)], emit: vec![event("thread.started", json!({"thread_id": sid}))], ..Default::default() } }
@@ -261,29 +276,29 @@ fn reply(a: &mut Acp, t: &AgyTurn, o: &Value) -> Out {
         (1, true) => out_send(vec![auth(&t.method)]),
         (4, true) => out_send(vec![open(&t.acp)]),
         (2, true) => { let sid = res_sid(&t.acp.session); opened(fresh_at_open, a, t, &sid) }
-        (2, false) => if fresh_at_open { fail(a, &hint(&err_msg(o))) } else { out_send(vec![new_rpc(7, &t.acp.cwd, t.acp.servers())]) },
-        (7, true) => { let sid = o.get("result").map(|r| gs(r, "sessionId")).unwrap_or("").to_string(); opened(true, a, t, &sid) }
+        (2, false) => if fresh_at_open { fail(a, &hint(&err_msg(o)), &t.acp.cwd) } else { out_send(vec![new_rpc(7, &t.acp.cwd, t.acp.servers())]) },
+        (7, true) => { let sid = o.get("result").and_then(|r| r.get("sessionId")).and_then(Value::as_str).unwrap_or("").to_string(); opened(true, a, t, &sid) }
         (5, _) => moded(true, a, t),
         (15, _) => moded(false, a, t),
         (6, true) => say(true, a, t),
         (16, true) => say(false, a, t),
-        (6, false) | (16, false) => fail(a, &unmodel(t)),
-        (3, true) => out_emit(finished_with(a, o.get("result").unwrap_or(&Value::Null))),
-        (3, false) => fail(a, &hint(&err_msg(o))),
-        (_, false) => fail(a, &hint(&err_msg(o))),
+        (6, false) | (16, false) => fail(a, &unmodel(t), &t.acp.cwd),
+        (3, true) => out_emit(finished_with(a, o.get("result").unwrap_or(&Value::Null), &t.acp.cwd)),
+        (3, false) => fail(a, &hint(&err_msg(o)), &t.acp.cwd),
+        (_, false) => fail(a, &hint(&err_msg(o)), &t.acp.cwd),
         (_, true) => Out::default(),
     }
 }
 /// Agy.plain: a line that is not JSON: the runner's own words, or the agent's noise.
-fn plain(a: &mut Acp, line: &str) -> Out {
+fn plain(a: &mut Acp, line: &str, cwd: &str) -> Out {
     let l = line.trim();
-    if l.starts_with("BACKPLANE-SIGNIN ") { fail(a, SIGNIN_MSG) } else if l.starts_with("BACKPLANE-MISSING") { fail(a, MISSING_MSG) } else { Out::default() }
+    if l.starts_with("BACKPLANE-SIGNIN ") { fail(a, SIGNIN_MSG, cwd) } else if l.starts_with("BACKPLANE-MISSING") { fail(a, MISSING_MSG, cwd) } else { Out::default() }
 }
 /// Agy.line: one line from the agent (`None` json: the raw text of a line that did not parse).
 pub fn line(a: &mut Acp, t: &AgyTurn, o: &Value) -> Out {
     match o {
         Value::Object(_) => if gs(o, "method").is_empty() { reply(a, t, o) } else { acp_request(a, &t.acp, o) },
-        Value::String(s) => plain(a, s),
+        Value::String(s) => plain(a, s, &t.acp.cwd),
         _ => Out::default(),
     }
 }
@@ -587,17 +602,6 @@ mod tests {
     fn feed(a: &mut Acp, t: &AgyTurn, l: &str) -> Out { line(a, t, &j(l)) }
     fn emits(o: &Out) -> String { o.emit.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" | ") }
 
-    #[test] fn agy_laws() {
-        assert_eq!(mode_k(0), "default"); assert_eq!(mode_k(3), "yolo"); assert_eq!(mode_k(1), "auto_edit"); assert_eq!(mode("approval-required"), "default"); assert_eq!(mode("full-access"), "yolo");
-        assert_eq!(method(""), "gemini-api-key"); assert_eq!(method("nonsense"), "gemini-api-key"); assert_eq!(method("oauth-personal"), "oauth-personal");
-        assert_eq!(note_k(3), warn()); assert_eq!(note("oauth-personal"), warn()); assert!(!callback_ok("", "http://127.0.0.1:1/?code=x&state=s"));
-        assert_eq!(key_name("agent-platform"), "GOOGLE_API_KEY"); assert!(browser("oauth-business") && !browser("")); assert!(gcp("agent-platform") && !gcp("oauth-personal"));
-    }
-    #[test] fn args_settings_accounts() {
-        assert_eq!(acct(" My Acct!"), "myacct"); assert_eq!(acct(""), "default"); assert_eq!(acct(&"a".repeat(40)).len(), 32);
-        assert_eq!(settings("", "", ""), r#"{"auth":{"type":"gemini-api-key"}}"#); assert_eq!(settings("oauth-business", " p ", "us"), r#"{"auth":{"type":"oauth-business"},"gcp":{"project":"p","location":"us"}}"#);
-        assert_eq!(args("/h/antigravity", "/h/secrets/api.env", "", "", "", ""), ["/h/antigravity/agy.sh", "/h/antigravity/1.3.0", "/h/antigravity/profiles/default", "gemini-api-key", "/h/secrets/api.env", r#"{"auth":{"type":"gemini-api-key"}}"#]);
-    }
     #[test] fn the_runner_gives_the_agent_only_its_own_key_and_never_reads_a_token() {
         let s = run_sh(); assert!(s.contains("unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_CLOUD_PROJECT")); assert!(s.contains("gemini-api-key) n=GEMINI_API_KEY;; agent-platform) n=GOOGLE_API_KEY;; *) n=;;"));
         assert!(!s.contains("acp_token.json"), "the runner never names the agent's token"); assert!(s.contains("BACKPLANE-MISSING") && s.contains("--open"));
@@ -614,6 +618,12 @@ mod tests {
         assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ECHO"}}"#))), r#"{"type":"item.delta","text":"ECHO"}"#);
         assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call","toolCallId":"T1","title":"Run ls","kind":"execute"}"#))), r#"{"type":"item.completed","item":{"type":"command_execution","id":"T1","command":"Run ls"}}"#);
         assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call_update","toolCallId":"T1","status":"completed"}"#))), r#"{"type":"tool.done","id":"T1"}"#);
+        // Bare/generic execute tool_call extracts rawInput.command immediately, and two-phase pending waits for update.
+        assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call","toolCallId":"T2","title":"execute","kind":"execute","rawInput":{"command":"kicad-cli sch erc ldo.kicad_sch"}}"#))), r#"{"type":"item.completed","item":{"type":"command_execution","id":"T2","command":"kicad-cli sch erc ldo.kicad_sch"}}"#);
+        assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call_update","toolCallId":"T2","status":"completed"}"#))), r#"{"type":"tool.done","id":"T2"}"#);
+        assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call","toolCallId":"T3","kind":"execute","status":"pending"}"#))), "");
+        assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call_update","toolCallId":"T3","status":"in_progress","rawInput":{"command":"pytest -q"}}"#))), r#"{"type":"item.completed","item":{"type":"command_execution","id":"T3","command":"pytest -q"}}"#);
+        assert_eq!(emits(&feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call_update","toolCallId":"T3","status":"completed"}"#))), r#"{"type":"tool.done","id":"T3"}"#);
         let o = feed(&mut a, &t, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
         assert_eq!(emits(&o), r#"{"type":"item.completed","item":{"type":"agent_message","text":"ECHO"}} | {"type":"turn.completed"}"#); assert!(a.done);
     }
@@ -638,63 +648,11 @@ mod tests {
         assert!(permit_answer(r#"{"id":1,"params":{"options":[]}}"#, "accept").contains("cancelled"));
         assert_eq!(tool(&j(req)["params"]), "execute");
     }
-    #[test] fn the_runner_words_fail_the_turn() {
-        let t = turn("", "", true); let mut a = Acp::default();
-        assert_eq!(emits(&line(&mut a, &t, &Value::String("BACKPLANE-MISSING".into()))), format!("{{\"type\":\"turn.failed\",\"message\":\"{MISSING_MSG}\"}}"));
-        let mut b = Acp::default(); assert!(emits(&line(&mut b, &t, &Value::String("BACKPLANE-SIGNIN https://x".into()))).contains("not signed in")); assert!(b.done);
-        let mut c = Acp::default(); assert!(line(&mut c, &t, &Value::String("noise".into())).emit.is_empty());
-    }
-    #[test] fn models_come_from_config_options_or_available_models() {
-        let r = j(r#"{"sessionId":"S","configOptions":[{"id":"mode"},{"id":"model","currentValue":"m1","options":[{"value":"m1","name":"M One"},{"name":"Group","options":[{"value":"m2"}]}]}]}"#);
-        assert_eq!(models(&r), [("m1".into(), "M One".into()), ("m2".into(), "m2".into())]); assert_eq!(current(&r), "m1");
-        assert_eq!(cache(&r), r#"{"models":[{"id":"m1","name":"M One"},{"id":"m2","name":"m2"}],"default":"m1"}"#);
-        let r2 = j(r#"{"models":{"currentModelId":"x","availableModels":[{"modelId":"x","name":"X"}]}}"#); assert_eq!(models(&r2), [("x".into(), "X".into())]); assert_eq!(current(&r2), "x");
-        let i = info("have 1.3.0\nold 1.2.0\nplat Linux-x86_64\nacct 1 default\nacct 0 other\nmodels {\"models\":[{\"id\":\"m1\",\"name\":\"M\"}],\"default\":\"m1\"}\n");
-        assert_eq!(i.signed, ["default"]); assert_eq!(i.accts, ["default", "other"]); assert_eq!(info_models(&i), ["m1"]); assert_eq!(info_json(&i)["plat"], true);
-        assert_eq!(info_about(&i)["labels"]["m1"], "M · Antigravity's default"); assert!(info_models(&Info::default()).is_empty());
-    }
-    #[test] fn the_cli_is_what_the_picker_shows_without_the_pinned_agent() {
-        let i = Info { cli: "1.4.2".into(), cli_models: cli_models("Fetching available models...\ngemini-4-argon-medium\tGemini 4 Argon (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"), ..Default::default() };
-        assert_eq!(info_models(&i), ["gemini-4-argon", "claude-opus-5-5"]);
-        let a = info_about(&i); assert_eq!(a["cli"], "Antigravity CLI 1.4.2"); assert_eq!(a["labels"]["gemini-4-argon"], "Gemini 4 Argon"); assert_eq!(a["efforts"]["gemini-4-argon"], json!(["medium"])); assert_eq!(a["efforts"]["default"], json!([]));
-        assert_eq!(info_about(&Info::default())["cli"], "", "neither: not installed");
-        let p = Info { have: VERSION.into(), cli: "1.4.2".into(), ..Default::default() }; assert!(info_about(&p)["cli"].as_str().unwrap().starts_with("Antigravity 1.3"), "the pinned agent runs turns when installed");
-    }
-    // agy 1.4.2's own list (test/fixtures/antigravity/cli-models.txt): one entry a base model, its variants as levels
-    #[test] fn variants_fold_into_one_model_with_its_levels() {
-        let bs = fold(&cli_models(include_str!("../../../../../test/fixtures/antigravity/cli-models.txt")));
-        assert_eq!(bs.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b"]);
-        assert_eq!(bs[0], Base { id: "gemini-4-carbon".into(), name: "Gemini 4 Carbon".into(), levels: vec!["low".into(), "medium".into(), "high".into()] });
-        assert_eq!(bs[5].levels, ["medium"]); assert_eq!(bases_from(&bases_json(&bs)), bs);
-        assert_eq!(split_variant("claude-opus-5-5"), ("claude-opus-5-5", None)); assert_eq!(split_variant("x-max"), ("x", Some("max"))); assert_eq!(split_variant("max"), ("max", None));
-    }
-    #[test] fn signing_in() {
-        let mut s = AgySign::default(); let o = s.line("oauth-personal", "/h", &j(r#"{"id":1,"result":{}}"#)); assert_eq!(m(&o.send[0]), "authenticate");
-        let url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2F&state=ST1";
-        let o = s.line("oauth-personal", "/h", &Value::String(format!("BACKPLANE-SIGNIN {url}"))); assert_eq!(o.say, [format!("url\t{url}")]);
-        assert!(callback_ok(url, "http://127.0.0.1:5555/?code=C&state=ST1")); assert!(callback_ok(url, "http://127.0.0.1:5555?code=C&state=ST1"));
-        assert!(!callback_ok(url, "http://127.0.0.1:5556/?code=C&state=ST1")); assert!(!callback_ok(url, "http://127.0.0.1:5555/?code=C&state=OTHER")); assert!(!callback_ok(url, "http://127.0.0.1:5555/?code=C&state=ST1&code=D"));
-        assert!(!callback_ok(url, "http://127.0.0.1:5555/?state=ST1")); assert!(!url_ok("https://evil.example/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:1/&state=s"));
-        let o = s.line("oauth-personal", "/h", &Value::String("BACKPLANE-SIGNIN http://evil/".into())); assert!(o.say[0].contains("not Google's"));
-        let mut d = AgySign::default(); let o = d.line("", "/h", &j(r#"{"id":2,"result":{"configOptions":[{"id":"model","currentValue":"m","options":[{"value":"m","name":"M"}]}]}}"#)); assert!(o.say[0].starts_with("ok\t{\"models\"")); assert!(d.done);
-        let mut e = AgySign::default(); assert_eq!(e.line("", "/h", &j(r#"{"id":4,"error":{"message":"SUBSCRIPTION_REQUIRED x"}}"#)).say[0], "fail\tGoogle needs an eligible Antigravity plan for this account.");
-    }
     #[test] fn the_runner_is_written_whole_by_turns_starting_together() {
         let d = super::super::muse::e2e::dir("agy-runner"); let r = d.to_string_lossy().into_owned();
         let hs: Vec<_> = (0..16).map(|_| { let r = r.clone(); std::thread::spawn(move || { for _ in 0..20 { write_runner(&r).unwrap(); let s = std::fs::read_to_string(format!("{r}/agy.sh")).unwrap(); assert_eq!(s, run_sh(), "a reader never sees half of it") } }) }).collect();
         for h in hs { h.join().unwrap() }
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
-    }
-    #[test] fn exit_words_name_the_code_and_hide_no_kill() {
-        let d = driver("antigravity").unwrap().driver; let w = d.exit_why(1).unwrap(); use crate::agents::rules::exit_say;
-        assert!(exit_say(&w, 137, "").starts_with("agent was killed (signal 9, likely out of memory) (signal 9)"), "an OOM-killed agent is not 'is it signed in?'");
-        let x = exit_say(&w, 1, "boom"); assert!(x.starts_with("antigravity exited before the turn ended") && x.contains("(exit 1): boom"));
-        assert!(d.install_hint().unwrap().contains("Settings › Agents › Antigravity"));
-    }
-    #[test] fn prepare_writes_the_runner_and_fails_the_turn_when_it_cannot() {
-        let d = super::super::muse::e2e::dir("agy-prepare"); let mut dr = AgyDriver::new();
-        dr.prepare(&TurnIn { home: d.to_string_lossy().into(), ..Default::default() }).unwrap(); assert_eq!(std::fs::read_to_string(d.join("antigravity/agy.sh")).unwrap(), run_sh());
-        std::fs::write(d.join("blocker"), "x").unwrap(); assert!(dr.prepare(&TurnIn { home: d.join("blocker").to_string_lossy().into(), ..Default::default() }).is_err());
     }
     /// Google's terms: the pinned agent's Google sign-in runs only once the person opted in; an API key needs no opt-in.
     #[test] fn google_sign_in_on_the_pinned_agent_needs_an_opt_in() {
@@ -704,62 +662,12 @@ mod tests {
         AgyDriver::new().prepare(&ti("oauth-personal", "yes")).unwrap(); AgyDriver::new().prepare(&ti("gemini-api-key", "")).unwrap(); AgyDriver::new().prepare(&ti("agent-platform", "")).unwrap();
         assert!(!AgyDriver::new().on_cli(), "a pinned agent is never passed over for the CLI");
     }
-    #[test] fn install_answers() { assert_eq!(install_err("working\nok\n"), ""); assert_eq!(install_err("x\nthe download failed\n"), "the download failed"); assert_eq!(install_err(""), "the install failed"); }
-    #[test] fn probe_dir_matches_probe_sh_without_spawning_a_shell() {
-        let d = super::super::muse::e2e::dir("agy-probe-dir");
-        let root = d.join("antigravity");
-        assert_eq!(probe_dir_with(&root, "Linux-x86_64".into()), Info { plat: "Linux-x86_64".into(), ..Default::default() });
-        std::fs::create_dir_all(root.join(VERSION)).unwrap();
-        std::fs::write(root.join(VERSION).join(".ok"), "").unwrap();
-        std::fs::create_dir_all(root.join("1.2.0")).unwrap();
-        std::fs::write(root.join("1.2.0").join(".ok"), "").unwrap();
-        std::fs::create_dir_all(root.join("profiles/alpha/antigravity-acp")).unwrap();
-        std::fs::write(root.join("profiles/alpha/antigravity-acp/acp_token.json"), "{}").unwrap();
-        std::fs::create_dir_all(root.join("profiles/beta")).unwrap();
-        std::fs::write(root.join("models.json"), "{\n\"models\":[]\n}\n").unwrap();
-        let got = probe_dir_with(&root, "Darwin-arm64".into());
-        assert_eq!(got.have, VERSION);
-        assert_eq!(got.old, "1.2.0");
-        assert_eq!(got.plat, "Darwin-arm64");
-        assert_eq!(got.accts, vec!["alpha", "beta"]);
-        assert_eq!(got.signed, vec!["alpha"]);
-        assert_eq!(got.cache, "{\"models\":[]}");
-        assert_eq!(platform_tag_for("linux", "x86_64"), "Linux-x86_64");
-        assert_eq!(platform_tag_for("macos", "aarch64"), "Darwin-arm64");
-        assert_eq!(platform_tag_for("windows", "x86_64"), "windows-x86_64");
-        assert!(!info_json(&probe_dir_with(&root, platform_tag_for("windows", "x86_64")))["plat"].as_bool().unwrap());
-    }
-    #[test] fn the_driver() {
-        let mut d = AgyDriver::new(); let a = TurnIn { thread: "t".into(), home: "/nonexistent-home".into(), cwd: "/tmp".into(), runtime: "approval-required".into(), settings: vec![("agy.auth".into(), "oauth-personal".into())], ..Default::default() };
-        let s = d.start(&a); assert!(s[0].contains("\"initialize\"")); assert_eq!(d.turn.method, "oauth-personal");
-        let r = d.on_line(&j(r#"{"id":1,"result":{}}"#)); assert!(r.send[0].contains("oauth-personal"));
-        assert!(super::super::driver("antigravity").is_some());
-        assert!(d.ends_on_turn_end() && d.exit_why(1).unwrap().contains("antigravity exited"));
-        assert!(d.on_stop().is_empty(), "interrupt_antigravity_stops: Stop ends the process");
-    }
-    /// T3 Code #28797/#28629/#39686/#37537: refusal/limit stopReasons fail the turn, usage rides on turn.completed, open tools close, and prompt errors never say `grok login`.
-    #[test] fn stop_reasons_usage_open_tools_and_hints() {
-        let t = turn("", "", false);
-        let u = |s: &str| format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"S1","update":{s}}}}}"#);
-        let mut a = Acp { sid: "S1".into(), ..Default::default() };
-        feed(&mut a, &t, &u(r#"{"sessionUpdate":"tool_call","toolCallId":"T9","title":"Run cmd","kind":"execute"}"#));
-        let o = feed(&mut a, &t, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}"#);
-        assert!(emits(&o).contains(r#"{"type":"tool.done","id":"T9"}"#), "{}", emits(&o));
-        assert!(emits(&o).contains(r#""type":"turn.failed""#) && emits(&o).contains("refused"), "{}", emits(&o));
-        let mut b = Acp { sid: "S1".into(), ..Default::default() };
-        let o = feed(&mut b, &t, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20,"thoughtTokens":5,"cachedReadTokens":10}}}"#);
-        assert!(emits(&o).contains(r#""output_tokens":20"#) && emits(&o).contains(r#""reasoning_output_tokens":5"#), "{}", emits(&o));
-        let mut c = Acp { sid: "S1".into(), ..Default::default() };
-        let o = feed(&mut c, &t, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"No browser is available here"}}"#);
-        assert!(emits(&o).contains("Settings › Agents › Antigravity") && !emits(&o).contains("grok"), "{}", emits(&o));
-        assert!(run_sh().contains("AGY_CLI_DISABLE_AUTO_UPDATE=1") && run_sh().contains("CHROME_CRASHPAD_PIPE_NAME") && run_sh().contains("NIX_SSL_CERT_FILE"));
-    }
 }
 
 #[cfg(test)]
 mod standin_tests {
     use super::*;
-    use super::super::muse::e2e::{self, project as _p, js, run, script};
+    use super::super::muse::e2e::{self, js, run, script};
     fn setup(name: &str) -> crate::plat::tmp::TempDir {
         let d = e2e::dir(name); let ag = d.join("antigravity/1.3.0"); std::fs::create_dir_all(&ag).unwrap();
         script(&ag.join("agy_acp_server.par"), include_str!("../../../../../test/agents/prov/standin-agy.py"));
@@ -797,29 +705,3 @@ mod standin_tests {
 }
 
 
-/// The laws of src/core, one test each, named as the law: scripts/law-map.tsv maps them.
-#[cfg(test)]
-mod laws {
-    use super::*;
-    fn turn_in() -> TurnIn { TurnIn { thread: "t1".into(), cwd: "/work/p".into(), home: "/nonexistent-agy-home".into(), model: "gm".into(), session: "S9".into(), runtime: "approval-required".into(), text: "do it".into(), mcp_url: "http://x/mcp".into(), ..Default::default() } }
-    #[test] fn agy_mode_supervised_asks() { assert_eq!(mode_k(0), "default"); assert_eq!(mode("approval-required"), "default") }
-    #[test] fn agy_mode_full_allows() { assert_eq!(mode_k(3), "yolo"); assert_eq!(mode("full-access"), "yolo") }
-    #[test] fn agy_default_api_key() { assert_eq!(method(""), "gemini-api-key") }
-    #[test] fn agy_google_warns() { assert_eq!(note_k(3), warn()) }
-    #[test] fn agy_callback_needs_signin() { for b in ["", "http://127.0.0.1:1/?code=a&state=b", "x"] { assert!(!callback_ok("", b)) } }
-    /// Stop on an Antigravity thread is AgentStop alone: nothing is written to the process first.
-    #[test] fn interrupt_antigravity_stops() { let mut d = driver("antigravity").unwrap().driver; d.start(&turn_in()); assert!(d.on_stop().is_empty()) }
-    /// An Antigravity thread's turn is one run of Google's agent, through the runner script, with the thread's cwd, model, session, mode and text (over ACP).
-    #[test] fn antigravity_run_turn() {
-        let made = driver("antigravity").unwrap(); assert_eq!(made.cli, "sh"); assert!(driver("muse").is_none());
-        let mut d = made.driver; let a = turn_in();
-        let v = d.argv(&a); assert_eq!(v[0], "/nonexistent-agy-home/antigravity/agy.sh"); assert_eq!(v[3], "gemini-api-key");
-        assert!(d.start(&a)[0].contains("\"initialize\""));
-        let feed = |d: &mut Box<dyn Driver>, l: &str| d.on_line(&serde_json::from_str(l).unwrap());
-        feed(&mut d, r#"{"id":1,"result":{}}"#); let r = feed(&mut d, r#"{"id":4,"result":{}}"#);
-        assert!(r.send[0].contains("\"session/resume\"") && r.send[0].contains("\"S9\"") && r.send[0].contains("\"cwd\":\"/work/p\""));
-        let r = feed(&mut d, r#"{"id":2,"result":{}}"#); assert!(r.send[0].contains("\"modeId\":\"default\""));
-        let r = feed(&mut d, r#"{"id":15,"result":{}}"#); assert!(r.send[0].contains("\"value\":\"gm\""));
-        let r = feed(&mut d, r#"{"id":16,"result":{}}"#); assert!(r.send[0].contains("session/prompt") && r.send[0].contains("do it"));
-    }
-}

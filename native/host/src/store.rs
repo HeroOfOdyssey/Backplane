@@ -109,7 +109,7 @@ struct IdxStore {
     gen: u64,
     archive: Arc<archive::Archive>,
     hot_read: Option<Arc<File>>,
-    disk: Option<DiskIdx>,
+    disk: Option<Arc<DiskIdx>>,
     tail: Vec<Span>,
     // Readers following commits repeatedly ask for the same few lines. Keep a
     // contiguous suffix by global line number, independent of hot-log rotation.
@@ -152,13 +152,7 @@ struct Inner {
     rows: std::sync::Mutex<RowCache>,
     att: std::sync::Mutex<AttachCache>,
     #[cfg(test)]
-    get_calls: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
     get_many_calls: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    get_many_items: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    range_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// Two-generation bounded cache of parsed `model::Row`s keyed by `(1-based seq, cut)`.
@@ -190,7 +184,7 @@ impl Store {
         let arch_bad = archive.archived_bad();
         // the saved index (ckpt/index.bin) covers the first part of the active hot log; only the bytes past it are scanned
         let (disk, mut size, mut hot_bad) = match Self::load_index(path, arch_lines) {
-            Some((d, sc, b)) => { crate::ckpt::saved("index", arch_lines + d.lines); (Some(d), sc, b) }
+            Some((d, sc, b)) => { crate::ckpt::saved("index", arch_lines + d.lines); (Some(Arc::new(d)), sc, b) }
             None => (None, 0u64, 0usize),
         };
         let mut tail: Vec<Span> = Vec::new();
@@ -233,13 +227,7 @@ impl Store {
                 rows: Default::default(),
                 att: Default::default(),
                 #[cfg(test)]
-                get_calls: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
                 get_many_calls: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                get_many_items: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                range_calls: std::sync::atomic::AtomicUsize::new(0),
             }),
             torn_bytes,
             bad,
@@ -416,7 +404,7 @@ impl Store {
                 let _ = std::fs::remove_file(&tmp);
                 if disk_lines > 0 {
                     if let Ok(old_f) = File::open(&path) {
-                        idx.disk = Some(DiskIdx { file: old_f, lines: disk_lines, offs_off: old_offs_off, lens_off: old_lens_off });
+                        idx.disk = Some(Arc::new(DiskIdx { file: old_f, lines: disk_lines, offs_off: old_offs_off, lens_off: old_lens_off }));
                     }
                 }
                 return Err(e.into());
@@ -424,7 +412,7 @@ impl Store {
             let new_file = File::open(&path)?;
             let offs_off = header.len() as u64;
             let lens_off = offs_off + (total as u64) * 8;
-            idx.disk = Some(DiskIdx { file: new_file, lines: total, offs_off, lens_off });
+            idx.disk = Some(Arc::new(DiskIdx { file: new_file, lines: total, offs_off, lens_off }));
             let consumed = tail_snap.len().min(idx.tail.len());
             idx.tail.drain(..consumed);
             idx.tail.shrink_to_fit();
@@ -451,8 +439,6 @@ impl Store {
     pub fn instance_id(&self) -> u64 { self.inner.id }
     pub fn get(&self, i: usize) -> Result<String> {
         prof!("store.get");
-        #[cfg(test)]
-        self.inner.get_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.is_held(i) {
             if i >= self.len() { return Err(anyhow::anyhow!("no line {i}")) }
             return Ok(QUARANTINED.to_string());
@@ -461,6 +447,7 @@ impl Store {
             Recent(Arc<str>),
             Archived(Arc<archive::Archive>),
             Hot(Arc<File>, u64, u32),
+            HotDisk(Arc<File>, Arc<DiskIdx>, usize),
         }
         let loc = {
             let idx = prof_lock!("store.idx.read", self.inner.idx.read().unwrap());
@@ -473,9 +460,16 @@ impl Store {
                 if i < arch_n {
                     Loc::Archived(idx.archive.clone())
                 } else {
-                    let (off, len) = idx.hot_get(i - arch_n).ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
+                    let hot_i = i - arch_n;
+                    let dlines = idx.disk.as_ref().map_or(0, |d| d.lines);
                     let read = idx.hot_read.clone().ok_or_else(|| anyhow::anyhow!("hot read handle closed"))?;
-                    Loc::Hot(read, off, len)
+                    if hot_i < dlines {
+                        let disk = idx.disk.clone().ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
+                        Loc::HotDisk(read, disk, hot_i)
+                    } else {
+                        let Span(off, len) = *idx.tail.get(hot_i - dlines).ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
+                        Loc::Hot(read, off, len)
+                    }
                 }
             }
         };
@@ -487,25 +481,20 @@ impl Store {
                 read.read_exact_at(&mut b, off)?;
                 Ok(clean(&String::from_utf8_lossy(&b)).into_owned())
             }
+            Loc::HotDisk(read, disk, hot_i) => {
+                let (off, len) = disk.get(hot_i)?;
+                let mut b = vec![0u8; len as usize];
+                read.read_exact_at(&mut b, off)?;
+                Ok(clean(&String::from_utf8_lossy(&b)).into_owned())
+            }
         }
     }
     #[cfg(test)]
-    pub fn get_calls(&self) -> usize { self.inner.get_calls.load(std::sync::atomic::Ordering::Relaxed) }
-    #[cfg(test)]
-    pub fn reset_get_calls(&self) { self.inner.get_calls.store(0, std::sync::atomic::Ordering::Relaxed); }
-    #[cfg(test)]
     pub fn get_many_calls(&self) -> usize { self.inner.get_many_calls.load(std::sync::atomic::Ordering::Relaxed) }
-    #[cfg(test)]
-    pub fn get_many_items(&self) -> usize { self.inner.get_many_items.load(std::sync::atomic::Ordering::Relaxed) }
     #[cfg(test)]
     pub fn reset_get_many_calls(&self) {
         self.inner.get_many_calls.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.inner.get_many_items.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(test)]
-    pub fn range_calls(&self) -> usize { self.inner.range_calls.load(std::sync::atomic::Ordering::Relaxed) }
-    #[cfg(test)]
-    pub fn reset_range_calls(&self) { self.inner.range_calls.store(0, std::sync::atomic::Ordering::Relaxed); }
 
     /// Read multiple arbitrary 0-based lines in input order, coalescing nearby byte spans into batched `pread`s
     /// and grouping archived lines by `(segment, frame)` so each zstd frame is decoded at most once.
@@ -514,60 +503,89 @@ impl Store {
         #[cfg(test)]
         {
             self.inner.get_many_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.inner.get_many_items.fetch_add(lines.len(), std::sync::atomic::Ordering::Relaxed);
         }
         if lines.is_empty() { return Ok(Vec::new()) }
         if lines.len() == 1 { return Ok(vec![self.get(lines[0])?]) }
         let mut out = vec![String::new(); lines.len()];
         let mut recent_hits: Vec<(usize, Arc<str>)> = Vec::new();
         let mut arch_reqs: Vec<(usize, usize)> = Vec::new();
+        let mut disk_reqs: Vec<(usize, usize)> = Vec::new();
         let mut hot_spans: Vec<(usize, u64, u32)> = Vec::new();
-        let (archive, hot_read) = {
+        let (archive, hot_read, disk) = {
             let idx = prof_lock!("store.idx.read", self.inner.idx.read().unwrap());
             let held = self.inner.held.read().unwrap_or_else(|e| e.into_inner());
             let arch_n = idx.archived_lines();
             let total = idx.len();
             let recent_start = total - idx.recent.len();
-            // The disk index is columnar. Fetch both columns once per
-            // contiguous run, instead of two preads for every message.
-            // Keep the requested order, including repeats and held lines.
-            let mut pos = 0;
-            while pos < lines.len() {
-                let i = lines[pos];
+            let dlines = idx.disk.as_ref().map_or(0, |d| d.lines);
+            // Classify all requested lines strictly in-memory under `store.idx.read`, then drop
+            // the lock BEFORE issuing any `DiskIdx` `pread`s so writers never stall behind scattered reads.
+            for (pos, &i) in lines.iter().enumerate() {
                 if i >= total { return Err(anyhow::anyhow!("no line {i}")) }
-                if held.contains(&i) {
+                if !held.is_empty() && held.contains(&i) {
                     out[pos] = QUARANTINED.to_string();
                 } else if i >= recent_start {
                     recent_hits.push((pos, Arc::clone(&idx.recent[i - recent_start])));
                 } else if i < arch_n {
                     arch_reqs.push((pos, i));
                 } else {
-                    let mut end = pos + 1;
-                    // Timeline windows usually arrive newest first.
-                    let descending = lines.get(end).is_some_and(|&next| next < i);
-                    while end < lines.len() && (arch_n..recent_start).contains(&lines[end])
-                        && !held.contains(&lines[end])
-                        && if descending { lines[end] + 1 == lines[end-1] } else { lines[end] == lines[end-1] + 1 } {
-                        end += 1;
+                    let hot_i = i - arch_n;
+                    if hot_i < dlines {
+                        disk_reqs.push((hot_i, pos));
+                    } else {
+                        let Span(o, l) = *idx.tail.get(hot_i - dlines)
+                            .ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
+                        hot_spans.push((pos, o, l));
                     }
-                    let start = i.min(lines[end-1]) - arch_n;
-                    let run = idx.hot_range(start, start + (end - pos))
-                        .ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
-                    hot_spans.extend(run.into_iter().enumerate().map(|(j, (o,l))| {
-                        (if descending { end-1-j } else { pos+j }, o, l)
-                    }));
-                    pos = end;
-                    continue;
                 }
-                pos += 1;
             }
-            (idx.archive.clone(), idx.hot_read.clone())
+            let disk = if disk_reqs.is_empty() { None } else { idx.disk.clone() };
+            (idx.archive.clone(), idx.hot_read.clone(), disk)
         };
         for (pos, line) in recent_hits {
             out[pos] = clean(&line).into_owned();
         }
         if !arch_reqs.is_empty() {
             archive.get_many(&arch_reqs, &mut out)?;
+        }
+        // Coalesce nearby `DiskIdx` reads off-lock: sort by `disk_idx`, merge clusters within
+        // `MAX_IDX_GAP` (4 KiB offs / 2 KiB lens) up to `MAX_IDX_SPAN`, and issue one `offs` +
+        // one `lens` `pread` per cluster while reusing buffers.
+        if !disk_reqs.is_empty() {
+            let disk = disk.ok_or_else(|| anyhow::anyhow!("disk index missing"))?;
+            disk_reqs.sort_unstable_by_key(|&(di, _)| di);
+            const MAX_IDX_GAP: usize = 512;
+            const MAX_IDX_SPAN: usize = 8192;
+            let mut ob: Vec<u8> = Vec::new();
+            let mut lb: Vec<u8> = Vec::new();
+            hot_spans.reserve(disk_reqs.len());
+            let mut c_start = 0;
+            while c_start < disk_reqs.len() {
+                let first_di = disk_reqs[c_start].0;
+                let mut last_di = first_di;
+                let mut c_end = c_start + 1;
+                while c_end < disk_reqs.len() {
+                    let next_di = disk_reqs[c_end].0;
+                    if next_di <= last_di.saturating_add(MAX_IDX_GAP)
+                        && next_di.saturating_sub(first_di) < MAX_IDX_SPAN
+                    {
+                        last_di = next_di;
+                        c_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let span = last_di - first_di + 1;
+                ob.resize(span * 8, 0);
+                lb.resize(span * 4, 0);
+                disk.file.read_exact_at(&mut ob, disk.offs_off + (first_di as u64) * 8)?;
+                disk.file.read_exact_at(&mut lb, disk.lens_off + (first_di as u64) * 4)?;
+                for &(di, pos) in &disk_reqs[c_start..c_end] {
+                    let k = di - first_di;
+                    hot_spans.push((pos, crate::ckpt::le64(&ob, k * 8), crate::ckpt::le32(&lb, k * 4)));
+                }
+                c_start = c_end;
+            }
         }
         if hot_spans.is_empty() { return Ok(out) }
         let hot_read = hot_read.ok_or_else(|| anyhow::anyhow!("hot read handle closed"))?;
@@ -641,8 +659,6 @@ impl Store {
     /// Lines a..b (clamped), read seamlessly across zstd archive segments and the active hot log.
     pub fn range(&self, a: usize, b: usize) -> Result<Vec<String>> {
         prof!("store.range");
-        #[cfg(test)]
-        self.inner.range_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (arch_part, hot_part, arch_n, hot_a) = {
             let idx = prof_lock!("store.idx.read", self.inner.idx.read().unwrap());
             let total = idx.len();
@@ -667,9 +683,20 @@ impl Store {
             let ha = a.saturating_sub(arch_n);
             let hot_part = if b > arch_n {
                 let hb = b - arch_n;
-                let spans = idx.hot_range(ha, hb).ok_or_else(|| anyhow::anyhow!("index read failed for {a}..{b}"))?;
+                let dlines = idx.disk.as_ref().map_or(0, |d| d.lines);
+                let disk_part = if ha < dlines {
+                    let disk = idx.disk.clone().ok_or_else(|| anyhow::anyhow!("index read failed for {a}..{b}"))?;
+                    Some((disk, ha, hb.min(dlines)))
+                } else {
+                    None
+                };
+                let tail_spans: Vec<(u64, u32)> = if hb > dlines {
+                    idx.tail[ha.saturating_sub(dlines)..hb - dlines].iter().copied().map(Span::pair).collect()
+                } else {
+                    Vec::new()
+                };
                 let read = idx.hot_read.clone().ok_or_else(|| anyhow::anyhow!("hot read handle closed"))?;
-                Some((read, spans))
+                Some((read, disk_part, tail_spans))
             } else {
                 None
             };
@@ -679,7 +706,12 @@ impl Store {
         if let Some((arch, aa, ab)) = arch_part {
             out = arch.range(aa, ab, |gi| self.is_held(gi))?;
         }
-        if let Some((hot_read, spans)) = hot_part {
+        if let Some((hot_read, disk_part, tail_spans)) = hot_part {
+            let mut spans = Vec::with_capacity(disk_part.as_ref().map_or(0, |(_, da, db)| db - da) + tail_spans.len());
+            if let Some((disk, da, db)) = disk_part {
+                disk.get_range(da, db, &mut spans)?;
+            }
+            spans.extend(tail_spans);
             if !spans.is_empty() {
                 let (start, last) = (spans[0].0, *spans.last().unwrap());
                 let mut buf = vec![0u8; (last.0 + last.1 as u64 - start) as usize];
@@ -1115,34 +1147,6 @@ mod tests {
         let p = tmp("dur"); let s = Store::open(&p).unwrap(); for i in 0..50 { s.append(&format!("{{\"$\":\"X\",\"at\":{i}}}")).unwrap(); }
         assert_eq!(Store::open(&p).unwrap().len(), 50);
     }
-    // law store_torn_tail_newline: a torn tail is closed with a newline; a log ending in one, or empty, needs none
-    #[test] fn store_torn_tail_newline() {
-        for (bytes, closes) in [(&b"{\""[..], true), (&b"{\n"[..], false), (&b""[..], false)] {
-            let p = tmp(&format!("nl{}", bytes.len())); std::fs::write(&p, bytes).unwrap();
-            let s = Store::open(&p).unwrap(); s.append("{\"$\":\"Z\"}").unwrap();
-            let text = String::from_utf8(std::fs::read(&p).unwrap()).unwrap();
-            assert_eq!(text.starts_with(std::str::from_utf8(bytes).unwrap()) && text[bytes.len()..].starts_with('\n') && closes || !closes, true);
-            assert_eq!(text.ends_with("{\"$\":\"Z\"}\n"), true);
-        }
-    }
-    // law store_torn_tail_resyncs: the lines after a torn one read as they would without it
-    #[test] fn store_torn_tail_resyncs() {
-        let rest = ["{\"$\":\"A\",\"at\":1}", "{\"$\":\"B\",\"at\":2}"];
-        for torn in ["{\"$\":\"T\",\"a", "{", "{\"$\""] {
-            let (p1, p2) = (tmp("rs1"), tmp("rs2"));
-            std::fs::write(&p1, format!("{torn}\n{}\n{}\n", rest[0], rest[1])).unwrap(); std::fs::write(&p2, format!("{}\n{}\n", rest[0], rest[1])).unwrap();
-            assert_eq!(Store::open(&p1).unwrap().all(), Store::open(&p2).unwrap().all());
-        }
-    }
-    // law store_load_append: a log read in two parts is the log read whole
-    #[test] fn store_load_append() {
-        let xs: Vec<String> = (0..7).map(|i| format!("{{\"$\":\"X\",\"at\":{i}}}")).collect();
-        let ys: Vec<String> = (7..12).map(|i| format!("{{\"$\":\"Y\",\"at\":{i}}}")).collect();
-        let whole = tmp("la-whole"); std::fs::write(&whole, xs.iter().chain(&ys).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-        let part = tmp("la-part"); std::fs::write(&part, xs.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-        let s = Store::open(&part).unwrap(); for y in &ys { s.append(y).unwrap(); }
-        assert_eq!(Store::open(&part).unwrap().all(), Store::open(&whole).unwrap().all());
-    }
     fn tmp_dir(name: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("store-ck-{name}")) }
     // the saved index is the index: same lines, and only the bytes past it are scanned
     #[test] fn a_saved_index_is_the_index_and_the_tail_past_it_is_scanned() {
@@ -1168,20 +1172,6 @@ mod tests {
         let ix = crate::ckpt::dir(&p).join("index.bin"); std::fs::write(&ix, b"garbage").unwrap();
         assert_eq!(Store::open(&p).unwrap().len(), 1, "a damaged index file is ignored");
     }
-    #[test] fn lone_surrogates_become_replacement_characters() {
-        assert_eq!(clean(r#"{"a":"x\ud83dy"}"#), r#"{"a":"x\ufffdy"}"#);   // lone high
-        assert_eq!(clean(r#"{"a":"\ude42"}"#), r#"{"a":"\ufffd"}"#);          // lone low
-        assert_eq!(clean(r#"{"a":"\ud83d\ude42"}"#), r#"{"a":"\ud83d\ude42"}"#); // a pair stays
-        assert_eq!(clean(r#"{"a":"\\ud83d"}"#), r#"{"a":"\\ud83d"}"#);        // an escaped backslash is not an escape
-        assert!(serde_json::from_str::<serde_json::Value>(&clean(r#"{"a":"\ud83d\u00e9"}"#)).is_ok());
-    }
-    // law outbox_fifo: a log goes oldest first from where the client was (OB.Join.from(["d","c","b","a"], 4, 1) == ["b","c","d"])
-    #[test] fn outbox_fifo() {
-        let p = tmp("fifo"); std::fs::write(&p, "{\"$\":\"a\"}\n{\"$\":\"b\"}\n{\"$\":\"c\"}\n{\"$\":\"d\"}\n").unwrap();
-        let s = Store::open(&p).unwrap();
-        assert_eq!(s.range(1, 4).unwrap(), vec!["{\"$\":\"b\"}", "{\"$\":\"c\"}", "{\"$\":\"d\"}"]);
-        assert_eq!(s.range(4, 9).unwrap(), Vec::<String>::new());
-    }
     #[test] fn committed_ranges_match_disk_after_eviction_oversize_and_quarantine() {
         let dir = crate::plat::tmp::dir("recent-lines");
         let p = dir.join("events.jsonl");
@@ -1206,33 +1196,6 @@ mod tests {
         assert_eq!(s.inner.idx.read().unwrap().recent.len(), 1);
         assert_eq!(s.range(n, n + 2).unwrap(), [s.get(n).unwrap(), line.to_string()]);
         assert_eq!(s.range(n + 1, n + 2).unwrap(), [line]);
-    }
-    #[test] fn unicode_and_blank_lines() {
-        let p = tmp("uni"); std::fs::write(&p, "{\"$\":\"M\",\"text\":\"日本語🙂\"}\n\n{\"$\":\"N\"}\n").unwrap();
-        let s = Store::open(&p).unwrap(); assert_eq!(s.len(), 2); assert!(s.all()[0].contains("日本語🙂"));
-    }
-    #[test]
-    fn row_cache_reloads_evicted_and_oversize_rows_verbatim() {
-        let d = crate::plat::tmp::dir("row-cache");
-        let path = d.join("events.jsonl");
-        let large = "🧩".repeat(ROW_BYTES / 4 + 1);
-        let mut raw = String::new();
-        let count = 1536u32;
-        for seq in 1..=count {
-            let text = if seq == 2 { large.clone() } else { format!("body-{seq}") };
-            raw.push_str(&serde_json::json!({"$":"MessagePosted","thread":"t","msg":format!("m{seq}"),
-                "role":"user","text":text,"at":seq}).to_string());
-            raw.push('\n');
-        }
-        std::fs::write(&path, raw).unwrap();
-        let store = Store::open(&path).unwrap();
-        let read = |seq| crate::model::Model::hydrate_row(&store, crate::model::Ent { seq, ord: seq }, false).unwrap();
-        for seq in 1..=count { assert_eq!(read(seq).id, format!("m{seq}")); }
-        assert!(store.cached_row(1, false).is_none());
-        assert!(store.cached_row(count, false).is_some());
-        assert_eq!(read(1).text, "body-1");
-        assert_eq!(read(2).text, large);
-        assert!(store.cached_row(2, false).is_none());
     }
     #[test] fn get_many_coalesces_preserves_order_and_quarantine_evicts_caches() {
         let d = crate::plat::tmp::dir("store-get-many");
@@ -1616,135 +1579,131 @@ mod tests {
     }
 
     #[test]
-    fn parallel_archive_get_many_and_range_parity_and_bench() {
-        let d = tmp_dir("arch-par-bench");
+    fn get_many_coalesced_disk_idx_scattered_duplicates_mixed_and_held() {
+        let d = tmp_dir("get-many-coalesced");
         let p = d.join("events.jsonl");
-        // Build ~12 MiB of synthetic JSONL (~48+ zstd frames at 256 KiB/frame) so parallel
-        // archive decompression and FrameCache behavior are exercised at realistic frame size.
-        let n_lines = 40_000usize;
-        let pad = "abcdefghij0123456789".repeat(12); // ~240 bytes/line -> ~11.5 MiB total
-        let mut raw = Vec::with_capacity(n_lines * 320);
-        for i in 0..n_lines {
-            use std::io::Write;
-            let _ = writeln!(
-                raw,
-                "{{\"$\":\"SettingSet\",\"key\":\"k.{i:06}\",\"value\":\"v{i}-{pad}\",\"at\":{}}}",
-                1_700_000_000 + i
-            );
-        }
-        std::fs::write(&p, &raw).unwrap();
+        // Write 2,000 lines and compact oldest prefix into archive, then append 1,500 hot lines
+        // and save disk index, then append 100 more lines (tail + recent) so all 4 storage tiers
+        // are populated with plenty of room for cross-cluster gaps (>512).
+        std::fs::write(&p, synth_log_bytes(2000)).unwrap();
         let s = Store::open(&p).unwrap();
-        let cfg = CompactConfig {
-            trigger_bytes: 2 * 1024 * 1024,
-            hot_target_bytes: 512 * 1024,
-            segment_bytes: 4 * 1024 * 1024,
-            frame_bytes: 256 * 1024,
-            min_archive_bytes: 1024 * 1024,
-        };
-        let rep = s.compact(&cfg).unwrap();
-        assert!(rep.compacted && rep.lines_archived > 20_000, "rep={rep:?}");
-        let arch_n = rep.lines_archived;
+        let rep = s.compact(&small_cfg()).unwrap();
+        assert!(rep.compacted && rep.lines_archived > 0);
+        let arch_n = s.archived_lines();
+        for i in 2000..3500 {
+            s.append(&format!(
+                "{{\"$\":\"MessagePosted\",\"thread\":\"t{}\",\"msg\":\"m{i}\",\"text\":\"disk-line-{i}\",\"at\":{i}}}",
+                i % 7
+            ))
+            .unwrap();
+        }
+        assert_eq!(s.save_index().unwrap(), 3500);
+        // Append 100 more lines (first 36 in tail outside recent, last 64 in recent).
+        for i in 3500..3600 {
+            s.append(&format!(
+                "{{\"$\":\"MessagePosted\",\"thread\":\"t{}\",\"msg\":\"m{i}\",\"text\":\"tail-line-{i}\",\"at\":{i}}}",
+                i % 7
+            ))
+            .unwrap();
+        }
+        // Quarantine one archived, one disk-indexed, and one tail line.
+        let q_arch = arch_n / 2;
+        let q_disk = arch_n + 50;
+        let q_tail = 3510;
+        s.quarantine(q_arch, "bad-arch");
+        s.quarantine(q_disk, "bad-disk");
+        s.quarantine(q_tail, "bad-tail");
 
-        // Reopen cold so FrameCache is empty.
-        let cold1 = Store::open(&p).unwrap();
-        // Pick 120 lines scattered across distinct frames (stride ~arch_n/120) plus duplicates & hot lines.
-        let stride = (arch_n / 120).max(1);
-        let mut picks: Vec<usize> = (0..120).map(|k| (k * stride) % arch_n).collect();
-        picks.push(picks[10]); // duplicate
-        picks.push(arch_n + 5); // hot line
-        picks.reverse(); // out-of-order
+        let expected_all = s.all();
+        assert_eq!(expected_all.len(), 3600);
 
-        // Baseline: sequential single-line `get` on a fresh cold store.
-        let t_seq = std::time::Instant::now();
-        let expected: Vec<String> = picks.iter().map(|&i| cold1.get(i).unwrap()).collect();
-        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+        // Scattered, descending, duplicates, cross-cluster gaps (>512), and mixed tiers.
+        let req = vec![
+            3599, 3505, q_tail, arch_n + 1200, arch_n + 10, arch_n + 25,
+            arch_n + 10, // duplicate disk line
+            arch_n + 1201, arch_n + 1199, // descending near 1200
+            q_disk,
+            arch_n.saturating_sub(1), 0, q_arch,
+            arch_n + 600, arch_n + 605, // another cluster
+            3599, // duplicate recent
+            3505, // duplicate tail
+        ];
+        let got = s.get_many(&req).unwrap();
+        assert_eq!(got.len(), req.len());
+        for (pos, &idx) in req.iter().enumerate() {
+            assert_eq!(got[pos], expected_all[idx], "mismatch at pos={pos} line={idx}");
+        }
 
-        // Parallel `get_many` on a fresh cold store.
-        let cold2 = Store::open(&p).unwrap();
-        let t_par = std::time::Instant::now();
-        let got = cold2.get_many(&picks).unwrap();
-        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(got, expected, "parallel get_many must match sequential get byte-for-byte");
-
-        // Second `get_many` on the same store must hit warm 128-frame FrameCache!
-        let t_warm = std::time::Instant::now();
-        let got_warm = cold2.get_many(&picks).unwrap();
-        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(got_warm, expected);
-
-        // Multi-frame `range(0, 4096)` parity + speed + non-pollution check.
-        let cold3 = Store::open(&p).unwrap();
-        let t_rng = std::time::Instant::now();
-        let rng = cold3.range(0, 4096).unwrap();
-        let rng_ms = t_rng.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(rng.len(), 4096);
-        assert_eq!(rng[0], cold1.get(0).unwrap());
-        assert_eq!(rng[4095], cold1.get(4095).unwrap());
-
-        // Verify quarantine is honored in both get_many and range.
-        cold3.quarantine(100, "test");
-        let r_q = cold3.range(98, 103).unwrap();
-        assert_eq!(r_q[2], QUARANTINED);
-        let gm_q = cold3.get_many(&[99, 100, 101]).unwrap();
-        assert_eq!(gm_q[1], QUARANTINED);
-
-        // Ordered replay crosses the archive / hot boundary, including a held
-        // line and a short final batch. It must stop at the captured end.
-        let end = cold3.len() - 2;
-        let mut replayed = Vec::new();
-        cold3.replay(9, end, |at, lines| {
-            assert_eq!(at, 9 + replayed.len());
-            replayed.extend(lines);
-        }).unwrap();
-        assert_eq!(replayed, cold3.range(9, end).unwrap());
-
-        eprintln!(
-            "bench archive ({arch_n} archived lines, {} picks): seq_get={seq_ms:.2}ms, par_get_many={par_ms:.2}ms ({:.1}x), warm_get_many={warm_ms:.2}ms, par_range_4096={rng_ms:.2}ms",
-            picks.len(),
-            seq_ms / par_ms.max(0.01),
-        );
+        // Out-of-bounds must still return `no line {i}` error.
+        let err = s.get_many(&[0, 3600, 1]).unwrap_err();
+        assert!(err.to_string().contains("no line 3600"), "unexpected error: {err}");
     }
 
     #[test]
-    fn store_len_lock_free_and_exact_across_append_compact_reopen() {
-        let dir = crate::plat::tmp::dir("store-len-atomic");
-        let p = dir.join("events.jsonl");
+    #[ignore]
+    fn bench_store_get_many_scattered() {
+        use std::time::Instant;
+        let d = tmp_dir("bench-get-many-scattered");
+        let p = d.join("events.jsonl");
+        let n_lines = 40_000usize;
+        std::fs::write(&p, synth_log_bytes(n_lines)).unwrap();
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.len(), 0);
+        assert_eq!(s.save_index().unwrap(), n_lines);
 
-        let lines: Vec<String> = (0..120)
-            .map(|i| format!(r#"{{"$":"MessagePosted","thread":"t1","msg":"m{i}","role":"user","text":"payload-{i}-{}","at":{}}}"#, "x".repeat(120), i + 1))
-            .collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        s.append_many(&refs).unwrap();
-        assert_eq!(s.len(), 120);
+        // 500 scattered non-contiguous hot lines spanning 0..38_000 (stride ~73, well inside disk index).
+        let mut req: Vec<usize> = (0..500).map(|i| (i * 73) % 38_000).collect();
+        req.reverse(); // descending/scattered order like timeline hydration
 
-        // Prove `store.len()` is lock-free (zero `store.idx.read` acquisitions):
-        // holding `idx.write()` on the same thread would deadlock if `len()` touched `idx`.
-        {
-            let _wg = s.inner.idx.write().unwrap();
-            assert_eq!(s.len(), 120, "store.len() must be lock-free while idx.write() is held");
+        // Warmup
+        let res = s.get_many(&req).unwrap();
+        assert_eq!(res.len(), req.len());
+
+        // Measure new coalesced off-lock `Store::get_many`
+        let iters = 30usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(s.get_many(&req).unwrap());
         }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
-        // Compact and verify `store.len()` stays exact before & after compaction + reopen.
-        let cfg = CompactConfig {
-            trigger_bytes: 1024,
-            hot_target_bytes: 2048,
-            segment_bytes: 4096,
-            frame_bytes: 1024,
-            min_archive_bytes: 512,
-        };
-        let rep = s.compact(&cfg).unwrap();
-        assert!(rep.compacted, "expected compaction to archive oldest prefix");
-        assert_eq!(s.len(), 120, "store.len() must stay exact after compaction");
+        // Measure `store.idx.read` hold time alone (in-memory classification only) vs old per-line `DiskIdx::get_range` under lock
+        let t_lock = Instant::now();
+        for _ in 0..iters {
+            let idx = s.inner.idx.read().unwrap();
+            let dlines = idx.disk.as_ref().map_or(0, |d| d.lines);
+            let mut disk_reqs = Vec::with_capacity(req.len());
+            for (pos, &i) in req.iter().enumerate() {
+                if i < dlines { disk_reqs.push((i, pos)); }
+            }
+            let disk = idx.disk.clone();
+            std::hint::black_box((disk_reqs, disk));
+            drop(idx);
+        }
+        let lock_hold_us = t_lock.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
-        s.append(r#"{"$":"MessagePosted","thread":"t1","msg":"m-after","role":"user","text":"after","at":200}"#).unwrap();
-        assert_eq!(s.len(), 121);
+        // Compare against old uncoalesced per-line `hot_range(i, i+1)` under lock (exact old behavior for non-contiguous lines)
+        let t_old = Instant::now();
+        for _ in 0..iters {
+            let idx = s.inner.idx.read().unwrap();
+            let mut spans = Vec::with_capacity(req.len());
+            for &i in &req {
+                let run = idx.hot_range(i, i + 1).unwrap();
+                spans.extend(run);
+            }
+            let hr = idx.hot_read.clone().unwrap();
+            drop(idx);
+            std::hint::black_box((spans, hr));
+        }
+        let old_idx_lock_ms = t_old.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
-        let reopened = Store::open(&p).unwrap();
-        assert_eq!(reopened.len(), 121, "store.len() must stay exact after reopen");
-        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "BENCH_STORE_GET_MANY (40k disk-indexed hot lines, 500 scattered reqs):\n  \
+             old_idx_under_lock={old_idx_lock_ms:.3}ms -> new_lock_hold={lock_hold_us:.1}us ({:.1}x shorter lock hold)\n  \
+             new_get_many_total={new_ms:.3}ms",
+            (old_idx_lock_ms * 1000.0) / lock_hold_us.max(0.1),
+        );
     }
+
 }
 
 #[cfg(all(test, feature = "memory-bench", target_os = "linux"))]

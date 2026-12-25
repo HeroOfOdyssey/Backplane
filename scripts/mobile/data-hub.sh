@@ -53,7 +53,7 @@ if os.environ.get("SEARCH") == "1":
     ev.append({"$":"MessagePosted","thread":"t1","msg":"m3","role":"user","text":"Is the quasar part on this board too?","at":N+2})
 open(H+"/home/events.jsonl","w").write("".join(json.dumps(e,separators=(",",":"))+"\n" for e in ev))
 PY
-  # EXTRA=<file>: more event lines after the seed (test/e2e/ios/cats.sh: an uberbot and a coloured cat)
+  # EXTRA=<file>: more event lines after the seed
   [ -n "${EXTRA:-}" ] && cat "$EXTRA" >> $H/home/events.jsonl
   # STEP models: the console FreeCAD only (the hub tries FreeCAD's GUI first, which hangs headless on this machine: no `freecad` on the hub's PATH, no GUI to find)
   FC=$(command -v freecadcmd || true); mkdir -p $H/fc; [ -n "$FC" ] && printf '#!/bin/sh\nexec %s "$@"\n' "$FC" > $H/fc/freecadcmd && chmod +x $H/fc/freecadcmd && export BACKPLANE_FREECAD=$H/fc/freecadcmd && export PATH=/usr/bin:/bin
@@ -79,5 +79,7 @@ EOF
   tr '\0' '\n' < /proc/$(cat $H/pid)/environ 2>/dev/null | grep -qx "BACKPLANE_AGENTS=$H/bin" || { echo "data-hub: the hub has no BACKPLANE_AGENTS=$H/bin; stopped" >&2; kill "$(cat $H/pid)" 2>/dev/null; rm -f $H/pid; exit 1; }
   curl -s -m3 http://$HOST:$PORT/hello | head -c 160; echo ;;
 link) echo "http://${LINKHOST:-10.0.2.2}:$PORT/#token=$(cat $H/home/token)" ;;
-stop) kill "$(cat $H/pid)" 2>/dev/null || true; rm -f $H/pid; echo stopped ;;
+stop) kill "$(cat $H/pid)" 2>/dev/null || true; rm -f $H/pid
+  # until its scope is gone a start is refused ("already loaded")
+  i=0; while systemctl --user is-active -q bp-data-hub-$PORT.scope && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; echo stopped ;;
 esac

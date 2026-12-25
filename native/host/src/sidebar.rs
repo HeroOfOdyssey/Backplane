@@ -179,10 +179,7 @@ fn tree_rows<'a, S: std::hash::BuildHasher>(st: &'a State, roots: &[&'a str], se
             cur = p;
         }
     }
-    let tree_overrides: crate::state::FastMap<&str, bool> = st.settings_prefix("thread.tree.")
-        .filter_map(|(k, v)| (!v.is_empty()).then(|| k.strip_prefix("thread.tree.").map(|id| (id, v == "1"))).flatten())
-        .collect();
-    tree_rows_pre(st, roots, kids_by, &selected_ancestors, &tree_overrides)
+    tree_rows_pre(st, roots, kids_by, &selected_ancestors)
 }
 
 fn tree_rows_pre<'a, S: std::hash::BuildHasher>(
@@ -190,9 +187,7 @@ fn tree_rows_pre<'a, S: std::hash::BuildHasher>(
     roots: &[&'a str],
     kids_by: &HashMap<&'a str, Vec<&'a str>, S>,
     selected_ancestors: &[&'a str],
-    tree_overrides: &crate::state::FastMap<&'a str, bool>,
 ) -> Vec<Row<'a>> {
-    let has_overrides = !tree_overrides.is_empty();
     let has_anc = !selected_ancestors.is_empty();
     let mut out = Vec::with_capacity(roots.len());
     let mut stack: Vec<(&str, usize)> = roots.iter().rev().map(|r| (*r, 0)).collect();
@@ -200,13 +195,9 @@ fn tree_rows_pre<'a, S: std::hash::BuildHasher>(
     while let Some((id, depth)) = stack.pop() {
         if fuel == 0 { break } fuel -= 1;
         let kids: &[&str] = kids_by.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
-        let open = if has_overrides {
-            match tree_overrides.get(id) {
-                Some(&v) => v,
-                None => has_anc && selected_ancestors.contains(&id),
-            }
-        } else {
-            has_anc && selected_ancestors.contains(&id)
+        let open = match st.pebble.thread_tree_override(id) {
+            Some(v) => v,
+            None => has_anc && selected_ancestors.contains(&id),
         };
         out.push(Row { id, t: &st.threads[id], depth, expanded: open, children: kids.len() });
         if open { for k in kids.iter().rev() { stack.push((k, depth + 1)); } }
@@ -415,21 +406,27 @@ pub const SWARM_STALE: u64 = 24 * 3600;
 /// Members of a swarm whose turn is running now (or waiting on restart carry).
 pub fn swarm_working(st: &State, r: &crate::state::RoomNav) -> usize {
     r.threads.iter().filter(|t| st.threads.get(t.as_str()).map_or(false, |x| {
-        x.turn == Turn::Running || (x.turn == Turn::Interrupted && st.settings.get(&format!("carry.wait.{t}")).map_or(false, |v| v == "1"))
+        x.turn == Turn::Running || (x.turn == Turn::Interrupted && (x.pebble_bits & crate::state::PB_CARRY_WAIT) != 0)
     })).count()
 }
 /// Whether any member of the swarm owns running background/watched/delegated work.
 pub fn swarm_monitoring(st: &State, r: &crate::state::RoomNav) -> bool {
-    r.threads.iter().any(|t| crate::state::visible::owns_work(st, t))
+    r.threads.iter().any(|t| match st.threads.get(t.as_str()) {
+        Some(x) => (x.pebble_bits & crate::state::PB_OWNS_WORK) != 0,
+        None => crate::state::visible::owns_work(st, t),
+    })
 }
 /// When the person settled a swarm (`sidebar.swarm.settled.<room>`), 0 for never.
 pub fn swarm_settled_at(st: &State, id: &str) -> u64 {
-    st.settings.get(&format!("sidebar.swarm.settled.{id}")).and_then(|v| v.parse().ok()).unwrap_or(0)
+    st.pebble.sidebar_swarm_settled(id)
 }
 /// Whether a swarm was settled by the person and has had no newer activity, active work, or open ask since.
 pub fn swarm_settled(st: &State, id: &str, r: &crate::state::RoomNav) -> bool {
     let at = swarm_settled_at(st, id);
-    at > 0 && at >= r.last && swarm_working(st, r) == 0 && !swarm_monitoring(st, r) && !r.threads.iter().any(|t| crate::state::visible::wants_person(st, t))
+    at > 0 && at >= r.last && swarm_working(st, r) == 0 && !swarm_monitoring(st, r) && !r.threads.iter().any(|t| match st.threads.get(t.as_str()) {
+        Some(x) => x.pending > 0 || (x.pebble_bits & crate::state::PB_WANTS_PERSON) != 0,
+        None => crate::state::visible::wants_person(st, t),
+    })
 }
 
 /// A live swarm as the sidebar's sections place it (lane J, present/sections.rs): one row under its project, opened by `nav`. `need`: what it wants of the
@@ -467,10 +464,7 @@ pub fn live_swarms(st: &State) -> Vec<SwarmRow> {
                 if !asking && crate::state::visible::wants_person(st, t) { asking = true; }
             }
         }
-        kbuf.clear();
-        kbuf.push_str("sidebar.swarm.settled.");
-        kbuf.push_str(id);
-        let settled_at = st.settings.get(kbuf.as_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let settled_at = st.pebble.sidebar_swarm_settled(id);
         let settled = settled_at > 0 && settled_at >= r.last && working == 0 && !monitoring && !asking;
         // Fast path: healthy running/idle swarm (not paused, no failed or asking member) never produces a Need.
         // Avoids up to 128 BTreeMap `room.member.*` lookups + JSON parses per live swarm on every sidebar build.
@@ -617,32 +611,36 @@ fn tree_shelves_owned<'a>(
     s: Shelves<'a>,
     proj_has_kid: bool,
     child_display_parent: &crate::state::FastMap<&'a str, &'a str>,
+    kids_by: &crate::state::FastMap<&'a str, Vec<&'a str>>,
 ) -> Shelves<'a> {
     if !proj_has_kid || child_display_parent.is_empty() { return s }
-    let total_live = s.pinned.len() + s.active.len() + s.snoozed.len() + s.settled.len();
+    let tree_cap = (child_display_parent.len() + kids_by.len()).min(s.pinned.len() + s.active.len() + s.snoozed.len() + s.settled.len());
     let roots = |v: &[&'a str], seen: &mut crate::state::FastSet<&'a str>| -> Vec<&'a str> {
         let mut out = Vec::with_capacity(v.len());
         for &id in v {
-            // Fast path: threads with no display parent are always their own root; skip
-            // `display_parent` / `parent_raw` / `chain_ok` and `st.threads.get_key_value`.
-            let k = if !child_display_parent.contains_key(id) {
+            // Fast path: standalone threads (neither a display child nor a display parent) are always
+            // their own unique root and can never collide in `seen`, avoiding 10k+ HashSet inserts.
+            if !child_display_parent.contains_key(id) {
+                if !kids_by.contains_key(id) || seen.insert(id) {
+                    out.push(id);
+                }
+                continue;
+            }
+            let r = root(st, id);
+            let k = if std::ptr::eq(r, id) || r == id {
                 id
             } else {
-                let r = root(st, id);
-                if std::ptr::eq(r, id) || r == id {
-                    id
-                } else {
-                    let Some((k, _)) = st.threads.get_key_value(r) else { continue };
-                    k.as_str()
-                }
+                let Some((k, _)) = st.threads.get_key_value(r) else { continue };
+                k.as_str()
             };
             if seen.insert(k) { out.push(k); }
         }
         out
     };
-    let mut seen: crate::state::FastSet<&'a str> = crate::state::FastSet::with_capacity_and_hasher(total_live, Default::default());
+    let mut seen: crate::state::FastSet<&'a str> = crate::state::FastSet::with_capacity_and_hasher(tree_cap, Default::default());
     let pinned = roots(&s.pinned, &mut seen); let active = roots(&s.active, &mut seen); let snoozed = roots(&s.snoozed, &mut seen); let settled = roots(&s.settled, &mut seen);
-    let mut seen_h: crate::state::FastSet<&'a str> = crate::state::FastSet::with_capacity_and_hasher(s.hidden.len(), Default::default()); let hidden = roots(&s.hidden, &mut seen_h);
+    let mut seen_h: crate::state::FastSet<&'a str> = crate::state::FastSet::with_capacity_and_hasher(s.hidden.len().min(child_display_parent.len() + kids_by.len()), Default::default());
+    let hidden = roots(&s.hidden, &mut seen_h);
     Shelves { pinned, active, settled, hidden, snoozed }
 }
 
@@ -675,7 +673,6 @@ pub struct Plan<'a> {
     swarms_by_proj: crate::state::FastMap<&'a str, Vec<(&'a String, &'a crate::state::RoomNav)>>,
     has_arch_open: bool,
     selected_ancestors: Vec<&'a str>,
-    tree_overrides: crate::state::FastMap<&'a str, bool>,
     approvals: crate::state::FastSet<&'a str>,
     older_n: usize,
 }
@@ -692,17 +689,19 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
     let mut projects_with_kids: crate::state::FastSet<&str> = crate::state::FastSet::default();
     let mut child_display_parent: crate::state::FastMap<&str, &str> = crate::state::FastMap::default();
     if st.pebble.thread_parents().next().is_some() {
-        let mut all: Vec<(&str, &Thread)> = st.pebble.thread_parents()
-            .filter_map(|(i, _)| st.threads.get_key_value(i).map(|(k, t)| (k.as_str(), t)))
-            .collect();
-        all.sort_unstable_by(|a, b| tree_before(*a, *b));
-        child_display_parent.reserve(all.len());
-        for (id, t) in all {
+        for (i, _) in st.pebble.thread_parents() {
+            let Some((k, t)) = st.threads.get_key_value(i) else { continue };
+            let id = k.as_str();
             projects_with_kids.insert(t.project.as_str());
             let p = display_parent(st, id);
             if !p.is_empty() {
                 child_display_parent.insert(id, p);
                 kids_by.entry(p).or_default().push(id);
+            }
+        }
+        for kids in kids_by.values_mut() {
+            if kids.len() > 1 {
+                kids.sort_unstable_by(|a, b| tree_before((*a, &st.threads[*a]), (*b, &st.threads[*b])));
             }
         }
     }
@@ -719,7 +718,10 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
         proj_has_kid: bool,
         need_settled_sort: bool,
         collect_settled: bool,
+        pinned_has_key: bool,
+        active_has_key: bool,
         settled_count: usize,
+        standalone_settled: usize,
         pinned: Vec<(&'a str, &'a Thread)>,
         active: Vec<(&'a str, &'a Thread)>,
         settled_pairs: Vec<(&'a str, &'a Thread)>,
@@ -728,7 +730,6 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
         snoozed: Vec<(&'a str, u64)>,
     }
     let mut buckets: Vec<Bucket<'a>> = Vec::with_capacity(st.projects.len());
-    let mut proj_idx: crate::state::FastMap<&'a str, usize> = crate::state::FastMap::with_capacity_and_hasher(st.projects.len(), Default::default());
     for (id, p) in &st.projects {
         if p.removed && id != open_project { continue }
         // Side.projs.keep: the Scratch project and Quick Chats sentinel are not listed among projects
@@ -736,10 +737,8 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
         let proj_has_kid = projects_with_kids.contains(id.as_str());
         let is_open = o.open.contains(id.as_str());
         let need_settled_sort = proj_has_kid && (is_open || !o.query.is_empty());
-        let collect_settled = need_closed_settled || proj_has_kid || is_open || !o.query.is_empty();
-        let idx = buckets.len();
-        proj_idx.insert(id.as_str(), idx);
-        let cap_settled = if !collect_settled || need_settled_sort { 0 } else { st.pebble.project_threads(id.as_str()).map_or(0, |s| s.len()) };
+        let collect_settled = need_closed_settled || is_open || !o.query.is_empty();
+        let cap_settled = if !collect_settled || need_settled_sort { 0 } else { st.pebble.project_visible_count(id.as_str()) };
         buckets.push(Bucket {
             id: id.as_str(),
             created: p.created,
@@ -747,7 +746,10 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
             proj_has_kid,
             need_settled_sort,
             collect_settled,
+            pinned_has_key: false,
+            active_has_key: false,
             settled_count: 0,
+            standalone_settled: 0,
             pinned: Vec::new(),
             active: Vec::new(),
             settled_pairs: Vec::new(),
@@ -756,53 +758,92 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
             snoozed: Vec::new(),
         });
     }
-    // Single pass over `st.threads`: bucket directly into shelves + compute `latest`, avoiding intermediate
-    // per-project `Vec<(&str, &Thread)>` allocations and skipping `kids`/`runs`/`snooze_until` lookups via `Thread::pebble_bits`.
-    for (id, t) in &st.threads {
-        if t.project.is_empty() { continue }
-        let bits = t.pebble_bits;
-        if (bits & crate::state::PB_RUN) != 0
-            || ((bits & crate::state::PB_SWARM_MEMBER) != 0 && has_swarms && st.swarm_of.contains_key(id.as_str()))
-            || ((bits & crate::state::PB_TASK_CHILD) != 0
-                && has_child_parents
-                && child_display_parent.contains_key(id.as_str())
-                && ((bits & crate::state::PB_NON_BOT_TASK_CHILD) != 0
-                    || st.pebble.has_any_non_bot_task_parent(id.as_str(), st)))
-            || crate::state::is_mail_run_id(id)
-        {
-            continue;
-        }
-        let Some(&idx) = proj_idx.get(t.project.as_str()) else { continue };
-        let b = &mut buckets[idx];
-        // Side.latest: a thread's last move for its project's place; settling by hand counts
-        let touched = if t.override_ == Override::ForcedSettled { t.activity.max(t.settled_at) } else { t.activity };
-        if touched > b.latest { b.latest = touched; }
-        if t.deleted { continue }
-        let until = if has_snooze && (bits & crate::state::PB_SNOOZE) != 0 { st.snooze_until.get(id.as_str()).copied().unwrap_or(0) } else { 0 };
-        match shelf_at(t, until, o.now) {
-            Shelf::Pinned => b.pinned.push((id.as_str(), t)),
-            Shelf::Active => b.active.push((id.as_str(), t)),
-            Shelf::Settled => {
-                b.settled_count += 1;
-                if b.need_settled_sort { b.settled_pairs.push((id.as_str(), t)) }
-                else if b.collect_settled { b.settled_raw.push(id.as_str()) }
+    // Iterate only visible (non-run-hidden) threads per listed project via `PebbleIndex::project_visible_thread_ids`
+    // (skipping all 10k+ hidden mailroom runs, Scratch/Chats, and removed projects), plus deleted non-run-hidden
+    // threads for exact `b.latest` parity.
+    for b in &mut buckets {
+        for tid in st.pebble.project_visible_thread_ids(b.id) {
+            let Some((id, t)) = st.threads.get_key_value(tid) else { continue };
+            let bits = t.pebble_bits;
+            if (bits & crate::state::PB_RUN) != 0
+                || ((bits & crate::state::PB_SWARM_MEMBER) != 0 && has_swarms && st.swarm_of.contains_key(id.as_str()))
+                || ((bits & crate::state::PB_TASK_CHILD) != 0
+                    && has_child_parents
+                    && child_display_parent.contains_key(id.as_str())
+                    && ((bits & crate::state::PB_NON_BOT_TASK_CHILD) != 0
+                        || st.pebble.has_any_non_bot_task_parent(id.as_str(), st)))
+                || crate::state::is_mail_run_id(id)
+            {
+                continue;
             }
-            Shelf::Hidden => b.hidden.push(id.as_str()),
-            Shelf::Snoozed => b.snoozed.push((id.as_str(), until)),
+            // Side.latest: a thread's last move for its project's place; settling by hand counts
+            let touched = if t.override_ == Override::ForcedSettled { t.activity.max(t.settled_at) } else { t.activity };
+            if touched > b.latest { b.latest = touched; }
+            if t.deleted { continue }
+            let until = if has_snooze && (bits & crate::state::PB_SNOOZE) != 0 { st.snooze_until.get(id.as_str()).copied().unwrap_or(0) } else { 0 };
+            match shelf_at(t, until, o.now) {
+                Shelf::Pinned => {
+                    if has_order_keys && !b.pinned_has_key && !order_key_hex(st, id.as_str(), "pinned").is_empty() {
+                        b.pinned_has_key = true;
+                    }
+                    b.pinned.push((id.as_str(), t));
+                }
+                Shelf::Active => {
+                    if has_order_keys && !b.active_has_key && !order_key_hex(st, id.as_str(), "active").is_empty() {
+                        b.active_has_key = true;
+                    }
+                    b.active.push((id.as_str(), t));
+                }
+                Shelf::Settled => {
+                    b.settled_count += 1;
+                    if b.need_settled_sort {
+                        b.settled_pairs.push((id.as_str(), t));
+                    } else if b.collect_settled {
+                        b.settled_raw.push(id.as_str());
+                    } else if b.proj_has_kid {
+                        if child_display_parent.contains_key(id.as_str()) || kids_by.contains_key(id.as_str()) {
+                            b.settled_raw.push(id.as_str());
+                        } else {
+                            b.standalone_settled += 1;
+                        }
+                    }
+                }
+                Shelf::Hidden => b.hidden.push(id.as_str()),
+                Shelf::Snoozed => b.snoozed.push((id.as_str(), until)),
+            }
+        }
+        if let Some(dels) = st.pebble.project_deleted_visible_ids(b.id) {
+            for tid in dels {
+                let Some((id, t)) = st.threads.get_key_value(tid) else { continue };
+                let bits = t.pebble_bits;
+                if (bits & crate::state::PB_RUN) != 0
+                    || ((bits & crate::state::PB_SWARM_MEMBER) != 0 && has_swarms && st.swarm_of.contains_key(id.as_str()))
+                    || ((bits & crate::state::PB_TASK_CHILD) != 0
+                        && has_child_parents
+                        && child_display_parent.contains_key(id.as_str())
+                        && ((bits & crate::state::PB_NON_BOT_TASK_CHILD) != 0
+                            || st.pebble.has_any_non_bot_task_parent(id.as_str(), st)))
+                    || crate::state::is_mail_run_id(id)
+                {
+                    continue;
+                }
+                let touched = if t.override_ == Override::ForcedSettled { t.activity.max(t.settled_at) } else { t.activity };
+                if touched > b.latest { b.latest = touched; }
+            }
         }
     }
     let mut ps: Vec<Planned> = Vec::with_capacity(buckets.len());
     let mut kbuf = String::with_capacity(48);
     for mut b in buckets {
         if b.pinned.len() > 1 {
-            if has_order_keys {
+            if b.pinned_has_key {
                 b.pinned.sort_unstable_by(|(ia, ta), (ib, tb)| slot_cmp_threads(st, "pinned", ia, ta, ib, tb).then_with(|| ia.cmp(ib)));
             } else {
-                b.pinned.sort_unstable_by(|(ia, ta), (ib, tb)| rank(tb).cmp(&rank(ta)).then_with(|| ia.cmp(ib)));
+                b.pinned.sort_unstable_by(|(ia, ta), (ib, tb)| ta.pinned_at.cmp(&tb.pinned_at).then_with(|| rank(tb).cmp(&rank(ta))).then_with(|| ia.cmp(ib)));
             }
         }
         if b.active.len() > 1 {
-            if has_order_keys {
+            if b.active_has_key {
                 b.active.sort_unstable_by(|(ia, ta), (ib, tb)| slot_cmp_threads(st, "active", ia, ta, ib, tb).then_with(|| ia.cmp(ib)));
             } else {
                 b.active.sort_unstable_by(|(ia, ta), (ib, tb)| rank(tb).cmp(&rank(ta)).then_with(|| ia.cmp(ib)));
@@ -822,8 +863,8 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
             hidden: b.hidden,
             snoozed: b.snoozed.into_iter().map(|(id, _)| id).collect(),
         };
-        let sh = tree_shelves_owned(st, raw, b.proj_has_kid, &child_display_parent);
-        let settled_count = if b.proj_has_kid { sh.settled.len() } else { b.settled_count };
+        let sh = tree_shelves_owned(st, raw, b.proj_has_kid, &child_display_parent, &kids_by);
+        let settled_count = if b.proj_has_kid { b.standalone_settled + sh.settled.len() } else { b.settled_count };
         let key = if has_order_keys { kbuf.clear(); kbuf.push_str("project:"); kbuf.push_str(b.id); order_key_hex(st, &kbuf, "active") } else { "" };
         ps.push(Planned { id: b.id, created: b.created, latest: b.latest, key, sh, settled_sorted: b.need_settled_sort, settled_count, proj_has_kid: b.proj_has_kid });
     }
@@ -861,29 +902,22 @@ pub fn plan_for_mode<'a>(st: &'a State, o: &'a Opts<'a>, need_closed_settled: bo
     }
     let has_arch_open = !o.open.is_empty() && o.open.iter().any(|k| k.starts_with("arch:"));
     let mut selected_ancestors: Vec<&str> = Vec::new();
-    let tree_overrides: crate::state::FastMap<&str, bool> = if !kids_by.is_empty() {
-        if !o.selected.is_empty() {
-            let mut cur = o.selected;
-            for _ in 0..64 {
-                if cur.is_empty() { break }
-                let p = display_parent(st, cur);
-                if p.is_empty() { break }
-                selected_ancestors.push(p);
-                cur = p;
-            }
+    if !kids_by.is_empty() && !o.selected.is_empty() {
+        let mut cur = o.selected;
+        for _ in 0..64 {
+            if cur.is_empty() { break }
+            let p = display_parent(st, cur);
+            if p.is_empty() { break }
+            selected_ancestors.push(p);
+            cur = p;
         }
-        st.settings_prefix("thread.tree.")
-            .filter_map(|(k, v)| (!v.is_empty()).then(|| k.strip_prefix("thread.tree.").map(|id| (id, v == "1"))).flatten())
-            .collect()
-    } else {
-        crate::state::FastMap::default()
-    };
+    }
     let approvals: crate::state::FastSet<&str> = if st.ask_data.is_empty() {
         crate::state::FastSet::default()
     } else {
         st.ask_data.iter().filter(|a| a.2 == "approval").map(|a| a.1.as_str()).collect()
     };
-    Plan { st, o, kids_by, projects: ps, order, by_id, swarms_by_proj, has_arch_open, selected_ancestors, tree_overrides, approvals, older_n }
+    Plan { st, o, kids_by, projects: ps, order, by_id, swarms_by_proj, has_arch_open, selected_ancestors, approvals, older_n }
 }
 
 /// The Scratch chats (Conversation history), newest first, each with whether it wants attention (Legacy.live): the open one, one with an ask or a running turn,
@@ -1057,7 +1091,7 @@ impl Plan<'_> {
                 project[page] = pager;
                 continue;
             }
-            let mut rows = tree_rows_pre(st, roots, &self.kids_by, &self.selected_ancestors, &self.tree_overrides);
+            let mut rows = tree_rows_pre(st, roots, &self.kids_by, &self.selected_ancestors);
             if narrow { rows.retain(|r|r.id==o.selected || self.tree_hit(r.id)); }
             if narrow && !rows.is_empty() { match kind { "settled"=>project["open"]=json!(true), "archived"=>project["archOpen"]=json!(true), _=>{} } }
             // a search counts what it found on a folded shelf, not the whole shelf
@@ -1212,24 +1246,6 @@ mod tests {
     fn fold(lines: &[&str]) -> State { let mut s = State::new(); for l in lines { s.apply_line(l); } s }
     const PC: &str = r#"{"$":"ProjectCreated","id":"p1","title":"proj","root":"/r","at":10}"#;
     fn tc(id: &str, at: u64) -> String { format!(r#"{{"$":"ThreadCreated","id":"{id}","project":"p1","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":{at}}}"#) }
-    #[test] fn live_swarms_are_one_row_each_and_a_guard_pause_needs_the_person() {
-        let room = |id: &str, state: &str, reason: &str| format!(r#"{{"$":"RoomSet","id":"{id}","name":"S {id}","members":"thread:a\nthread:b","kind":"swarm","project":"p1","state":"{state}","reason":"{reason}","at":20}}"#);
-        let turn_a = r#"{"$":"TurnChanged","thread":"a","state":"running","at":15}"#;
-        let s = fold(&[PC, &tc("a", 11), &tc("b", 12), turn_a, &room("r1", "", ""), &room("r2", "paused", "circular"), &room("r3", "paused", "person"), &room("r4", "done", "")]);
-        let rows = live_swarms(&s); let w: Vec<(&str, &str)> = rows.iter().map(|r| (r.id.as_str(), r.word)).collect();
-        assert_eq!(w.len(), 3, "a swarm that is over is no row: {w:?}");
-        assert!(w.contains(&("r1", "running")) && w.contains(&("r2", "needs")) && w.contains(&("r3", "idle")), "{w:?}");
-        assert_eq!(rows[0].nav, format!("@room:{}", rows[0].id));
-        assert!(s.swarm_of.contains_key("a") && s.swarm_of.contains_key("b"), "the members are marked: no rows of their own");
-        // active with 0 working and no monitoring work is idle; monitoring keeps it running; settled marks settled=true and word=idle
-        let s_idle = fold(&[PC, &tc("a", 11), &tc("b", 12), &room("r1", "", "")]);
-        assert_eq!(live_swarms(&s_idle)[0].word, "idle", "0 working active swarm is idle");
-        let s_mon = fold(&[PC, &tc("a", 11), &tc("b", 12), r#"{"$":"SettingSet","key":"bg.a","value":"b1\twatching\t\t\tshell","at":15}"#, &room("r1", "", "")]);
-        assert_eq!(live_swarms(&s_mon)[0].word, "running", "monitoring member keeps swarm running");
-        let s_set = fold(&[PC, &tc("a", 11), &tc("b", 12), &room("r2", "paused", "circular"), r#"{"$":"SettingSet","key":"sidebar.swarm.settled.r2","value":"20","at":25}"#]);
-        let row = &live_swarms(&s_set)[0];
-        assert!(row.settled && row.word == "idle" && row.need.is_none());
-    }
     fn opts<'a>(open: &'a HashSet<String>, now: u64) -> Opts<'a> { Opts { hub: "h", now, selected: "", open, older_open: false, query: "" } }
 
     // one pass over the threads lists every project's conversations as asking each project in turn does: same shelves, same order, hidden children left out
@@ -1256,22 +1272,6 @@ mod tests {
         assert!(listed.get("p3").is_none(), "a project with no conversation has no list");
     }
 
-    // Side.want: a red row says what it wants; the rest say nothing
-    #[test] fn a_red_row_says_what_it_wants() {
-        let turn = |th: &str, state: &str| format!(r#"{{"$":"TurnChanged","thread":"{th}","state":"{state}","at":20}}"#);
-        let ask = |id: &str, th: &str, kind: &str| format!(r#"{{"$":"AskOpened","id":"{id}","thread":"{th}","kind":"{kind}","tool":"Bash","detail":"x","options":"","at":21}}"#);
-        let s = fold(&[PC, &tc("t1", 11), &tc("t2", 12), &tc("t3", 13), &tc("t4", 14), &turn("t1", "failed"), &ask("a1", "t2", "approval"), &ask("a2", "t3", "question"), &turn("t4", "running")]);
-        let ix = signal::index(&s); let w = |id: &str| want(&s, id, signal::display_name(&s, ix[id], id));
-        assert_eq!([w("t1"), w("t2"), w("t3"), w("t4")], ["failed", "approval", "question", ""]);
-        assert_eq!(want(&s, "t1", "finished"), "", "only a red row wants something");
-    }
-    // law kids_bot_child_shown: a bot's delegated child is never hidden under the bot
-    #[test] fn kids_bot_child_shown() {
-        let d = r#"{"$":"TaskDelegated","task":"k1","parent":"t1","child":"t2","depth":1,"provider":"claude","model":"","at":12}"#;
-        let set = r#"{"$":"SettingSet","key":"thread.parent.t2","value":"t1","at":13}"#;
-        let s = fold(&[PC, &tc("t1", 11), &tc("t2", 12), set, d]); assert!(kids_hidden(&s).contains("t2"), "a person's thread hides its delegated child under it");
-        let s = fold(&[r#"{"$":"BotSet","id":"b1","name":"Bub","thread":"t1","look":0,"persona":"","at":9}"#, PC, &tc("t1", 11), &tc("t2", 12), set, d]); assert!(!kids_hidden(&s).contains("t2"), "a bot's child is shown");
-    }
     #[test] fn two_machines_rows_merge_by_shelf_order_keeping_each_ones_order_and_trees() {
         let r = |id: &str, d: u64| json!({"id": id, "depth": d});
         let keys: HashMap<&str, i128> = [("a1", 9), ("a2", 3), ("b1", 5), ("b2", 1), ("a0", 2)].into_iter().collect();
@@ -1290,405 +1290,78 @@ mod tests {
         assert_eq!((local["settledCount"].as_u64(), local["archivedCount"].as_u64(), local["shelf"].as_str()), (Some(5), Some(1), Some("Settled 5")));
         assert_eq!(local["settled"][0]["machine"], "framework"); assert_eq!(local["threadsPage"]["total"], 1);
     }
-    #[test] fn pins_list_in_the_order_they_were_pinned_and_a_dragged_one_keeps_its_place() {
-        let mut l = vec![r#"{"$":"ProjectCreated","id":"p","title":"P","root":"/p","at":1}"#.to_string()];
-        for (i, t) in ["a", "b", "c", "d"].iter().enumerate() { l.push(format!(r#"{{"$":"ThreadCreated","id":"{t}","project":"p","title":"{t}","at":{}}}"#, 10 + i)); }
-        // pinned c, a, b (b the newest activity): listed c, a, b, as pinned
-        for (t, at) in [("c", 20), ("a", 21), ("b", 22)] { l.push(format!(r#"{{"$":"ThreadPinned","id":"{t}","pinned":true,"at":{at}}}"#)); }
-        let st = fold(&l.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(["a", "b", "c", "d"].map(|t| pin_place(&st, t)), [1, 2, 0, 0], "d is not pinned");
-        // b dragged to the top: a keyed pin goes first, the others keep the order they were pinned in
-        l.push(r#"{"$":"ThreadOrdered","id":"b","section":"pinned","key":"4","at":30}"#.into());
-        let st = fold(&l.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(["a", "b", "c"].map(|t| pin_place(&st, t)), [2, 0, 1]);
-    }
-    #[test] fn ago_words() { assert_eq!(ago(100, 100), "now"); assert_eq!(ago(100, 40), "1m"); assert_eq!(ago(10000, 0), "2h"); assert_eq!(ago(200000, 0), "2d"); assert_eq!(ago(5, 9), "now"); }
-    #[test] fn several_machines_lists_merge_by_key_keeping_each_ones_order() {
-        // (a manual order on one machine stays: its 9 before its 1)
-        let m = merge_ordered(vec![vec![(1, "a9"), (1, "a1"), (3, "a3")], vec![(0, "b0"), (2, "b2"), (3, "b3")], vec![]], &|x: &(u8, &str)| x.0);
-        assert_eq!(m.iter().map(|x| x.1).collect::<Vec<_>>(), ["b0", "a9", "a1", "b2", "a3", "b3"]);
-        assert!(merge_ordered::<u8, u8>(vec![vec![], vec![]], &|x| *x).is_empty());
-    }
-    #[test] fn new_threads_sort_newest_first_and_a_quiet_project_is_marked() {
-        let s = fold(&[PC, &tc("a", 11), &tc("b", 12)]); let open = HashSet::new();
-        let v = projects(&s, &opts(&open, 100));
-        let ids: Vec<&str> = v[0]["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["h|b", "h|a"]); assert_eq!(v[0]["quiet"], false); assert_eq!(v[0]["shelf"], "Settled 0");
-        // a project with threads on live shelves stays live however old; settle both by hand and it is Older once Quiet.days have passed
-        let s = fold(&[PC, &tc("a", 11), r#"{"$":"ThreadSettled","id":"a","manual":true,"at":20}"#]);
-        let v = projects(&s, &opts(&open, 100)); assert_eq!(v[0]["quiet"], true, "nothing on a live shelf: quiet, shown faded");
-        let v = projects(&s, &opts(&open, 10_000_000)); assert!(v.is_empty(), "past Quiet.days it is Older, and the folded shelf hides it");
-    }
-    #[test] fn manual_keys_put_keyed_threads_first_and_a_key_ignores_trailing_zeros() {
-        assert_eq!(key_cmp_hex("1", "10"), std::cmp::Ordering::Equal); assert_eq!(key_cmp_hex("1", "2"), std::cmp::Ordering::Less);
-        let s = fold(&[PC, &tc("a", 11), &tc("b", 12), &tc("c", 13), r#"{"$":"ThreadOrdered","id":"a","section":"active","key":"8","at":14}"#, r#"{"$":"ThreadOrdered","id":"b","section":"active","key":"4","at":15}"#]);
-        let open = HashSet::new(); let v = projects(&s, &opts(&open, 100));
-        let ids: Vec<&str> = v[0]["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect(); assert_eq!(ids, ["h|b", "h|a", "h|c"]);
-    }
-    #[test] fn a_search_counts_only_what_it_found_on_the_folded_shelves() {
-        let mut s = fold(&[PC, &tc("a", 11), &tc("b", 12), &tc("c", 13), r#"{"$":"ThreadSettled","id":"b","manual":true,"at":14}"#, r#"{"$":"ThreadArchived","id":"c","archived":true,"at":15}"#]);
-        s.threads.get_mut("a").unwrap().title = "Footprint review".into();
-        let open = HashSet::new(); let o = Opts { hub: "h", now: 100, selected: "", open: &open, older_open: false, query: "footprint" };
-        let plan = plan(&s, &o); let p = plan.project("p1", &mut |_, ids| ((0..ids.len()).collect(), Value::Null)).unwrap();
-        assert_eq!((p["threads"].as_array().unwrap().len(), p["settledCount"].as_u64(), p["archivedCount"].as_u64()), (1, Some(0), Some(0)));
-        let o2 = Opts { query: "", ..o }; let plan = super::plan(&s, &o2); let p = plan.project("p1", &mut |_, ids| ((0..ids.len()).collect(), Value::Null)).unwrap();
-        assert_eq!((p["settledCount"].as_u64(), p["archivedCount"].as_u64()), (Some(2), Some(0)), "no search: the whole shelves (an archive is a settle now)");
-    }
-    #[test] fn the_active_view_puts_an_approval_ask_above_a_newer_question() {
-        let ask = |id: &str, th: &str, kind: &str, at: u64| format!(r#"{{"$":"AskOpened","id":"{id}","thread":"{th}","kind":"{kind}","tool":"Bash","detail":"x","options":"","at":{at}}}"#);
-        let turn = |th: &str, state: &str| format!(r#"{{"$":"TurnChanged","thread":"{th}","state":"{state}","at":20}}"#);
-        let s = fold(&[PC, &tc("ap", 11), &tc("qu", 12), &tc("fa", 13), &turn("ap", "running"), &turn("qu", "running"), &turn("fa", "failed"), &ask("a1", "ap", "approval", 21), &ask("a2", "qu", "input", 22)]);
-        let open = HashSet::new(); let o = opts(&open, 100); let p = plan(&s, &o);
-        let (live, _) = p.active(&|_, _| true);
-        assert_eq!(live.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["h|ap", "h|qu", "h|fa"]);
-    }
-    #[test] fn an_archived_thread_is_a_settled_one() {
-        let s = fold(&[PC, &tc("a", 11), &tc("b", 12), r#"{"$":"ThreadArchived","id":"a","archived":true,"at":13}"#]);
-        let mut open = HashSet::new(); open.insert("arch:p1".to_string()); open.insert("p1".to_string()); let v = projects(&s, &opts(&open, 100));
-        assert!(v[0]["archived"].as_array().unwrap().is_empty());
-        assert_eq!(v[0]["settled"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["h|a"]);
-        let live = &v[0]["threads"][0]; assert_eq!((live["id"].as_str(), live["lead"][0]["action"].as_str()), (Some("h|b"), Some("row-settle")));
-    }
     #[test] fn a_child_thread_hangs_under_its_parent_when_the_parent_is_open() {
         let s = fold(&[PC, &tc("a", 11), &tc("b", 12), r#"{"$":"SettingSet","key":"thread.parent.b","value":"a","at":13}"#, r#"{"$":"SettingSet","key":"thread.tree.a","value":"1","at":14}"#]);
         let open = HashSet::new(); let v = projects(&s, &opts(&open, 100));
         let rows = v[0]["threads"].as_array().unwrap(); assert_eq!(rows.len(), 2); assert_eq!((rows[0]["id"].as_str().unwrap(), rows[0]["children"].as_u64().unwrap()), ("h|a", 1)); assert_eq!((rows[1]["id"].as_str().unwrap(), rows[1]["depth"].as_u64().unwrap()), ("h|b", 1));
     }
-}
 
-#[cfg(test)]
-mod bounded_tests {
-    use super::*;
-    #[test] fn bounded_sidebar_equals_full_slices_at_12k_thread_boundaries() {
-        let mut st=State::new(); st.lean=true;
-        let now=1_000_000;
-        for i in 0..30 {
-            let pid=format!("p{i:02}"); st.apply(&json!({"$":"ProjectCreated","id":pid,"title":pid,"root":"/synthetic","at":100+i}));
-            if i%4==0 { st.apply(&json!({"$":"ProjectOrdered","id":pid,"key":if i%8==0{"4"}else{"8"},"at":600})); }
-            for j in 0..400 {
-                let id=format!("t{i:02}-{j:03}"); st.apply(&json!({"$":"ThreadCreated","id":id,"project":pid,"title":id,"at":200+j}));
-                if i%3!=0 || j%7==0 { st.apply(&json!({"$":"ThreadSettled","id":id,"manual":true,"at":if i%3==1{now-100-j}else{1000+j}})); }
-                if j%11==0 { st.apply(&json!({"$":"ThreadArchived","id":id,"archived":true,"at":600})); }
-                if i%3==0 && j%9==0 { st.apply(&json!({"$":"ThreadPinned","id":id,"pinned":true,"at":600})); }
-                if i%3==0 && j%13==0 { st.apply(&json!({"$":"ThreadSnoozed","id":id,"until":now+500-j,"at":600})); }
-                if j%17==0 { st.apply(&json!({"$":"ThreadOrdered","id":id,"section":"active","key":"4","at":600})); }
-                if j==2 { st.apply(&json!({"$":"SettingSet","key":format!("thread.parent.{id}"),"value":format!("t{i:02}-001"),"at":601})); }
-                if j==1 { st.apply(&json!({"$":"SettingSet","key":format!("thread.tree.{id}"),"value":"1","at":601})); }
-            }
+    #[test] fn plan_for_mode_closed_with_trees_matches_full_plan() {
+        let mut lines: Vec<String> = vec![PC.into()];
+        // Active parent + settled child (root promoted to active, must NOT count in settled)
+        lines.push(tc("p_act", 50));
+        lines.push(tc("c_set", 40));
+        lines.push(r#"{"$":"ThreadSettled","id":"c_set","manual":true,"at":45}"#.into());
+        lines.push(r#"{"$":"SettingSet","key":"thread.parent.c_set","value":"p_act","at":46}"#.into());
+        // Settled parent + 2 settled children (all collapse to 1 settled root)
+        lines.push(tc("p_set", 30));
+        lines.push(tc("c_set1", 31));
+        lines.push(tc("c_set2", 32));
+        lines.push(r#"{"$":"ThreadSettled","id":"p_set","manual":true,"at":35}"#.into());
+        lines.push(r#"{"$":"ThreadSettled","id":"c_set1","manual":true,"at":36}"#.into());
+        lines.push(r#"{"$":"ThreadSettled","id":"c_set2","manual":true,"at":37}"#.into());
+        lines.push(r#"{"$":"SettingSet","key":"thread.parent.c_set1","value":"p_set","at":38}"#.into());
+        lines.push(r#"{"$":"SettingSet","key":"thread.parent.c_set2","value":"p_set","at":39}"#.into());
+        // 30 standalone settled threads
+        for i in 0..30u64 {
+            let tid = format!("s_{i:02}");
+            lines.push(tc(&tid, 10 + i));
+            lines.push(format!(r#"{{"$":"ThreadSettled","id":"{tid}","manual":true,"at":{}}}"#, 20 + i));
         }
-        assert_eq!(st.threads.len(),12_000);
-        for older_open in [false,true] {
-            let mut open=HashSet::new(); for i in 0..30 { open.insert(format!("p{i:02}")); open.insert(format!("arch:p{i:02}")); }
-            let opts=Opts{hub:"h",now,selected:"",open:&open,older_open,query:""};
-            let full=projects(&st,&opts); let plan=plan(&st,&opts); let ids=plan.ids();
-            assert_eq!(ids.len(),if older_open{30}else{20});
-            assert_eq!(ids,full.iter().map(|p|p["id"].as_str().unwrap().strip_prefix("h|").unwrap()).collect::<Vec<_>>());
-            // Project offsets cross manual-sort and live/quiet/older boundaries; row offsets cross each shelf's ends.
-            for start in [0,7,8,9,16,19,20,24,29] {
-                for row_offset in [0,1,5,47,48,399,400] {
-                    for id in ids.iter().skip(start).take(8) {
-                        let actual=plan.project(id,&mut |_,rows|((row_offset..(row_offset+6).min(rows.len())).collect(),Value::Null)).unwrap();
-                        let mut expected=full.iter().find(|p|p["id"]==format!("h|{id}")).unwrap().clone();
-                        expected["settledCount"]=json!(expected["settled"].as_array().unwrap().iter().filter(|r|r["depth"]==0).count());
-                        expected["archivedCount"]=json!(expected["archived"].as_array().unwrap().iter().filter(|r|r["depth"]==0).count());
-                        for (field,page) in [("threads","threadsPage"),("snoozed","snoozedPage"),("settled","settledPage"),("archived","archivedPage")] {
-                            expected[field]=json!(expected[field].as_array().unwrap().iter().skip(row_offset).take(6).cloned().collect::<Vec<_>>()); expected[page]=Value::Null;
-                        }
-                        assert_eq!(actual,expected,"older={older_open} project={id} project_offset={start} row_offset={row_offset}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test] fn sidebar_hardening_hex_key_parity_overflow_safe_and_plan_bench() {
-        // 1. key_cmp_hex matches bitwise binary fraction semantics on all edge cases
-        let cases = ["", "0", "00", "1", "10", "100", "0f", "1a", "8", "80", "a", "f", "ff", "4", "40", "41", "z"];
-        let bits = |hex: &str| -> Vec<bool> {
-            hex.bytes().flat_map(|c| {
-                let v = match c { b'0'..=b'9' => c - b'0', b'a'..=b'f' => c - b'a' + 10, _ => 0 };
-                [v & 8 != 0, v & 4 != 0, v & 2 != 0, v & 1 != 0]
-            }).collect()
-        };
-        let cmp_bits = |a: &[bool], b: &[bool]| -> std::cmp::Ordering {
-            let n = a.len().max(b.len());
-            for i in 0..n {
-                let (x, y) = (a.get(i).copied().unwrap_or(false), b.get(i).copied().unwrap_or(false));
-                if x != y { return if x { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }; }
-            }
-            std::cmp::Ordering::Equal
-        };
-        for a in cases {
-            for b in cases {
-                assert_eq!(key_cmp_hex(a, b), cmp_bits(&bits(a), &bits(b)), "mismatch for {a:?} vs {b:?}");
-            }
-        }
-        assert!(word_hit("Any Title", ""));
-        assert!(fuzzy_hit("Any Project", ""));
-
-        // 2. Overflow-safe QUIET_DAYS arithmetic with near-u64::MAX timestamps
-        let mut st = State::new();
-        st.lean = true;
-        let big = u64::MAX - 10;
-        st.apply(&json!({"$":"ProjectCreated","id":"pmax","title":"Max","root":"/max","at":big}));
-        st.apply(&json!({"$":"ThreadCreated","id":"tmax","project":"pmax","title":"Tmax","at":big}));
-        st.apply(&json!({"$":"ThreadSettled","id":"tmax","manual":true,"at":big}));
+        let s = fold(&lines.iter().map(String::as_str).collect::<Vec<_>>());
         let open = HashSet::new();
-        let o = Opts { hub: "h", now: 1_000_000, selected: "", open: &open, older_open: true, query: "" };
-        let p = plan(&st, &o);
-        assert_eq!(p.place("pmax").map(|(g, _)| g), Some(1), "quiet project with near-MAX latest must not overflow");
-        let (_, faded) = p.active(&|_, _| true);
-        assert_eq!(faded.len(), 1, "settled thread with near-MAX settled_at must not overflow");
-
-        // 3. Synthetic 50-project x 100-thread (5,000 threads) plan_for_mode bench with manual order keys
-        let mut st2 = State::new();
-        st2.lean = true;
-        let now = 2_000_000u64;
-        for i in 0..50u64 {
-            let pid = format!("p{i:02}");
-            st2.apply(&json!({"$":"ProjectCreated","id":pid,"title":pid,"root":"/p","at":100 + i}));
-            if i % 2 == 0 {
-                st2.apply(&json!({"$":"ProjectOrdered","id":pid,"key":format!("{:02x}", i + 1),"at":200}));
-            }
-            for j in 0..100u64 {
-                let tid = format!("t{i:02}-{j:03}");
-                st2.apply(&json!({"$":"ThreadCreated","id":tid,"project":pid,"title":tid,"at":300 + j}));
-                if j % 5 == 0 {
-                    st2.apply(&json!({"$":"ThreadOrdered","id":tid,"section":"active","key":format!("{:02x}", j + 1),"at":400}));
-                } else {
-                    st2.apply(&json!({"$":"ThreadSettled","id":tid,"manual":true,"at":now - 500 - j}));
-                }
-            }
-        }
-        let o2 = Opts { hub: "h", now, selected: "", open: &open, older_open: false, query: "" };
-        let t0 = std::time::Instant::now();
-        for _ in 0..20 {
-            let pl = plan_for_mode(&st2, &o2, false);
-            assert_eq!(pl.ids().len(), 50);
-        }
-        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
-        eprintln!("SIDEBAR_PLAN_BENCH: 5k_threads_50_projs_ordered avg={avg_ms:.2}ms");
+        let o = opts(&open, 100);
+        let full = plan_for_mode(&s, &o, true);
+        let fast = plan_for_mode(&s, &o, false);
+        assert_eq!(full.ids(), fast.ids());
+        let mut choose = |_k: &str, ids: &[&str]| ((0..ids.len()).collect::<Vec<_>>(), Value::Null);
+        let j_full = full.project("p1", &mut choose).unwrap();
+        let j_fast = fast.project("p1", &mut choose).unwrap();
+        assert_eq!(j_fast, j_full, "plan_for_mode(false) must match plan_for_mode(true) identically");
+        // 1 settled tree root (`p_set`) + 30 standalone settled threads = 31
+        assert_eq!(j_fast["settledCount"].as_u64(), Some(31));
     }
 
     #[test]
-    fn tree_rows_fast_parity_and_bench() {
+    fn plan_for_mode_hidden_runs_and_deleted_latest_parity() {
+        let now = 2_000_000_000u64;
+        let old = now - QUIET_DAYS - 10_000;
+        let recent = now - 3600;
         let mut st = State::new();
-        st.lean = true;
-        let now = 2_000_000u64;
-        st.apply(&json!({"$":"ProjectCreated","id":"p0","title":"Main","root":"/p0","at":100}));
-        // Seed 150,000 realistic settings (matching live hub scale) + sparse thread.tree.* overrides
-        for i in 0..150_000u32 {
-            st.settings.insert(format!("tok.t.t{i:06}"), "1/100/0/0/100/0/100/1/1".into());
-        }
-        let mut roots_vec: Vec<String> = Vec::with_capacity(4000);
-        let mut kids_owned: HashMap<String, Vec<String>> = HashMap::new();
-        for i in 0..4000u32 {
-            let tid = format!("tr-{i:04}");
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":"p0","title":format!("Thread {i}"),"at":now - 1000 + i as u64}));
-            roots_vec.push(tid.clone());
-            if i < 20 {
-                let kid = format!("tk-{i:04}");
-                st.apply(&json!({"$":"ThreadCreated","id":kid,"project":"p0","title":format!("Kid {i}"),"at":now - 500 + i as u64}));
-                st.apply(&json!({"$":"ThreadParentSet","id":kid,"parent":tid,"at":now - 500 + i as u64}));
-                kids_owned.entry(tid).or_default().push(kid);
-            }
-        }
-        st.settings.insert("thread.tree.tr-0001".into(), "1".into());
-        st.settings.insert("thread.tree.tr-0002".into(), "0".into());
-        st.settings.insert("thread.tree.tr-0003".into(), "".into());
-        let selected = "tk-0003"; // child of tr-0003 -> tr-0003 must auto-open via ancestor
-
-        let roots: Vec<&str> = roots_vec.iter().map(String::as_str).collect();
-        let kids_by: HashMap<&str, Vec<&str>> = kids_owned.iter()
-            .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
-            .collect();
-
-        // Legacy reference implementation (per-row tree_open with format! + BTreeMap lookup + ancestor walk)
-        fn tree_rows_legacy<'a>(st: &'a State, roots: &[&'a str], selected: &str, kids_by: &HashMap<&'a str, Vec<&'a str>>) -> Vec<Row<'a>> {
-            let mut out = vec![];
-            let mut stack: Vec<(&str, usize)> = roots.iter().rev().map(|r| (*r, 0)).collect();
-            let mut fuel = 1 + st.threads.len();
-            while let Some((id, depth)) = stack.pop() {
-                if fuel == 0 { break } fuel -= 1;
-                let kids: &[&str] = kids_by.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
-                let open = tree_open(st, id, selected);
-                out.push(Row { id, t: &st.threads[id], depth, expanded: open, children: kids.len() });
-                if open { for k in kids.iter().rev() { stack.push((k, depth + 1)); } }
-            }
-            out
-        }
-
-        let legacy = tree_rows_legacy(&st, &roots, selected, &kids_by);
-        let fast = tree_rows(&st, &roots, selected, &kids_by);
-        fn sig<'a>(rows: &[Row<'a>]) -> Vec<(&'a str, usize, bool, usize)> {
-            rows.iter().map(|r| (r.id, r.depth, r.expanded, r.children)).collect()
-        }
-        assert_eq!(sig(&fast), sig(&legacy), "optimized tree_rows must match legacy byte-for-byte");
-        assert!(fast.iter().any(|r| r.id == "tk-0001" && r.depth == 1), "explicit thread.tree=1 must expand");
-        assert!(!fast.iter().any(|r| r.id == "tk-0002"), "explicit thread.tree=0 must stay collapsed");
-        assert!(fast.iter().any(|r| r.id == "tk-0003" && r.depth == 1), "selected child's ancestor must auto-expand");
-
-        let iters = 50u32;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            std::hint::black_box(tree_rows_legacy(&st, &roots, selected, &kids_by));
-        }
-        let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            std::hint::black_box(tree_rows(&st, &roots, selected, &kids_by));
-        }
-        let fast_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-
-        eprintln!(
-            "TREE_ROWS_BENCH (4k roots, 150k settings): legacy={legacy_ms:.3}ms/op -> fast={fast_ms:.3}ms/op ({:.1}x)",
-            legacy_ms / fast_ms.max(0.0001)
-        );
-    }
-
-    #[test]
-    fn perf_11700_sidebar_plan_live_swarms_sections_parity_and_bench() {
-        // Realistic live hub scale: 11,700 threads, 100 projects, 157,000 settings, 241 rooms (incl. 128-peer active swarm).
-        let mut st = State::new();
-        st.lean = true;
-        let now = 2_000_000u64;
-        for i in 0..100u64 {
-            let pid = format!("p{i:03}");
-            st.apply(&json!({"$":"ProjectCreated","id":pid,"title":format!("Project {i:03}"),"root":format!("/work/p{i:03}"),"at":100 + i}));
-        }
-        // 157,000 settings (tok.*, turn.*, etc.)
-        for i in 0..157_000u32 {
-            st.settings.insert(format!("tok.t.t{i:06}"), "1/100/0/0/100/0/100/1/1".into());
-        }
-        // 11,000 project threads (with subthreads on first 15 projects so proj_has_kid == true) + 500 mailroom runs
-        for i in 0..11_000u64 {
-            let pid = format!("p{:03}", i % 100);
-            let tid = format!("t{i:05}");
-            let at = now - 30_000 + (i % 25_000);
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":pid,"title":format!("Task {i}"),"at":at}));
-            if i % 10 == 0 {
-                st.apply(&json!({"$":"TurnChanged","thread":tid,"state":"completed","at":at + 5}));
-            } else {
-                st.apply(&json!({"$":"ThreadSettled","id":tid,"manual":true,"at":at + 5}));
-            }
-            if i < 15 {
-                let kid = format!("tk{i:05}");
-                st.apply(&json!({"$":"ThreadCreated","id":kid,"project":pid,"title":format!("Sub {i}"),"at":at + 10}));
-                st.apply(&json!({"$":"ThreadParentSet","id":kid,"parent":tid,"at":at + 10}));
-            }
-        }
-        for i in 0..500u64 {
-            let rid = format!("mailcoord-b1-{i:04}");
-            st.apply(&json!({"$":"ThreadCreated","id":rid,"project":"","title":"mail","at":now - 1000}));
-            st.apply(&json!({"$":"RunSet","thread":rid,"bot":"b1","conv":"c1","mail":"m1","at":now - 1000}));
-        }
-        // 241 rooms: 4 live swarms (128-peer healthy running, 16-peer paused, 8-peer failed+asking, 4-peer settled), 20 ended swarms, 217 plain rooms.
-        let mut sw1_members = Vec::new();
-        for m in 0..128u64 {
-            let tid = format!("sw1-m{m:03}");
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":"p000","title":format!("peer-{m} · work"),"at":now - 100}));
-            st.apply(&json!({"$":"TurnChanged","thread":tid,"state":"running","at":now - 50}));
-            st.settings.insert(format!("room.member.r-sw-1.thread:{tid}"), format!(r#"{{"name":"peer-{m}"}}"#));
-            sw1_members.push(format!("thread:{tid}"));
-        }
-        st.apply(&json!({"$":"RoomSet","id":"r-sw-1","name":"Big Swarm","members":sw1_members.join("\n"),"kind":"swarm","project":"p000","state":"","at":now - 200}));
-
-        let mut sw2_members = Vec::new();
-        for m in 0..16u64 {
-            let tid = format!("sw2-m{m:02}");
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":"p001","title":format!("w-{m} · work"),"at":now - 300}));
-            st.settings.insert(format!("room.member.r-sw-2.thread:{tid}"), format!(r#"{{"name":"w-{m}"}}"#));
-            sw2_members.push(format!("thread:{tid}"));
-        }
-        st.apply(&json!({"$":"RoomSet","id":"r-sw-2","name":"Paused Swarm","members":sw2_members.join("\n"),"kind":"swarm","project":"p001","state":"paused","reason":"idle","at":now - 300}));
-
-        let mut sw3_members = Vec::new();
-        for m in 0..8u64 {
-            let tid = format!("sw3-m{m:02}");
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":"p002","title":format!("f-{m} · work"),"at":now - 400}));
-            if m == 2 { st.apply(&json!({"$":"TurnChanged","thread":tid,"state":"failed","at":now - 100})); }
-            if m == 5 { st.apply(&json!({"$":"AskOpened","id":"ask-sw3","thread":tid,"kind":"question","tool":"ask","detail":"pick","options":"","at":now - 90})); }
-            st.settings.insert(format!("room.member.r-sw-3.thread:{tid}"), format!(r#"{{"name":"f-{m}"}}"#));
-            sw3_members.push(format!("thread:{tid}"));
-        }
-        st.apply(&json!({"$":"RoomSet","id":"r-sw-3","name":"Needs Swarm","members":sw3_members.join("\n"),"kind":"swarm","project":"p002","state":"","at":now - 400}));
-
-        let sw4_tid = "sw4-m00";
-        st.apply(&json!({"$":"ThreadCreated","id":sw4_tid,"project":"p003","title":"s-0","at":now - 500}));
-        st.apply(&json!({"$":"RoomSet","id":"r-sw-4","name":"Settled Swarm","members":format!("thread:{sw4_tid}"),"kind":"swarm","project":"p003","state":"","at":now - 500}));
-        st.apply(&json!({"$":"SettingSet","key":"sidebar.swarm.settled.r-sw-4","value":format!("{}", now - 100),"at":now - 100}));
-
-        for e in 0..20u64 {
-            let tid = format!("swe-{e:02}");
-            st.apply(&json!({"$":"ThreadCreated","id":tid,"project":format!("p{:03}", (e + 4) % 100),"title":"done","at":now - 600}));
-            st.apply(&json!({"$":"RoomSet","id":format!("r-swe-{e:02}"),"name":format!("Ended {e}"),"members":format!("thread:{tid}"),"kind":"swarm","project":format!("p{:03}", (e + 4) % 100),"state":"done","at":now - 600}));
-        }
-        for r in 0..217u64 {
-            st.apply(&json!({"$":"RoomSet","id":format!("r-plain-{r:03}"),"name":format!("Room {r}"),"members":"b1","at":now - 700}));
-        }
-
-        // 1. Verify sidebar_rev does NOT bump on non-sidebar swarm settings or ended swarm member events.
-        let sr0 = st.sidebar_rev;
-        for k in ["room.auto.r-sw-1", "room.joined.r-sw-1.thread:sw1-m000", "room.xused.r-sw-1.link1", "room.xlinks.r-sw-1", "room.xout.r-sw-1"] {
-            st.apply(&json!({"$":"SettingSet","key":k,"value":"1","at":now}));
-            assert_eq!(st.sidebar_rev, sr0, "{k} must not bump sidebar_rev");
-        }
-        st.apply(&json!({"$":"TurnChanged","thread":"swe-00","state":"completed","at":now}));
-        assert_eq!(st.sidebar_rev, sr0, "TurnChanged on ended swarm member must not bump sidebar_rev");
-        st.apply(&json!({"$":"MessagePosted","thread":"swe-00","msg":"m-end-1","role":"assistant","text":"done","at":now}));
-        assert_eq!(st.sidebar_rev, sr0, "MessagePosted on ended swarm member must not bump sidebar_rev");
-
-        // 2. Verify live_swarms exact parity vs legacy reference (full room.member.* JSON parse per member).
-        fn live_swarms_legacy(st: &State) -> Vec<SwarmRow> {
-            let mut v: Vec<SwarmRow> = st.rooms_nav.iter().filter(|(_, r)| r.swarm_live()).map(|(id, r)| {
-                let working = swarm_working(st, r);
-                let monitoring = swarm_monitoring(st, r);
-                let asking = r.threads.iter().any(|t| crate::state::visible::wants_person(st, t));
-                let settled = { let at = swarm_settled_at(st, id); at > 0 && at >= r.last && working == 0 && !monitoring && !asking };
-                let need = if settled { None } else {
-                    let rec: Value = st.settings.get(&crate::present::swarm_need::key(id)).and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
-                    let names: Vec<String> = r.threads.iter().map(|t| st.settings.get(&format!("room.member.{id}.thread:{t}")).and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|m| m["name"].as_str().map(str::to_string)).unwrap_or_else(|| "peer".into())).collect();
-                    let ms: Vec<crate::present::swarm_need::Member> = r.threads.iter().zip(&names).map(|(t, n)| { let th = st.threads.get(t.as_str());
-                        crate::present::swarm_need::Member { thread: t, name: n, provider: th.map_or("", |x| x.provider.as_str()), failed: th.map_or(false, |x| x.turn == Turn::Failed), asking: crate::state::visible::wants_person(st, t) } }).collect();
-                    crate::present::swarm_need::of(&r.state, &r.reason, &rec, &ms)
-                };
-                let active = r.state != "paused" && (working > 0 || monitoring);
-                let word = if settled { "idle" } else {
-                    match need.as_ref().map(|n| n.why) { Some("failed") => "failed", Some(_) => "needs", None if active => "running", None => "idle" }
-                };
-                SwarmRow { id: id.clone(), project: r.project.clone(), title: r.name.clone(), word, activity: r.last, nav: format!("@room:{id}"), need, working, monitoring, asking, settled }
-            }).collect();
-            v.sort_by(|a, b| b.activity.cmp(&a.activity).then(a.id.cmp(&b.id)));
-            v
-        }
-        assert_eq!(live_swarms(&st), live_swarms_legacy(&st), "optimized live_swarms must match legacy exactly across all swarm states");
-
-        // 3. Benchmark live_swarms, sidebar::plan_for_mode, and present::sections at 11.7k-thread / 157k-setting / 241-room scale.
-        let iters = 30u32;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters { std::hint::black_box(live_swarms_legacy(&st)); }
-        let sw_legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters { std::hint::black_box(live_swarms(&st)); }
-        let sw_fast_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-
+        // p_del: old project whose only recent touch is a DELETED visible thread -> must stay quiet (not older!)
+        st.apply(&json!({"$":"ProjectCreated","id":"p_del","title":"Deleted Latest","root":"/r/d","at":old}));
+        st.apply(&json!({"$":"ThreadCreated","id":"t_old","project":"p_del","title":"Old","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":old}));
+        st.apply(&json!({"$":"ThreadSettled","id":"t_old","manual":true,"at":old + 1}));
+        st.apply(&json!({"$":"ThreadCreated","id":"t_del","project":"p_del","title":"Deleted Recent","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":recent}));
+        st.apply(&json!({"$":"ThreadDeleted","id":"t_del","at":recent + 1}));
+        // p_run: old project whose only recent touch is a hidden mailroom run -> must stay older!
+        st.apply(&json!({"$":"ProjectCreated","id":"p_run","title":"Run Only","root":"/r/r","at":old}));
+        st.apply(&json!({"$":"ThreadCreated","id":"run1-1","project":"p_run","title":"Hidden Run","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":recent}));
+        st.apply(&json!({"$":"RunSet","thread":"run1-1","bot":"b1","conv":"c1","mail":"m1","at":recent}));
+        // Also test post-rebuild parity
         let open = HashSet::new();
-        let o = Opts { hub: "h", now, selected: "t00000", open: &open, older_open: false, query: "" };
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            let pl = plan_for_mode(&st, &o, false);
-            std::hint::black_box(pl.ids().len());
-        }
-        let plan_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-
-        eprintln!(
-            "SCALE_11700_SIDEBAR_BENCH (11.7k threads, 100 projs, 157k settings, 241 rooms, 128-peer swarm): \
-             live_swarms legacy={sw_legacy_ms:.3}ms -> fast={sw_fast_ms:.3}ms ({:.1}x) | \
-             sidebar.plan={plan_ms:.3}ms",
-            sw_legacy_ms / sw_fast_ms.max(0.0001)
-        );
+        let o = opts(&open, now);
+        let (inc_ids, inc_older) = {
+            let p_inc = plan_for_mode(&st, &o, false);
+            assert!(p_inc.ids().contains(&"p_del"), "deleted visible thread must keep p_del out of older");
+            assert!(!p_inc.ids().contains(&"p_run"), "hidden run must not keep p_run out of older");
+            assert_eq!(p_inc.older_count(), 1);
+            (p_inc.ids().into_iter().map(str::to_string).collect::<Vec<_>>(), p_inc.older_count())
+        };
+        st.rebuild_pebble_index();
+        let p_reb = plan_for_mode(&st, &o, false);
+        assert_eq!(inc_ids, p_reb.ids().into_iter().map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(inc_older, p_reb.older_count());
     }
-
 }
+

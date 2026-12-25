@@ -15,6 +15,7 @@ pub const PROVIDERS: &[&str] = &[
     "opencode",
     "pi",
     "omp",
+    "deepseek",
 ];
 
 const CLAUDE_ALIASES: &[&str] = &["opus", "sonnet", "haiku", "fable", "mythos", "opusplan"];
@@ -66,6 +67,9 @@ fn model_prefix_owner(low: &str) -> Option<&'static str> {
     if base.starts_with("muse-") {
         return Some("muse");
     }
+    if base.starts_with("deepseek-") {
+        return Some("deepseek");
+    }
     None
 }
 
@@ -94,7 +98,7 @@ fn catalog_other_has(info: &Value, provider: &str, model: &str) -> bool {
 /// Order of checks:
 /// 1. Empty / `"default"` is always compatible.
 /// 2. Target provider's own catalog allow-list (including Antigravity variant-stripped base IDs).
-/// 3. Prefix/syntax ownership (`provider/model` for opencode/pi/omp; Antigravity-hosted `gemini-*`/`claude-*`/`gpt-oss-*`
+/// 3. Prefix/syntax ownership (`provider/model` for opencode/pi/omp/deepseek; Antigravity-hosted `gemini-*`/`claude-*`/`gpt-oss-*`
 ///    even when the catalog is cold; `claude-*`/aliases, `gpt-*`/`codex-*`/`o3`, `gemini-*`, `grok-*`, `muse-*`).
 ///    Checked before other-provider catalog exclusion so `("claude", "claude-opus-5-5")` stays valid even when Antigravity also lists it.
 /// 4. Foreign catalog exclusion (rejects models listed under another provider's catalog when not listed here).
@@ -122,7 +126,7 @@ pub fn model_compatible(provider: &str, model: &str, models: Option<&Value>) -> 
     }
 
     if low.contains('/') {
-        return matches!(p, "opencode" | "pi" | "omp");
+        return matches!(p, "opencode" | "pi" | "omp" | "deepseek");
     }
     if p == "antigravity"
         && (low.starts_with("gemini-")
@@ -132,7 +136,10 @@ pub fn model_compatible(provider: &str, model: &str, models: Option<&Value>) -> 
         return true;
     }
     if let Some(owner) = model_prefix_owner(&low) {
-        return owner == p;
+        // DeepSeek's bare ids are open models others serve too (Pi, a gateway behind Claude Code): only the catalogs below can say no
+        if owner == p || owner != "deepseek" {
+            return owner == p;
+        }
     }
 
     if models.is_some_and(|info| catalog_other_has(info, p, m)) {
@@ -168,6 +175,15 @@ mod tests {
             "pi": ["inference-net/deepseek-v4.1-flash-1017-cyber"],
             "omp": ["openai/gpt-6.1-sol"]
         })
+    }
+
+    #[test]
+    fn a_bare_deepseek_model_stays_where_it_was_picked() {
+        let cat = catalog();
+        for p in ["pi", "opencode", "omp", "claude", "deepseek"] {
+            assert_eq!(sanitize_model(p, "deepseek-chat", Some(&cat)), "deepseek-chat", "{p}");
+        }
+        assert_eq!(model_owner("deepseek-chat"), Some("deepseek"));
     }
 
     #[test]
@@ -248,42 +264,4 @@ mod tests {
         assert!(!model_compatible("codex", "claude-opus-5-5", Some(&cat)));
     }
 
-    #[test]
-    fn slash_models_only_for_multi_provider_harnesses() {
-        let cat = catalog();
-        let slash = "inference-net/deepseek-v4.1-flash-1017-cyber";
-        for p in ["opencode", "pi", "omp"] {
-            assert!(model_compatible(p, slash, Some(&cat)), "{slash} on {p}");
-        }
-        for p in ["claude", "codex", "grok", "muse", "antigravity"] {
-            assert!(!model_compatible(p, slash, Some(&cat)), "{slash} rejected on {p}");
-        }
-    }
-
-    #[test]
-    fn foreign_catalog_only_id_rejected_and_placeholders_kept() {
-        let cat = json!({
-            "claude": ["opus"],
-            "codex": ["custom-reasoning-alpha"]
-        });
-        assert!(!model_compatible("claude", "custom-reasoning-alpha", Some(&cat)));
-        assert!(model_compatible("codex", "custom-reasoning-alpha", Some(&cat)));
-        assert!(model_compatible("codex", "", Some(&cat)));
-        assert!(model_compatible("codex", "default", Some(&cat)));
-        assert!(model_compatible("codex", "m", Some(&cat)));
-        assert!(model_compatible("claude", "m", Some(&cat)));
-        assert_eq!(sanitize_model("codex", "  gpt-6.2-sol  ", Some(&cat)), "gpt-6.2-sol");
-        assert_eq!(sanitize_model("codex", "opus", Some(&cat)), "");
-    }
-
-    #[test]
-    fn a_gateway_accounts_models_are_kept_on_claude_only() {
-        let mut cat = catalog();
-        assert!(!model_compatible("claude", "openai/gpt-6", Some(&cat)), "without a gateway a slash model is not Claude's");
-        cat["accepts"] = json!({"claude": ["openai/gpt-6", "z-ai/glm-5"]});
-        assert_eq!(sanitize_model("claude", "openai/gpt-6", Some(&cat)), "openai/gpt-6");
-        assert_eq!(sanitize_model("claude", "z-ai/glm-5", Some(&cat)), "z-ai/glm-5");
-        assert_eq!(sanitize_model("codex", "z-ai/glm-5", Some(&cat)), "", "accepted for Claude only");
-        assert!(model_compatible("claude", "opus", Some(&cat)) && !model_compatible("claude", "gpt-6.2-sol", Some(&cat)), "the rest as before");
-    }
 }

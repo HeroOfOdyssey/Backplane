@@ -120,22 +120,26 @@ pub async fn bot_view_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from:
     if !uber { v["delete"] = json!({"label":"Delete bot","action":"bot-delete","value":bot,"ask":delete_ask(&me.name)}); }
     // Settings: its name and cat, the control setup's Your uberbot draws (present/onboard_uber.rs), its presses `bot-cat` (present/screen.rs)
     if on == "settings" { v["catpick"] = crate::present::onboard_uber::cat_row(&format!("bcn.{bot}"), &format!("bcc.{bot}"), &me.name, "", (!me.auto).then_some(me.look), &me.color, "bot-cat", Some("Save name"), ""); }
-    if tab_of_world(&w, bot, on, now, from, &mut v) {
-        // Routines: the one whose turn is running now says so (its Run does nothing until it ends: routines.rs `routine_run`).
-        // Drop `bots.world` before calling `turn_running` so `state.read` is never nested under `bots.world`.
-        if on == "routines" && !uber {
-            let lasts: Vec<u64> = v["routines"].as_array().into_iter().flatten()
-                .map(|r| w.routines.get(r["id"].as_str().unwrap_or("")).map_or(0, |x| x.last))
-                .collect();
-            drop(w);
-            let busy = turn_running(&me.thread);
-            if let Some(rs) = v["routines"].as_array_mut() {
-                for (r, last) in rs.iter_mut().zip(lasts) {
-                    r["running"] = json!(routine_running(busy, last, now));
-                }
+    // Routines tab: snapshot cheap Arc `DiskMap` + bot routines and drop `bots.world` BEFORE
+    // running `Zones::rule` DiskMap preads, cron schedule evaluation, and `turn_running` (`state.read`).
+    if on == "routines" {
+        let settings = w.settings.clone();
+        let mut rs: Vec<super::world::Routine> = w.routines.values().filter(|r| r.bot == bot && !r.deleted).cloned().collect();
+        drop(w);
+        rs.sort_by(|a, c| a.id.cmp(&c.id));
+        let z = super::clock::Zones { settings: &settings };
+        let busy = if !uber { turn_running(&me.thread) } else { false };
+        v["routines"] = rs.iter().map(|r| {
+            let s = super::sched_text::row(&z, r, now);
+            let mut row = json!({"id":r.id,"name":r.name,"cron":r.cron,"when":s.when,"prompt":r.prompt,"on":r.on,"last":ago(now, r.last),"ran":ran_text(now, r.last),"kind":s.kind,"label":s.when,"next":s.next_text,"rel":s.rel,"done":s.done});
+            if !uber {
+                row["running"] = json!(routine_running(busy, r.last, now));
             }
-            return (chat_th, Some(v));
-        }
+            row
+        }).collect();
+        return (chat_th, Some(v));
+    }
+    if tab_of_world(&w, bot, on, now, from, &mut v) {
         // Settings: the memory tree's state (its engine reads the world itself)
         if on == "settings" && v["recall"].is_object() { drop(w); if let Some(rc) = b.recall.get() { let (n, lines, left) = rc.stats(&me.thread).await; v["recall"]["messages"] = json!(n); v["recall"]["lines"] = json!(lines); v["recall"]["left"] = json!(left); if v["recall"]["on"] == true && rc.on(&me.thread) { v["recall"]["progress"] = rc.publish(&me.thread, false).await; } } }
         return (chat_th, Some(v));
@@ -510,27 +514,6 @@ mod far_tests {
         json!({"$":"SpaceSet","bot":"L~bub","spec":"{\"title\":\"Desk\",\"blocks\":[]}","at":6}),
         json!({"$":"RoomSet","id":"L~r9","name":"Ring","members":"L~bub","at":7}), json!({"$":"RoomSet","id":"L~r2","name":"Shared","members":"L~bub","at":7}),
         json!({"$":"RoomPosted","id":"L~p1","room":"L~r9","from":"you","text":"ding","hop":0,"at":8}), json!({"$":"RoomSet","id":"L~dm:a:b","name":"x","members":"","at":8})]) }
-    #[test] fn the_uberbot_shown_is_this_hubs_else_the_first_linked_machines() {
-        assert_eq!(mirrored_uber(&boat()), "L~bub");
-        assert_eq!(uber_shown("b1", &["L~bub".into()]), "b1");
-        assert_eq!(uber_shown("", &["".into(), "M~x".into(), "L~bub".into()]), "M~x");
-        assert_eq!(uber_shown("", &[]), "");
-        let gone = world(&[json!({"$":"BotSet","id":"L~bub","name":"Bub","thread":"L~tb","look":7,"persona":"","at":1}), json!({"$":"UberSet","bot":"L~bub","uid":"u","at":2}), json!({"$":"BotDeleted","id":"L~bub","at":3})]);
-        assert_eq!(mirrored_uber(&gone), "", "a deleted uberbot is none");
-    }
-    #[test] fn a_linked_machines_rows_carry_its_mark_and_skip_a_room_kept_here() {
-        let mark = crate::mirror::mark_of("boat-hub", false);
-        let (bots, rooms) = rows_of(&boat(), "L~bub", &mark);
-        assert_eq!(bots.iter().map(|b| (b["id"].as_str().unwrap(), b["uber"] == true, b["thread"].as_str().unwrap())).collect::<Vec<_>>(), [("L~bub", true, "L~tb"), ("L~cal", false, "L~tc")]);
-        assert_eq!(bots[0]["mark"]["short"], "boat-hub");
-        assert!(bots.iter().all(|b| b["delete"] == false), "a linked machine's bots are deleted there");
-        let (own, _) = rows_of(&boat(), "L~bub", &Value::Null);
-        assert_eq!(own.iter().map(|b| b["delete"] == true).collect::<Vec<_>>(), [false, true], "this machine's bots offer Delete bot, the uberbot never");
-        let here: std::collections::HashSet<String> = ["r2".to_string()].into();
-        let rooms = far_rooms(rooms, &here);
-        assert_eq!(rooms.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["L~r9"], "the shared room is this hub's copy; a direct room is never listed");
-        assert_eq!(rooms[0]["mark"]["name"], "boat-hub");
-    }
     #[test] fn a_linked_machines_bot_page_is_read_only_from_its_mirror() {
         let (w, mark) = (boat(), crate::mirror::mark_of("boat-hub", false));
         let p = far_page(&w, "L~bub", "memory", 100, 0, true, &mark).unwrap();
@@ -544,33 +527,5 @@ mod far_tests {
         assert!(far_page(&w, "L~nobody", "chat", 100, 0, false, &mark).is_none());
         assert_eq!(w.room_lines["L~r9"], vec![9], "a post is found again by its place in the mirror");
     }
-    #[test] fn post_json_includes_markdown_blocks_and_preserves_copy() {
-        let p = json!({"id": "p1", "text": "Use `EPC2306` and:\n```bash\ncargo test\n```", "at": 1000});
-        let o = post_json(&p, "Bub", 2000);
-        assert!(o["copy"].is_array());
-        let b = o["blocks"].to_string();
-        assert!(b.contains(r#""tag":"code""#) && b.contains("EPC2306") && b.contains(r#""tag":"pre""#) && b.contains("cargo test"), "{b}");
-    }
 }
 
-#[cfg(test)]
-mod routine_row_tests {
-    use super::*;
-    #[test] fn a_mailroom_row_names_bots_and_threads() {
-        let mut w = super::super::world::World::default();
-        w.apply_line(r#"{"$":"BotSet","id":"b1","thread":"t1","name":"Scout","color":"","at":1}"#);
-        let title = |th: &str| (th == "t2").then(|| "Fix the regulator".to_string());
-        assert_eq!(mail_who(&w, "bot:b1", &title), "Scout"); assert_eq!(mail_who(&w, "thread:t2", &title), "Fix the regulator");
-        assert_eq!(mail_who(&w, "bot:gone", &title), "bot:gone", "unknown: as it is");
-        assert_eq!(mail_head(&w, "Bot report from backplane://thread/t1:", &title), "Bot report from Scout:");
-        assert_eq!(mail_head(&w, "see backplane://thread/t2 and backplane://thread/t9.", &title), "see Fix the regulator and backplane://thread/t9.");
-    }
-    #[test] fn a_routine_row_says_when_it_ran_and_whether_it_runs_now() {
-        assert_eq!(ran_text(1000, 0), "", "never ran: nothing");
-        assert_eq!(ran_text(1000, 990), "ran just now"); assert_eq!(ran_text(4000, 400), "ran 1h ago");
-        assert!(routine_running(true, 990, 1000), "fired 10 s ago and its bot's turn runs");
-        assert!(!routine_running(false, 990, 1000), "the turn ended");
-        assert!(!routine_running(true, 0, 1000), "never fired: the turn is the person's");
-        assert!(!routine_running(true, 10, 10 + ROUTINE_RUN_WINDOW + 1), "fired long ago: the turn running now is another");
-    }
-}

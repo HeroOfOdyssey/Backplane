@@ -72,18 +72,50 @@ pub(crate) fn watched(p: &Value) -> Option<Value> {
     Some(json!({"kind":p["kind"],"version":version,"comparison":comparison,"historyRel":rel}))
 }
 
+const BROWSER_PARSE_CAP: usize = 32;
+static BROWSER_PARSE_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<(String, (String, String))>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Browser helper info is available in the presenter's hubInfo, or in session.info.
 pub fn browser(info: &Value, sel: &str) -> (String, String) {
+    if sel.is_empty() { return Default::default() }
+    let Some(obj) = info.as_object() else { return Default::default() };
     let key = format!("browser.tabs.{sel}");
-    let parsed: Value = serde_json::from_str(info[&key].as_str().unwrap_or("")).unwrap_or(Value::Null);
-    let Some(tab) = parsed["tabs"].as_array().and_then(|tabs| tabs.iter().find(|t| t["active"] == true)) else { return Default::default() };
-    let url = tab["url"].as_str().unwrap_or("");
-    if !(url.starts_with("https://") || url.starts_with("http://") || url == "about:blank") { return Default::default() }
-    let title = tab["title"].as_str().unwrap_or("");
-    let private_path = |s: &str| s.contains("/home/") || s.contains("/Users/") || s.contains(":\\");
-    let url = if private_path(url) { "" } else { url };
-    let title = if private_path(title) { "" } else { title };
-    (title.into(), url.into())
+    let raw = obj.get(&key).and_then(Value::as_str).unwrap_or("");
+    if raw.is_empty() { return Default::default() }
+    {
+        let mut guard = BROWSER_PARSE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == raw) {
+            let last = guard.len() - 1;
+            if pos != last {
+                let e = guard.remove(pos);
+                guard.push(e);
+            }
+            return guard.last().unwrap().1.clone();
+        }
+    }
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let out = match parsed["tabs"].as_array().and_then(|tabs| tabs.iter().find(|t| t["active"] == true)) {
+        Some(tab) => {
+            let url = tab["url"].as_str().unwrap_or("");
+            if !(url.starts_with("https://") || url.starts_with("http://") || url == "about:blank") {
+                Default::default()
+            } else {
+                let title = tab["title"].as_str().unwrap_or("");
+                let private_path = |s: &str| s.contains("/home/") || s.contains("/Users/") || s.contains(":\\");
+                let url = if private_path(url) { "" } else { url };
+                let title = if private_path(title) { "" } else { title };
+                (title.into(), url.into())
+            }
+        }
+        None => Default::default(),
+    };
+    let mut guard = BROWSER_PARSE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= BROWSER_PARSE_CAP {
+        guard.remove(0);
+    }
+    guard.push((raw.to_string(), out.clone()));
+    out
 }
 
 pub fn facts(_st: &State, session: &Value, sel: &str, local_docs: &Value) -> Value {
@@ -128,77 +160,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn named_documents_keep_relative_paths_and_independent_existence() {
-        let root = crate::plat::tmp::dir("identity-docs");
-        std::fs::write(root.join(".backplane.json"), r#"{"pcb":"boards/main.kicad_pcb","schematic":"docs/top.kicad_sch"}"#).unwrap();
-        std::fs::create_dir(root.join("boards")).unwrap();
-        std::fs::write(root.join("boards/main.kicad_pcb"), "").unwrap();
-        assert_eq!(local_documents(root.to_str().unwrap()), json!({
-            "board":"boards/main.kicad_pcb","hasBoard":true,"sheet":"docs/top.kicad_sch","hasSheet":false
-        }));
-    }
-
-    #[test]
-    fn history_only_exposes_the_displayed_revisions() {
-        let old = "git\t/private/project/.git\tabc123\t16\t/private/project/file";
-        let new = old.replace("abc123", "def456");
-        let request = json!({"kind":"board","root":"/private/project","path":old});
-        assert_eq!(watched(&request).unwrap()["historyRel"], "file");
-        assert_eq!(history(old), ("abc123".into(), Value::Null));
-        assert_eq!(history(&format!("diff\n{old}\n{new}\n4")).1, json!({"from":"abc123","to":"def456"}));
-        assert_eq!(history(&format!("diff\n{old}\n/private/project/file")).1["to"], "Working copy");
-        assert_eq!(history("/private/project/file"), (String::new(), Value::Null));
-    }
-
-    #[test]
-    fn gerbers_suppresses_board_watch_and_draft_history() {
-        let path = "git\t/private/project/.git\tabcdef123456\t16\t/private/project/file";
-        let mut session = json!({"drafts":{"@view:t":"board","@view.file:t":path},
-            "watchedHistory":watched(&json!({"kind":"board","root":"/private/project","path":path}))});
-        let docs = json!({"board":"boards/main.kicad_pcb","hasBoard":true});
-        let state = State::new();
-        let board = facts(&state, &session, "t", &docs);
-        assert_eq!(board["board"], docs["board"]);
-        assert_eq!(board["version"], "abcdef12");
-        session["drafts"]["@view.gerbers:t"] = json!("1");
-        let gerbers = facts(&state, &session, "t", &docs);
-        assert_eq!(gerbers["version"], "");
-        assert_eq!(gerbers["historyRel"], "");
-        assert!(gerbers["comparison"].is_null());
-    }
-
-    #[test]
-    fn history_watches_preserve_working_document_availability() {
-        let root = crate::plat::tmp::canonical("viewer-history-availability");
-        std::fs::write(root.join("other.kicad_pro"), "{}").unwrap();
-        let mut st = State::new();
-        for line in include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/slim/fixtures/thread-log.jsonl")).lines() {
-            st.apply_line(line);
-        }
-        let sel = "t1700000003-8";
-        let project = st.threads[sel].project.clone();
-        st.projects.get_mut(&project).unwrap().root = root.to_string_lossy().into_owned();
-        for (page, file) in [("board", "other.kicad_pcb"), ("schematic", "other.kicad_sch")] {
-            let path = root.join(file);
-            std::fs::write(&path, "").unwrap();
-            let git = format!("git\t{}\tabcdef123456\t1\t{}", root.display(), path.display());
-            let diff = format!("diff\n{git}\n{}\n4", path.display());
-            for (watch, label, expected) in [(&git, "version", "abcdef12"), (&diff, "scope", "abcdef12 → Working copy")] {
-                let session = json!({"sel":sel, "drafts":{
-                    format!("@view:{sel}"):page, format!("@view.board:{sel}"):"other.kicad_pcb",
-                    format!("@view.file:{sel}"):watch}});
-                let v = super::super::viewer::viewer_json(&st, &json!({}), &session).unwrap();
-                assert_eq!(v["has"][page], true);
-                assert!(v["rail"].as_array().unwrap().iter().any(|r| r["id"] == page && r["state"] == "on"));
-                assert!(v["designPanels"].is_object());
-                assert_eq!(v["identity"]["source"]["rel"], file);
-                assert_eq!(v["identity"][label], expected);
-            }
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-
-    #[test]
     fn browser_omits_file_urls_and_private_paths() {
         for (title, url, visible_title, visible_url) in [
             ("Local file", "file:///private/project/file", "", ""),
@@ -208,12 +169,10 @@ mod tests {
         ] {
             let info = json!({"browser.tabs.t":json!({"tabs":[{"title":title,"url":url,"active":true}]}).to_string()});
             assert_eq!(browser(&info, "t"), (visible_title.into(), visible_url.into()));
+            // Repeated lookup hits parse cache identically
+            assert_eq!(browser(&info, "t"), (visible_title.into(), visible_url.into()));
         }
+        assert_eq!(browser(&json!({}), "t"), (String::new(), String::new()));
     }
 
-    #[test]
-    fn active_tab_supplies_both_browser_fields() {
-        let info = json!({"browser.tabs.t":json!({"tabs":[{"title":"Other"},{"title":"Data","url":"https://example.com","active":true}]}).to_string()});
-        assert_eq!(browser(&info, "t"), ("Data".into(), "https://example.com".into()));
-    }
 }

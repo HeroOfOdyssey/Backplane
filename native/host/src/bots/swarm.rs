@@ -120,18 +120,6 @@ fn get_or_render_post(store_id: u64, line: usize, e: &Value, proj_root: &str, pr
     rendered
 }
 
-#[cfg(test)]
-pub(crate) fn clear_swarm_post_caches() {
-    if let Some(c) = SWARM_EVENT_CACHE.get() {
-        let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-        *g = Default::default();
-    }
-    if let Some(c) = SWARM_POST_CACHE.get() {
-        let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-        *g = Default::default();
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum BoardMode {
     Agent,
@@ -1243,9 +1231,11 @@ impl Bots {
         let for_agent = matches!(mode, BoardMode::Agent);
         let raw_posts = self.read_room_events(&lines, limit, since);
         let color: HashMap<String, String> = members.iter().map(|(m, _, meta)| (m.clone(), meta["color"].as_str().unwrap_or("").to_string())).collect();
+        let member_threads: Vec<String> = members.iter().filter_map(|(m, _, _)| m.strip_prefix(THREAD).map(str::to_string)).collect();
+        let mut infos = self.x_info_many(&member_threads).await;
         let mut ms = vec![];
         for (i, (m, n, meta)) in members.iter().enumerate() {
-            let (thread, info) = match m.strip_prefix(THREAD) { Some(t) => (t.to_string(), self.x_info(t).await), None => (String::new(), None) };
+            let (thread, info) = match m.strip_prefix(THREAD) { Some(t) => (t.to_string(), infos.remove(t)), None => (String::new(), None) };
             let c = if meta["color"].is_string() { meta["color"].as_str().unwrap().to_string() } else { gate::color(i).to_string() };
             // a member elsewhere: its machine, whether that machine answers, and when it last reported; one out of reach shows that, not a state it may have left
             let far = farid::is(&thread); let machine = mach_of(&thread); let reach = self.x_member_reach(home.as_deref(), &thread, now_x);
@@ -1424,8 +1414,8 @@ pub fn defs() -> Vec<Value> {
             "project":{"type":"string","description":"The project's name or id (default: this thread's; bots must give one)."},
             "topic":{"type":"string","description":"The swarm's name, a few words."},
             "goal":{"type":"string","description":"What it is to achieve, in a line."},
-            "members":{"type":"array","description":format!("2 to {MAX_MEMBERS} members."),"minItems":2,"maxItems":MAX_MEMBERS,"items":{"type":"object","properties":{"provider":{"type":"string","description":"claude, codex, antigravity, grok, opencode, pi, omp, muse"},"model":{"type":"string"},"role":{"type":"string","description":"A hint of its strength (its name on the board comes from it)."},"account":{"type":"string"},
-                "machine":{"type":"string","description":"Run this member on another of the person's linked machines (its name or link id, from machine_list); left out: this machine. It shows on the board as name@machine."},
+            "members":{"type":"array","description":format!("2 to {MAX_MEMBERS} members."),"minItems":2,"maxItems":MAX_MEMBERS,"items":{"type":"object","properties":{"provider":{"type":"string","description":"claude, codex, antigravity, grok, opencode, pi, omp, muse, deepseek"},"model":{"type":"string"},"role":{"type":"string","description":"A hint of its strength (its name on the board comes from it)."},"account":{"type":"string"},
+                "machine":{"type":"string","description":"Honor ~machine and machine_route. Otherwise you may spread members across suitable online peers (check machine_list first). Use a name or link id, omit for local. Shown as name@machine."},
                 "project":{"type":"string","description":"With machine: the project there, when it is not the same project (matched by its git remote, then its name)."}},"required":["provider"]}},
             "seed":{"type":"string","description":"The first message every member gets after the brief: the problem, its context, paths."},
             "budget":{"type":"object","description":"Optional limits: posts, turns, tokens (defaults 300, max(120, 2 × members + 1), 4000000; 0 = unlimited; all unlimited when limits.budgets is off).","properties":{"posts":{"type":"number"},"turns":{"type":"number"},"tokens":{"type":"number"}}}},"required":["topic","members"]}},

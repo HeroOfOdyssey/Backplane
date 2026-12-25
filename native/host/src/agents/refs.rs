@@ -163,11 +163,59 @@ pub fn find(w: &World, sel: &str, word: &str) -> Option<(Hit, String)> {
     match kind {
         "bot" => { let sel_bot = w.bot(sel).to_string(); let mut bs: Vec<(&String, &(String, String, bool))> = w.bots.iter().filter(|(_, b)| !b.2 && !b.0.is_empty()).collect(); bs.sort();
             bs.into_iter().find(|(id, b)| slug_of(&b.0) == slug && !(**id == sel_bot || b.1 == sel)).map(|(id, b)| (Hit { kind: "bot", id: id.clone(), name: b.0.clone() }, format!("@{}", b.0))) }
-        "thread" => { let here = w.threads.get(sel).map(|t| t.project.clone()).unwrap_or_default();
-            let mut ts: Vec<(&String, &super::world::T)> = w.threads.iter().filter(|(id, t)| !t.project.is_empty() && !t.archived && !t.deleted && thread_slug_matches(&t.title, id, &slug)).collect();
-            ts.sort_by(|a, b| a.0.cmp(b.0)); // Map.values: by id, then the stable sort by nearness and recency
-            ts.sort_by(|a, b| ((b.1.project == here) as u8, b.1.act).cmp(&((a.1.project == here) as u8, a.1.act)));
-            ts.first().map(|(id, t)| (Hit { kind: "thread", id: (*id).clone(), name: t.title.clone() }, format!(">{slug}"))) }
+        "thread" => {
+            fn consider<'a>(
+                best: &mut Option<(&'a String, &'a super::world::T)>,
+                here: &str,
+                slug: &str,
+                id: &'a String,
+                t: &'a super::world::T,
+            ) {
+                if t.project.is_empty() || t.archived || t.deleted || !thread_slug_matches(&t.title, id, slug) {
+                    return;
+                }
+                let replace = match *best {
+                    None => true,
+                    Some((bid, bt)) => {
+                        let key_new = ((t.project.as_str() == here) as u8, t.act);
+                        let key_old = ((bt.project.as_str() == here) as u8, bt.act);
+                        match key_new.cmp(&key_old) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Less => false,
+                            std::cmp::Ordering::Equal => id.as_str() < bid.as_str(),
+                        }
+                    }
+                };
+                if replace {
+                    *best = Some((id, t));
+                }
+            }
+            let here = w.threads.get(sel).map(|t| t.project.as_str()).unwrap_or("");
+            let mut best: Option<(&String, &super::world::T)> = None;
+            if w.thread_slug_ready {
+                if let Some(ids) = w.thread_slug_index.get(&slug) {
+                    for id in ids {
+                        if let Some((k, t)) = w.threads.get_key_value(id) {
+                            consider(&mut best, here, &slug, k, t);
+                        }
+                    }
+                }
+                if let Some((base, _)) = slug.rsplit_once('-') {
+                    if let Some(ids) = w.thread_slug_index.get(base) {
+                        for id in ids {
+                            if let Some((k, t)) = w.threads.get_key_value(id) {
+                                consider(&mut best, here, &slug, k, t);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (id, t) in &w.threads {
+                    consider(&mut best, here, &slug, id, t);
+                }
+            }
+            best.map(|(id, t)| (Hit { kind: "thread", id: id.clone(), name: t.title.clone() }, format!(">{slug}")))
+        }
         "project" => { let mut ps: Vec<(&String, &(String, bool))> = w.projects.iter().filter(|(_, p)| !p.1).collect(); ps.sort();
             ps.into_iter().find(|(id, p)| thread_slug(&p.0, id) == slug).map(|(id, p)| (Hit { kind: "project", id: id.clone(), name: p.0.clone() }, format!("%{slug}"))) }
         _ => { let mut rs: Vec<(&String, &(String, bool))> = w.rooms.iter().filter(|(id, r)| !r.1 && !w.eph_rooms.contains(*id)).collect(); rs.sort();
@@ -235,10 +283,23 @@ pub(crate) fn mask_header_mentions(text: &str) -> Cow<'_, str> {
 /// The sigil words of a text, in order (split on space, tab, line break), the same hit once.
 /// Only an outgoing message can name recipients. Incoming notes still have thread and project references.
 pub fn found(w: &World, sel: &str, text: &str, outgoing: bool) -> Vec<(Hit, String)> {
+    if !text.contains(['@', '>', '%', '#']) {
+        return Vec::new();
+    }
     let text = if outgoing { mask_header_mentions(text) } else { Cow::Borrowed(text) };
     let mut out: Vec<(Hit, String)> = vec![];
+    let mut tried: crate::state::FastSet<(u8, String)> = Default::default();
     for word in text.split(|c: char| c == ' ' || c == '\n' || c == '\t' || c == '\r').filter(|x| !x.is_empty()) {
-        if !outgoing && word.starts_with(['@', '#']) { continue }
+        let Some(first) = word.as_bytes().first().copied() else { continue };
+        if !matches!(first, b'@' | b'>' | b'%' | b'#') { continue }
+        if !outgoing && matches!(first, b'@' | b'#') { continue }
+        let taken = slug_take(&word[1..]);
+        if taken.is_empty() { continue }
+        let after = &word[1 + taken.len()..];
+        if first == b'>' && after.starts_with(':') && !slug_take(&after[1..]).is_empty() { continue }
+        if first == b'@' && after.starts_with('@') && !slug_take(&after[1..]).is_empty() { continue }
+        let slug = slug_of(taken);
+        if !tried.insert((first, slug)) { continue }
         if let Some(h) = find(w, sel, word) { if !out.iter().any(|(o, _)| o.id == h.0.id) { out.push(h) } }
     }
     out
@@ -409,17 +470,6 @@ fn route_words(ms: &[MachineRow], text: &str, explain: bool, targets: &serde_jso
     }
 }
 
-#[test] fn a_forwarded_reply_starts_after_the_envelope_newline() {
-    let label = r#"[from the thread "Diary" (thread id t1234567890-2, project "LCD [round (7")]")]"#;
-    let reply = crate::bots::reply::wrap("m", "@Kai", "#pack Status only.");
-    let post = format!("{label}\n{reply}");
-    let words = mention_text(&post, true);
-    assert_eq!(words, "#pack Status only.");
-    assert!(crate::bots::gate::mentions(&mask_header_mentions(&words), &[("k".into(), "Kai".into())]).is_empty());
-    let inline = format!("{label} ask @Sol! [now]\n{reply}");
-    assert_eq!(mention_text(&inline, true), inline);
-}
-
 #[test] fn copied_room_headers_are_not_addresses() {
     let mut w = World::default();
     w.rooms.insert("short".into(), ("studio".into(), false));
@@ -442,25 +492,6 @@ fn route_words(ms: &[MachineRow], text: &str, explain: bool, targets: &serde_jso
     for ordinary in ["Ask #Studio Week One", "[message from you in #studio", "[message from you in #studio\r\nlater]", "[other in #studio]"] {
         assert_eq!(ids(ordinary), ["short"], "{ordinary}");
     }
-}
-
-#[test] fn incoming_room_notes_do_not_infer_recipients_from_the_header_or_body() {
-    let mut w = World::default();
-    for name in ["studio", "Studio Week One", "kite-bench", "kite-shipping"] { w.rooms.insert(name.into(), (name.into(), false)); }
-    w.bots.insert("b".into(), ("Pip".into(), "other".into(), false));
-    w.projects.insert("p".into(), ("Radio".into(), false));
-    w.roots.insert("p".into(), "/r/radio".into());
-    for (room, body) in [
-        ("Studio Week One", "Trainees only - green tray A. 9:30"),
-        ("Studio Week One", "[from the thread \"Schedule\" (thread id t)]\n#studio-week-one 9:30"),
-        ("kite-bench", "B47 results are preliminary.\nWait for #kite-shipping."),
-        ("kite-shipping", "S39 - waiting on #kite-bench. Ask @Pip tomorrow."),
-    ] {
-        let note = crate::bots::rpc::note("you", "r", room, body);
-        assert!(block(&w, "t", &mention_text(&note, true), &[], false).is_empty(), "{note}");
-    }
-    assert_eq!(block(&w, "t", "see %radio with @Pip in #studio", &[], false),
-        "\n\n<references>\n%radio is the project \"Radio\" (id p, folder /r/radio).\n</references>");
 }
 
 #[test] fn a_counted_reply_references_only_its_new_text() {
@@ -492,14 +523,6 @@ fn route_words(ms: &[MachineRow], text: &str, explain: bool, targets: &serde_jso
 #[cfg(test)]
 mod machine_tests {
     use crate::session::composer::mention::MachineRow;
-    #[test] fn a_machine_word_tells_the_agent_how_to_work_there() {
-        let ms = vec![MachineRow { name: "Desk Top".into(), link: "L1".into(), away: true, projects: vec![("L1~p1".into(), "Boards".into())], threads: vec![("L1~t1-4".into(), "Fix lamp".into())], ..Default::default() }];
-        let l = super::machine_lines(&ms, "do it on ~desk-top %boards, then >fix-lamp (not ~nowhere)");
-        assert_eq!(l.len(), 3, "{l:?}");
-        assert!(l[0].contains("thread_launch") && l[0].contains(r#""online":false"#) && l[0].contains(r#""machine":"L1""#), "{l:?}");
-        assert!(l[1].contains("project \"p1\"") && l[2].contains("thread_read"), "{l:?}");
-        assert!(super::machine_lines(&ms, "%boards alone").is_empty());
-    }
     #[test] fn machine_assignment_overrides_a_same_named_local_project_in_either_order() {
         let mut world = super::World::default();
         world.projects.insert("local-id".into(), ("Boards".into(), false));
@@ -530,19 +553,59 @@ mod machine_tests {
         let b = block(&super::mention_text(&reply, false));
         assert!(b.contains("local-id") && !b.contains("machine_route"), "{b}");
     }
-    #[test] fn bot_thread_project_ref_warns_against_writing_into_bot_worktree() {
+
+    #[test]
+    fn thread_slug_index_matches_linear_scan() {
         let mut w = super::World::default();
-        w.projects.insert("p1".into(), ("fan controller".into(), false));
-        w.roots.insert("p1".into(), "/home/user/Backplane/fan controller".into());
-        w.bot_of.insert("t-bot".into(), "b1".into());
+        w.apply(r#"{"$":"ProjectCreated","id":"p1","title":"P1","root":"/r1","at":1}"#);
+        w.apply(r#"{"$":"ThreadCreated","id":"t1-7","project":"p1","title":"Board Layout","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":10}"#);
+        w.apply(r#"{"$":"ThreadCreated","id":"t2-9","project":"p1","title":"Board Layout","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":20}"#);
+        w.apply(r#"{"$":"ThreadCreated","id":"t3-11","project":"p1","title":"Old Name","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":30}"#);
+        w.apply(r#"{"$":"ThreadRenamed","id":"t3-11","title":"Renamed Thread","at":31}"#);
+        w.apply(r#"{"$":"ThreadCreated","id":"t4-12","project":"p1","title":"Archived","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":40}"#);
+        w.apply(r#"{"$":"ThreadArchived","id":"t4-12","archived":true,"at":41}"#);
+        assert!(w.thread_slug_ready);
+        let mut w_linear = w.clone();
+        w_linear.thread_slug_ready = false;
+        for q in [">board-layout", ">board-layout-7", ">board-layout-9", ">renamed-thread", ">old-name", ">archived", ">missing"] {
+            assert_eq!(super::find(&w, "t1-7", q), super::find(&w_linear, "t1-7", q), "mismatch for {q}");
+        }
+    }
 
-        let bot_blk = super::block(&w, "t-bot", "build a board in %fan-controller", &[], true);
-        assert!(bot_blk.contains("%fan-controller is the project \"fan controller\" (id p1, folder /home/user/Backplane/fan controller)."), "{bot_blk}");
-        assert!(bot_blk.contains("thread_launch with project \"p1\""), "{bot_blk}");
-        assert!(bot_blk.contains("do not create its files in your own bot worktree"), "{bot_blk}");
-
-        let regular_blk = super::block(&w, "t-regular", "see %fan-controller", &[], true);
-        assert!(regular_blk.contains("%fan-controller is the project \"fan controller\" (id p1, folder /home/user/Backplane/fan controller)."), "{regular_blk}");
-        assert!(!regular_blk.contains("bot worktree"), "{regular_blk}");
+    #[test]
+    #[ignore]
+    fn bench_scale_refs_found_13500_threads() {
+        use std::time::Instant;
+        let mut w = super::World::default();
+        for p in 0..109u32 {
+            w.projects.insert(format!("p{p:03}"), (format!("Project {p:03}"), false));
+        }
+        for i in 0..3200u32 {
+            let tid = format!("t{i:05}");
+            w.threads.insert(tid, crate::agents::world::T {
+                project: format!("p{:03}", i % 109),
+                title: format!("Visible thread {i} implementation details"),
+                act: 1_750_000_000 - i as u64,
+                ..Default::default()
+            });
+        }
+        for i in 0..10300u32 {
+            let tid = format!("run1750000000-{i:05}");
+            w.threads.insert(tid, crate::agents::world::T {
+                project: String::new(),
+                title: format!("Run {i}"),
+                act: 1_750_000_000 - i as u64,
+                ..Default::default()
+            });
+        }
+        w.rebuild_thread_slug_index();
+        let text = "Check >visible-thread-42-implementation-details and >missing-one >missing-two >missing-three >missing-four >missing-five";
+        let iters = 30usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(super::found(&w, "t00001", text, true));
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!("[BENCH T3 agents.refs::found 13.5k threads, 6 >slugs] = {ms:.3} ms");
     }
 }

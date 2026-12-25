@@ -87,7 +87,7 @@ final class DataClient {
     enum Conn: String { case offline, connecting, online }
 
     // what is shown
-    private(set) var conn: Conn = .offline { didSet { restartStrip() } }
+    private(set) var conn: Conn = .offline { didSet { if conn == .online, !olderFailed.isEmpty { olderFailed = [] }; restartStrip() } }
     private(set) var hasAttemptedConnect = false
     // the hub's restarts (feature `restarting`, HubRestart): what the connection strip shows, kept current by one timer
     private(set) var restartLine: HubRestart.Line = .usual
@@ -101,6 +101,8 @@ final class DataClient {
     private(set) var threads: [DThread] = []
     private(set) var entries: [String: [DEntry]] = [:]
     private(set) var older: [String: String] = [:]
+    /// Threads whose last older page could not be read: Retry shows until it is pressed or the hub is back.
+    private(set) var olderFailed: Set<String> = []
     private(set) var loadedThreads: Set<String> = []
     private(set) var listsLoaded = false
     var hasCachedSidebar: Bool { listsLoaded || !sections.isEmpty || !projects.isEmpty }
@@ -316,15 +318,11 @@ final class DataClient {
             pairingUnavailable = true
         }
         #if DEBUG || BP_MEASURE
-        if let l = ProcessInfo.processInfo.environment["BACKPLANE_LINK"] { links = l.split(separator: " ").map(String.init); pairingUnavailable = false }
+        if let l = ProcessInfo.processInfo.environment["BACKPLANE_LINK"] { links = l.split(separator: " ").map(String.init); pairingUnavailable = false; if ProcessInfo.processInfo.environment["BACKPLANE_LINK_KEEP"] == "1" { PairingStore.save(links) } }
         #endif
         restoreStreamerNames()
         loadCache()
         voice.client = self
-        IslandDecision.answer = { [weak self] key, params in
-            guard let self else { return false }
-            return await self.islandRPC("ask.answer", params, hub: key)
-        }
         watchIslands()
         machines.client = self
         notify.client = self
@@ -557,7 +555,7 @@ final class DataClient {
         home = nil; secondPrompt = nil; memoryConflicts = nil
         notice = HubNotice(); star = nil; telemetryNotice = nil; noProvider = nil; migration = DMigration(); migrationOpen = false; migrationError = ""
         dueThreads = []; dueProjects = []
-        projects = []; threads = []; entries = [:]; older = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
+        projects = []; threads = []; entries = [:]; older = [:]; olderFailed = []; olderUnknown = []; pageBoundaries = [:]; emptyPages = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
         features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
         chips = []; machine = "" // another hub's machines
         needsSoundTracker.reset()
@@ -1098,22 +1096,22 @@ final class DataClient {
     }
 
     private func markThreadDeleted(_ id: String) {
-        deletedThreadsThisSync.insert(id)
-        threads.removeAll { $0.id == id }
-        entries[id] = nil
-        older[id] = nil
-        threadHashes[id] = nil
-        threadIds[id] = nil
-        threadSeqs[id] = nil
-        scrollAnchors[id] = nil
+        forgetThread(id)
         if activeThreadId == id { activeThreadId = nil }
-        if let hub = link.flatMap({ Pairing.key($0) }) {
-            snapshotStore.removeThreadAsync(hubKey: hub, threadId: id)
-        }
         if open == id {
             open = nil
             deletedOpenThread = id
         }
+    }
+    /// Everything held of a thread that is gone. What is still on its way for it is dropped as it lands (deletedThreadsThisSync).
+    private func forgetThread(_ id: String) {
+        deletedThreadsThisSync.insert(id)
+        threads.removeAll { $0.id == id }
+        entries[id] = nil; older[id] = nil; olderRequests[id] = nil; olderFailed.remove(id)
+        olderUnknown.remove(id); pageBoundaries[id] = nil; emptyPages[id] = nil
+        threadHashes[id] = nil; threadIds[id] = nil; threadSeqs[id] = nil
+        scrollAnchors[id] = nil; loadedThreads.remove(id); dirtyThreads.remove(id)
+        if let hub = link.flatMap({ Pairing.key($0) }) { snapshotStore.removeThreadAsync(hubKey: hub, threadId: id) }
         scheduleSave()
     }
     func refresh() async { guard conn == .online else { return }; let g = gen; _ = try? await loadProjects(g); _ = try? await loadThreads(g); await loadLocks(); await loadHistory(); await loadSwarms(); await loadSections() }
@@ -1124,27 +1122,47 @@ final class DataClient {
     private var streamerChoices = (try? JSONDecoder().decode([String: StreamerChoice].self,
         from: UserDefaults.standard.data(forKey: "privacy.streamer") ?? Data())) ?? [:]
     private var streamerChoice: StreamerChoice { streamerChoices[usingKey] ?? StreamerChoice() }
-    var streamer: Bool { streamerChoice.on }
+    var streamer: Bool { streamerChoice.on || focusHides }
+    /// The person's own switch, which a Focus never touches.
+    var streamerOwn: Bool { streamerChoice.on }
+    /// A Focus on this phone hides names now (SurfaceCenter).
+    private(set) var focusHides = false
+    func hush(_ on: Bool) {
+        guard on != focusHides else { return }
+        if on && !streamer { clearOutside() }
+        focusHides = on
+        restoreStreamerNames()
+    }
+    /// The paired hubs under Streamer Mode, as chosen on this phone.
+    var streamerHubs: Set<String> { focusHides ? Set(links.compactMap { Pairing.key($0) }) : Set(streamerChoices.filter { $0.value.on }.keys) }
     var streamerMasks: [String: StreamerMask] = [:]
     @ObservationIgnored private var streamerSending = false
 
     private func saveStreamer(_ choice: StreamerChoice) {
-        if choice.on && !streamer {
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-            for activity in Island.activities {
-                Task { await activity.end(nil, dismissalPolicy: .immediate) }
-            }
-        }
+        if choice.on && !streamer { clearOutside() }
         streamerChoices[usingKey] = choice
         restoreStreamerNames()
         UserDefaults.standard.set(try? JSONEncoder().encode(streamerChoices), forKey: "privacy.streamer")
+    }
+    /// Nothing with a name on it stays in Notification Center or on the Lock Screen.
+    private func clearOutside() {
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+            // the Live Activity stays, with nothing on it: the hub's next word is redacted too
+            for activity in Island.activities {
+                var s = activity.content.state
+                s.private = true; s.approvalText = nil; s.quick = nil; s.tool = nil; s.summary = nil
+                s.lines = s.lines.map { .init(thread: $0.thread, title: "•••", doing: "Working", startedAt: $0.startedAt) }
+                Task { await activity.update(ActivityContent(state: s, staleDate: activity.content.staleDate)) }
+            }
     }
 
     func setStreamer(_ on: Bool) {
         var choice = streamerChoice
         choice.choose(on)
+        let was = streamer, waiting = SurfaceCenter.shared.whole.pendingCount
         saveStreamer(choice)
+        if on, !was, waiting > 0 { AlertActions.remind(waiting) }
         flushStreamer()
     }
 
@@ -1158,7 +1176,7 @@ final class DataClient {
 
     private func flushStreamer() {
         guard !streamerSending, streamerChoice.pending, conn == .online, has("streamer") else { return }
-        let g = gen, key = usingKey, value = streamer
+        let g = gen, key = usingKey, value = streamerChoice.on
         streamerSending = true
         Task {
             guard g == gen, key == usingKey else { return }
@@ -1412,7 +1430,10 @@ final class DataClient {
         guard entries[id] == nil, let hub = link.flatMap({ Pairing.key($0) }),
               let snap = snapshotStore.loadThread(hubKey: hub, threadId: id) else { return }
         entries[id] = snap.entries
-        older[id] = snap.older
+        if snap.exact == true {
+            older[id] = snap.older
+            recordPageBoundary(id, firstEntryId: snap.entries.first?.id, cursorBefore: snap.older)
+        } else { olderUnknown.insert(id) }
         if !snap.hashes.isEmpty { threadHashes[id] = snap.hashes }
         if !snap.ids.isEmpty { threadIds[id] = snap.ids }
         if snap.epoch == hubEpoch, snap.seq > 0 { threadSeqs[id] = snap.seq }
@@ -1426,6 +1447,8 @@ final class DataClient {
         defer { if openingThread?.id == id && openingThread?.gen == g { openingThread = nil } }
         var have: [String: String] = threadHashes[id] ?? [:]
         for e in entries[id] ?? [] where !e.h.isEmpty { have[e.id] = e.h }
+        // not held (or of no use): the reply then has the page's ids and its cursor
+        if olderUnknown.contains(id) || threadIds[id]?.isEmpty != false { have["@ids"] = nil }
         var params: [String: Any] = ["thread": id, "limit": 40, "have": have]
         if has("seqDelta"), !hubEpoch.isEmpty, let seq = threadSeqs[id], seq > 0, have["@thread"] != nil, have["@ids"] != nil {
             params["sinceSeq"] = seq
@@ -1465,6 +1488,8 @@ final class DataClient {
         if cur.epochChanged { hubEpoch = cur.epoch; shellSeq = 0; threadSeqs = [:] }
         if cur.seq > 0 { threadSeqs[id] = cur.seq }
         if !r.unchanged {
+            let same = r.hasNext && !olderUnknown.contains(id) && SnapshotReconcile.sameEmptyPage(replyIds: r.ids, page: r.next, last: emptyPages[id])
+            if r.hasNext { emptyPages[id] = r.ids?.isEmpty == true ? r.next : nil }
             let merged = SnapshotReconcile.mergeThreadOpen(
                 existing: entries[id] ?? [],
                 existingOlder: older[id],
@@ -1473,14 +1498,15 @@ final class DataClient {
                 replyIds: r.ids,
                 hasNext: r.hasNext,
                 replyNext: r.next,
-                unchanged: false
+                unchanged: same,
+                olderUnknown: olderUnknown.contains(id)
             )
+            if r.hasNext { olderUnknown.remove(id) }
             threadIds[id] = merged.ids
             if entries[id] != merged.entries { entries[id] = merged.entries }
             older[id] = merged.older
-            if r.hasNext, let firstId = r.entries.first?.id {
-                recordPageBoundary(id, firstEntryId: firstId, cursorBefore: r.next)
-            }
+            // the page's first entry, not the reply's: that has only what changed
+            if r.hasNext { recordPageBoundary(id, firstEntryId: r.ids?.first ?? r.entries.first?.id, cursorBefore: r.next) }
             loadedThreads.insert(id)
             if let t = r.thread { upsert(t) }
             if let w = r.work { work[id] = w.subs }
@@ -1505,13 +1531,17 @@ final class DataClient {
     @ObservationIgnored private var prefetched: [String: Date] = [:]
     @ObservationIgnored private var prefetchBusy = 0
     @ObservationIgnored private var touched: [String: UInt64] = [:]
+    /// Every page start among the entries held (those no longer held go at each save).
     @ObservationIgnored private var pageBoundaries: [String: [SnapshotReconcile.PageBoundary]] = [:]
+    /// Threads read from a file that does not say what comes before its first entry (ThreadSnapshot.exact), until the hub has.
+    @ObservationIgnored private var olderUnknown: Set<String> = []
+    /// The cursor of a thread's newest page, while that page shows no entry (SnapshotReconcile.sameEmptyPage).
+    @ObservationIgnored private var emptyPages: [String: String] = [:]
     private func recordPageBoundary(_ tid: String, firstEntryId: String?, cursorBefore: String?) {
         guard let firstId = firstEntryId, !firstId.isEmpty else { return }
         var list = pageBoundaries[tid] ?? []
         list.removeAll { $0.firstEntryId == firstId }
         list.append(SnapshotReconcile.PageBoundary(firstEntryId: firstId, cursorBefore: cursorBefore))
-        if list.count > 16 { list = Array(list.suffix(16)) }
         pageBoundaries[tid] = list
     }
     // a finger went down on a thread: read it now (and remember when, for the open timing)
@@ -1526,10 +1556,11 @@ final class DataClient {
         let g = gen
         Task {
             defer { prefetchBusy -= 1 }
-            guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, id != open else { return }
+            guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, id != open, !deletedThreadsThisSync.contains(id) else { return }
             let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
             entries[id] = r.entries + pending
             older[id] = r.next
+            olderUnknown.remove(id)
             recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
             loadedThreads.insert(id)
             dirtyThreads.insert(id)
@@ -1564,6 +1595,7 @@ final class DataClient {
     func closeThread(_ id: String) {
         guard ConnectLifecycle.shouldCloseActiveThread(closingId: id, currentOpenId: open) else { return }
         olderRequests[id] = nil
+        olderFailed.remove(id)
         open = nil
         if activeThreadId == id { activeThreadId = nil; scheduleSave() }
         sendDeskLook(force: false)
@@ -1581,11 +1613,12 @@ final class DataClient {
     private func refreshThread(_ id: String) async {
         flushText()
         let g = gen
-        guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen else { return }
+        guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, !deletedThreadsThisSync.contains(id) else { return }
         // keep what is still being sent
         let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
         entries[id] = r.entries + pending.filter { p in !r.entries.contains { $0.clientId != nil && $0.clientId == p.clientId } }
         older[id] = r.next
+        olderUnknown.remove(id)
         recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
         loadedThreads.insert(id)
         if let t = r.thread { upsert(t) }
@@ -1593,17 +1626,25 @@ final class DataClient {
         await loadQueue(id)
         await loadWork(id)
     }
-    // A request token keeps the header mounted during a fetch. Switching
-    // threads or reconnecting invalidates old replies, including parse work.
-    @ObservationIgnored private var olderRequests: [String: UUID] = [:]
-    func loadOlder(_ id: String, beforePrepend: (() -> Void)? = nil) {
-        guard let cursor = older[id], conn == .online, olderRequests[id] == nil else { return }
+    // One request per thread. Switching threads or reconnecting drops the
+    // token, which invalidates old replies, including parse work.
+    private var olderRequests: [String: UUID] = [:]
+    func loadingOlder(_ id: String) -> Bool { olderRequests[id] != nil }
+    /// The page before what is held. After a failure only the person's own word (`retry`) asks for it again; so does the hub coming back.
+    func loadOlder(_ id: String, retry: Bool = false, beforePrepend: (() -> Void)? = nil) {
+        guard let cursor = older[id], olderRequests[id] == nil, retry || !olderFailed.contains(id) else { return }
+        guard conn == .online else {
+            if conn == .offline { olderFailed.insert(id) }
+            return
+        }
+        if olderFailed.contains(id) { olderFailed.remove(id) }
         let token = UUID()
         olderRequests[id] = token
         Task {
             defer { if olderRequests[id] == token { olderRequests[id] = nil } }
-            guard let raw = try? await callRaw("thread.entries", ["thread": id, "limit": 40, "before": cursor]),
-                  olderRequests[id] == token, older[id] == cursor else { return }
+            let raw = try? await callRaw("thread.entries", ["thread": id, "limit": 40, "before": cursor])
+            guard olderRequests[id] == token, older[id] == cursor else { return }
+            guard let raw else { olderFailed.insert(id); return }
             let page = await Task.detached(priority: .userInitiated) { () -> DEntriesPage? in
                 guard let page = try? JSONDecoder().decode(DEntriesPage.self, from: raw) else { return nil }
                 for row in page.entries where row.kind == "assistant" && (64...32768).contains(row.text.utf8.count) {
@@ -1611,7 +1652,8 @@ final class DataClient {
                 }
                 return page
             }.value
-            guard let r = page, olderRequests[id] == token, older[id] == cursor else { return }
+            guard olderRequests[id] == token, older[id] == cursor else { return }
+            guard let r = page else { olderFailed.insert(id); return }
             flushText()
             var have = Set((entries[id] ?? []).map(\.id))
             let fresh = r.entries.filter { have.insert($0.id).inserted }
@@ -1769,6 +1811,7 @@ final class DataClient {
         dueTask?.cancel(); dueTask = nil
         if !dueThreads.isEmpty {
             let due = dueThreads; dueThreads = []
+            for t in due { deletedThreadsThisSync.remove(t.id) } // it is back: a linked machine's threads go and come with the link
             var ts = threads; var at = Dictionary(ts.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
             for t in due { if let i = at[t.id] { ts[i] = t } else { at[t.id] = ts.count; ts.append(t) } }
             threads = ts.sorted { $0.updatedAt > $1.updatedAt }
@@ -1786,6 +1829,7 @@ final class DataClient {
     }
     private func upsert(_ t: DThread) {
         flushLists()
+        deletedThreadsThisSync.remove(t.id)
         if let i = threads.firstIndex(where: { $0.id == t.id }) {
             threads[i] = t
         } else { threads.append(t) }
@@ -2185,7 +2229,7 @@ final class DataClient {
         do {
             let r: DThreadOpt = try await call("thread.act", p)
             flushLists()
-            if action == "delete" { threads.removeAll { $0.id == id }; entries[id] = nil; scheduleSave() }
+            if action == "delete" { forgetThread(id) }
             else if let t = r.thread { upsert(t) }
         } catch { failure = error.localizedDescription }
     }
@@ -2442,10 +2486,15 @@ final class DataClient {
 
     // MARK: alerts: only what the hub's gate lets through reaches here (native/host/src/push): an APNs push, or the same on the socket for a phone with no token
     private func notified(_ o: [String: Any]) {
-        guard !streamer else { return }
+        guard !streamer else {
+            if UIApplication.shared.applicationState == .active { SurfaceCenter.shared.toast(SurfaceToast(info: o, title: "", body: "", category: Self.category(o))) }
+            return
+        }
         let soundOn = notifySoundEnabled && AppSettings.shared.alertSound && (o["sound"] as? Bool ?? true)
         if UIApplication.shared.applicationState == .active {
             if needsSoundTracker.takeSlot(enabled: soundOn) { NotifySound.play() }
+            let t = SurfaceToast(info: o, title: o["title"] as? String ?? "", body: o["body"] as? String ?? "", category: Self.category(o))
+            if t.thread != viewing || !t.target.sub.isEmpty { SurfaceCenter.shared.toast(t) }
             return
         }
         guard pushToken == nil else { return }
@@ -2466,16 +2515,33 @@ final class DataClient {
         if let sub = (o["subKey"] as? String) ?? (o["sub"] as? String), !sub.isEmpty { info["sub"] = sub }
         if let room = o["room"] as? String, !room.isEmpty { info["room"] = room }
         if let kind = o["kind"] as? String, !kind.isEmpty { info["kind"] = kind }
+        if let quick = o["quick"] as? String, !quick.isEmpty { info["quick"] = quick }
         n.userInfo = info
+        n.categoryIdentifier = Self.category(o)
+        n.interruptionLevel = o["kind"] as? String == "needs_you" ? .timeSensitive : o["kind"] as? String == "digest" ? .passive : .active
         if let b = o["badge"] as? Int { n.badge = NSNumber(value: b) }
+        n.filterCriteria = FocusRule.criteria(needs: o["kind"] as? String == "needs_you", project: o["project"] as? String ?? "", hidden: false)
         if soundOn { n.sound = NotifySound.notificationSound }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: n, trigger: nil))
     }
-    /// A clear from the hub: what was dealt with leaves this phone, by its key.
-    func cleared(_ keys: [String], badge: Int?) async {
+    /// Which buttons an alert that came on the socket has: the category APNs would have named (native/host/src/push/mod.rs `treat`).
+    private static func category(_ o: [String: Any]) -> String {
+        func s(_ k: String) -> String { o[k] as? String ?? "" }
+        if let c = o["category"] as? String, !c.isEmpty { return c }
+        if !s("ask").isEmpty { return s("quick").isEmpty ? "APPROVAL_REVIEW" : "APPROVAL_ASK" }
+        if s("thread").isEmpty || s("kind") == "digest" { return "OPEN" }
+        return s("kind") == "needs_you" ? "THREAD_REPLY" : "THREAD_DONE"
+    }
+    /// A clear from the hub: what was dealt with leaves this phone, by its key, by its request, or by its thread.
+    func cleared(_ keys: [String], badge: Int?, ask: String = "", thread: String = "") async {
+        SurfaceCenter.shared.toastGone(ask: ask, thread: thread)
+        await SurfaceCenter.shared.load()
         let c = UNUserNotificationCenter.current()
         if let badge { try? await c.setBadgeCount(badge) }
-        let gone = await c.deliveredNotifications().filter { keys.contains($0.request.content.userInfo["key"] as? String ?? "") }.map(\.request.identifier)
+        let gone = await c.deliveredNotifications().filter { n in
+            let i = n.request.content.userInfo
+            return keys.contains(i["key"] as? String ?? "") || (!ask.isEmpty && i["ask"] as? String == ask) || (!thread.isEmpty && i["thread"] as? String == thread && (i["ask"] as? String ?? "").isEmpty)
+        }.map(\.request.identifier)
         if !gone.isEmpty { c.removeDeliveredNotifications(withIdentifiers: gone) }
     }
     private struct PushState: Decodable { var keys: [String]; var badge: Int; var quiet: String; var urgent: Bool }
@@ -2543,11 +2609,22 @@ final class DataClient {
         await EnterprisePush.shared.registerDevice(token: t, env: env, bundle: Bundle.main.bundleIdentifier ?? "", muted: !AppSettings.shared.alerts)
     }
     var apnsToken: String? { pushToken }
+    /// Names this phone to a hub in place of a token, on every hub it is paired with.
+    static var installation: String {
+        let d = UserDefaults.standard, id = d.string(forKey: "island.installation") ?? UUID().uuidString
+        d.set(id, forKey: "island.installation"); return id
+    }
+    /// What a hub needs to know to write this phone's pushes: whether it is muted, and whether its Focus hides names.
+    func devicePrefs(hide: Bool) -> [String: Any] {
+        var p: [String: Any] = ["installation": Self.installation, "private": hide, "mute": !AppSettings.shared.alerts]
+        if let t = pushToken { p["token"] = t }
+        return p
+    }
     /// This phone's switch: off, only what the person let through reaches it.
     func pushMute() async {
         if !AppSettings.shared.alerts { await syncIslands() }
         guard has("push"), let t = pushToken else { return }
-        _ = try? await call("device.prefs", ["token": t, "mute": !AppSettings.shared.alerts], as: DEmpty.self)
+        _ = try? await call("device.prefs", devicePrefs(hide: focusHides).merging(["token": t]) { _, b in b }, as: DEmpty.self)
         await registerEnterprise()
     }
     func setQuiet(_ spec: String) async { quiet = spec; _ = try? await call("push.prefs", ["notify.quiet": spec], as: DEmpty.self) }
@@ -2619,6 +2696,7 @@ final class DataClient {
         let d = (try? Data(contentsOf: Self.cacheURL(for: hub))) ?? (try? Data(contentsOf: Self.legacyCacheURL))
         guard let d, let c = try? JSONDecoder().decode(LegacyCache.self, from: d), c.hub == hub else { return }
         projects = c.projects; threads = c.threads; entries = c.entries; older = c.older
+        olderUnknown = Set(c.entries.keys)
         features = Set(c.features ?? []); sections = c.sections ?? []; groupsTo = c.groupsTo ?? []
         bots = c.bots ?? []; rooms = c.rooms ?? []; swarms = c.swarms ?? []; shellHashes = c.shellHashes ?? [:]
         shellHashes.removeValue(forKey: "@sections") // it kept no machines
@@ -2679,6 +2757,10 @@ final class DataClient {
                 if copy.live { copy.live = false }
                 return copy
             }
+            if let b = pageBoundaries[tid] {
+                let held = Set(committedAll.map(\.id))
+                pageBoundaries[tid] = b.filter { held.contains($0.firstEntryId) }
+            }
             let trimmed = SnapshotReconcile.trimWindowForDisk(
                 entries: committedAll,
                 older: older[tid],
@@ -2694,7 +2776,8 @@ final class DataClient {
                 entries: committed,
                 older: trimmed.older,
                 hashes: threadHashes[tid] ?? [:],
-                ids: threadIds[tid] ?? committed.map(\.id)
+                ids: threadIds[tid] ?? committed.map(\.id),
+                exact: trimmed.exact && !olderUnknown.contains(tid)
             ))
         }
         let snapsToWrite = threadSnaps
@@ -2762,7 +2845,9 @@ extension DataClient {
         Task {
             for await state in activity.activityStateUpdates {
                 if state == .stale {
-                    await activity.end(nil, dismissalPolicy: .immediate)
+                    // it says it is stale; asked now, the hub may answer, and a quarter of an hour of silence takes it away
+                    SurfaceCenter.shared.refresh()
+                    Task { try? await Task.sleep(for: .seconds(900)); if activity.activityState == .stale { await activity.end(nil, dismissalPolicy: .immediate) } }
                 }
                 if state == .ended || state == .dismissed {
                     islandObservers.remove(activity.id)
@@ -2783,7 +2868,7 @@ extension DataClient {
             await registerIsland(token, kind: "start", hub: key)
         }
         for activity in Island.activities where activity.attributes.hub == key {
-            if activity.activityState == .stale || !AppSettings.shared.alerts {
+            if !AppSettings.shared.alerts {
                 await activity.end(nil, dismissalPolicy: .immediate)
             } else if let data = activity.pushToken {
                 await registerIsland(data, kind: "activity", hub: key)
@@ -2798,9 +2883,7 @@ extension DataClient {
             await islandRPC("device.drop", ["token": hex], hub: hub)
             return
         }
-        let defaults = UserDefaults.standard
-        let installation = defaults.string(forKey: "island.installation") ?? UUID().uuidString
-        defaults.set(installation, forKey: "island.installation")
+        let installation = Self.installation
         await islandRPC("device.register", [
             "token": hex, "platform": "ios", "kind": kind, "hubKey": hub,
             "installation": installation, "env": APNsEnv.current(),
@@ -2851,38 +2934,14 @@ extension DataClient {
     fileprivate func exerciseIsland(_ scenario: String) async {
         for a in Activity<IslandAttributes>.activities { await a.end(nil, dismissalPolicy: .immediate) }
         try? await Task.sleep(for: .seconds(1))
-        let review = scenario == "approval" || scenario == "single"
-        let secondary = scenario == "minimal"
-        let state = IslandAttributes.ContentState(
-            running: 4, startedAt: Int(Date.now.timeIntervalSince1970) - 274,
-            approvalId: review ? "approval-2" : "",
-            approvalText: review ? "Edit: Allow the charger footprint change on Rev F?" : nil, quick: review ? "Edit: Allow the charger footprint change on Rev F?" : nil, pending: review ? (scenario == "single" ? 1 : 2) : 0,
-            headline: review ? "Needs approval" : "Working",
-            lines: [
-                .init(thread: "t1", title: secondary ? "Sensor board · Rev C" : "USB-C power delivery · Rev F / controller validation", doing: review ? "Review approval" : "Checking differential pair lengths across the USB-C connector and controller"),
-                .init(thread: "t2", title: "Bootloader recovery tests", doing: "Running tests"),
-                .init(thread: "t3", title: "Battery charger", doing: "Routing")
-            ])
         do {
-            if scenario == "single" {
-                // Test stand-in for an acknowledged ask.answer. The intent still runs in the app.
-                IslandDecision.answer = { key, params in
-                    guard key == "sim-0", params["thread"] == "t1", params["ask"] == "approval-2",
-                          params["quick"] == state.quick,
-                          let current = Island.activities.first(where: { $0.attributes.hub == key }) else { return false }
-                    let result = params["answer"] == "accept" ? "Approved" : "Denied"
-                    let next = IslandAttributes.ContentState(running: 4, startedAt: state.startedAt, headline: "Working",
-                        lines: [.init(thread: "t1", title: state.lines[0].title, doing: result)] + Array(state.lines.dropFirst()))
-                    await current.update(ActivityContent(state: next, staleDate: nil))
-                    return true
-                }
-            }
-            let activity = try Island.request(attributes: IslandAttributes(hub: "sim-0"),
-                                              content: ActivityContent(state: state, staleDate: scenario == "stale" ? .now.addingTimeInterval(-600) : nil))
-            if scenario == "end" {
-                try? await Task.sleep(for: .seconds(3))
-                let done = IslandAttributes.ContentState(running: 0, startedAt: state.startedAt, finishedAt: Int(Date.now.timeIntervalSince1970), headline: "Finished", lines: [.init(thread: "t1", title: state.lines[0].title, doing: "Checks completed")])
-                await activity.end(ActivityContent(state: done, staleDate: nil), dismissalPolicy: .after(.now.addingTimeInterval(45)))
+            let s = IslandPreview.state(["approval": "needs", "end": "done"][scenario] ?? scenario)
+            let a = try Island.request(attributes: IslandAttributes(hub: IslandPreview.hub), content: ActivityContent(state: scenario == "end" ? IslandPreview.state("single") : s, staleDate: nil))
+            if scenario == "stale" { try? await Task.sleep(for: .seconds(1)); await a.update(ActivityContent(state: s, staleDate: .now.addingTimeInterval(-60))) }
+            if scenario == "end" { try? await Task.sleep(for: .seconds(4)); await a.end(ActivityContent(state: s, staleDate: nil), dismissalPolicy: .after(.now.addingTimeInterval(120))) }
+            if scenario == "voice" {
+                await a.end(nil, dismissalPolicy: .immediate)
+                _ = try Activity.request(attributes: VoiceAttributes(name: "Bub"), content: ActivityContent(state: .init(phase: "speaking", since: .now, words: IslandPreview.state("done").summary ?? ""), staleDate: nil))
             }
         } catch { print("Simulator Live Activity failed: \(error)") }
     }

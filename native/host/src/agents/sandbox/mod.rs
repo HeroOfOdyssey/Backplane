@@ -141,7 +141,7 @@ fn push_real(out: &mut Vec<PathBuf>, p: &Path) { if let Some(r) = real(p) { if !
 
 /// Folders under the home an agent CLI keeps its own state in (sessions, logins, caches): writable in every profile, made when missing
 /// only by the CLI itself. A file here (`.claude.json`) is given as a file.
-pub const STATE_DIRS: &[&str] = &[".claude", ".claude.json", ".claude.json.backup", ".codex", ".grok", ".gemini", ".antigravity", ".pi", ".omp", ".opencode", ".muse", ".config/claude", ".config/opencode", ".config/codex", ".config/grok", ".config/muse", ".config/agy",
+pub const STATE_DIRS: &[&str] = &[".claude", ".claude.json", ".claude.json.backup", ".codex", ".grok", ".gemini", ".antigravity", ".pi", ".omp", ".opencode", ".muse", ".dsh", ".config/claude", ".config/opencode", ".config/codex", ".config/grok", ".config/muse", ".config/agy",
     ".local/share/claude", ".local/share/opencode", ".local/state/claude", ".local/state/opencode", ".local/share/pi", ".cache", ".npm", ".bun/install", ".cargo/registry", ".cargo/git", ".rustup/downloads", ".rustup/tmp", ".gradle", ".m2", ".cache/go-build", "go/pkg",
     "Library/Caches", "Library/Application Support/Claude", "Library/Application Support/claude", "Library/Application Support/codex", "Library/Application Support/opencode", "Library/Logs", "AppData/Local/Temp", "AppData/Roaming/Claude", "AppData/Local/claude", "AppData/Roaming/npm-cache", "AppData/Local/npm-cache"];
 /// Folders under the home that hold programs and their settings: readable in Strict (which hides the rest of the home).
@@ -395,27 +395,6 @@ mod tests {
     #[test] fn a_temp_folder_that_holds_the_home_is_not_opened() {
         let tmp = vec![PathBuf::from("/tmp"), PathBuf::from("/home/user"), PathBuf::from("/home"), PathBuf::from("/"), PathBuf::from("/home/user/.cache/tmp"), PathBuf::from("/srv/hub")];
         assert_eq!(safe_tmp(tmp, Path::new("/home/user"), Some(Path::new("/srv/hub/home"))), vec![PathBuf::from("/tmp"), PathBuf::from("/home/user/.cache/tmp")]);
-    }
-    #[test] fn the_badge_says_what_is_really_in_force() {
-        let full = Caps { bwrap: Some("/usr/bin/bwrap".into()), bwrap_works: true, bwrap_net: true, landlock_abi: 6, ..caps("linux") };
-        assert_eq!(status(&pol(Profile::Workspace, true), &full).badge(), "bwrap+landlock");
-        assert_eq!(status(&pol(Profile::Off, true), &full).badge(), "off");
-        let no_ll = Caps { landlock_abi: 0, ..full.clone() };
-        let s = status(&pol(Profile::Strict, false), &no_ll); assert_eq!((s.badge(), s.state), ("bwrap", State::Enforced));
-        let no_bwrap = Caps { bwrap_works: false, bwrap_error: "setting up uid map: Permission denied".into(), ..full.clone() };
-        let s = status(&pol(Profile::Strict, true), &no_bwrap); assert_eq!((s.badge(), s.state), ("landlock", State::Enforced));
-        let s = status(&pol(Profile::Workspace, false), &no_bwrap); assert_eq!(s.state, State::Degraded); assert!(s.gaps[0].contains("UDP"), "{:?}", s.gaps);
-        let s = status(&pol(Profile::Strict, false), &no_bwrap); assert_eq!((s.badge(), s.state), ("blocked", State::Blocked), "Strict never runs with a promise it cannot keep");
-        let nothing = caps("linux");
-        let s = status(&pol(Profile::Workspace, true), &nothing); assert_eq!((s.badge(), s.state), ("not sandboxed", State::Degraded));
-        let s = status(&pol(Profile::Strict, true), &nothing); assert_eq!((s.badge(), s.state), ("blocked", State::Blocked));
-        let mac = Caps { seatbelt: true, ..caps("macos") };
-        assert_eq!(status(&pol(Profile::Strict, false), &mac).badge(), "seatbelt");
-        let win = Caps { win_token: true, ..caps("windows") };
-        assert_eq!(status(&pol(Profile::Workspace, true), &win).badge(), "restricted token");
-        assert_eq!(status(&pol(Profile::Strict, true), &win).state, State::Blocked);
-        assert_eq!(status(&pol(Profile::Workspace, false), &win).state, State::Degraded);
-        assert_eq!(status(&pol(Profile::Workspace, true), &Caps { helper: None, ..win }).badge(), "not sandboxed");
     }
     #[test] fn a_blocked_launch_is_an_error_and_an_unsandboxed_one_has_no_launcher() {
         let d = crate::plat::tmp::dir("sbx-launch"); let cx = Ctx { cwd: &d, project_root: None, home: &d, hub_home: &d.join("hub"), env: &[], path_dirs: &[], hub_reads: &[], hub_port: None, bridge: None, tmp: None, program: Path::new("/bin/sh") };

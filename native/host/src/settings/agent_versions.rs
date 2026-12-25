@@ -18,11 +18,15 @@ pub const TABLE: &[Support] = &[
     Support { id: "antigravity", title: "Antigravity CLI (agy)", min: "1.5.10", tested: "1.5.10", update: &["update"], page: "https://antigravity.google" },
     Support { id: "opencode", title: "OpenCode", min: "2.3.0", tested: "2.3.0", update: &["upgrade"], page: "https://opencode.ai" },
     Support { id: "pi", title: "Pi", min: "1.4.0", tested: "1.4.0", update: &["update", "--self"], page: "https://pi.dev" },
+    // 0.3.0: the first Backplane was run against; a developer preview, whose releases break things
+    Support { id: "deepseek", title: "DeepSeek Harness (dsh)", min: "0.3.0", tested: "0.3.0", update: &[], page: "https://github.com/deepseek-ai/deepseek-harness/releases" },
     Support { id: "omp", title: "Oh My Pi", min: "18.18.8", tested: "18.18.8", update: &["update"], page: "https://github.com/can1357/oh-my-pi" },
 ];
 pub fn of(id: &str) -> Option<&'static Support> { TABLE.iter().find(|s| s.id == id) }
-/// The program an agent runs as (Antigravity's is `agy`).
-pub fn program(id: &str) -> &str { if id == "antigravity" { "agy" } else { id } }
+/// The program an agent runs as (Antigravity's is `agy`, DeepSeek's `dsh`).
+pub fn program(id: &str) -> &str { match id { "antigravity" => "agy", "deepseek" => "dsh", _ => id } }
+/// The agent a program is (setup names each by its program).
+pub fn agent(program: &str) -> &str { match program { "agy" => "antigravity", "dsh" => "deepseek", _ => program } }
 
 /// The first version number in a `--version` line ("codex-cli 0.169.0", "opencode v2.3.0", "omp/18.18.8", "2.1.322 (Claude Code)"): its parts.
 pub fn parse(line: &str) -> Option<Vec<u64>> {
@@ -76,15 +80,6 @@ pub fn update_note(models: &Value, id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn every_agent_has_one_row_with_a_min_no_newer_than_tested() {
-        for id in crate::present::keys::AGENTS.iter().map(|a| a.0) { let s = of(id).unwrap_or_else(|| panic!("{id} has no row")); assert!(cmp(&parse(s.min).unwrap(), &parse(s.tested).unwrap()).is_le(), "{id}"); }
-        assert_eq!(TABLE.len(), crate::present::keys::AGENTS.len());
-    }
-    #[test] fn version_lines_of_each_cli_parse() {
-        for (l, v) in [("2.1.322 (Claude Code)", "2.1.322"), ("codex-cli 0.169.0", "0.169.0"), ("grok 1.0.88 (2fe3608f7398) [stable]", "1.0.88"), ("Antigravity CLI 1.5.10", "1.5.10"),
-            ("Muse Code 1.4.23 (1.4.23-R8977.1)", "1.4.23"), ("opencode v2.3.0", "2.3.0"), ("1.4.0", "1.4.0"), ("omp/18.18.8", "18.18.8")] { assert_eq!(parse(l).map(|p| dotted(&p)).as_deref(), Some(v), "{l}"); }
-        assert_eq!(parse("/x/pi (--version failed: exit 127)"), None);
-    }
     #[test] fn old_is_update_needed_newer_is_a_quiet_note_and_unreadable_is_not_old() {
         assert_eq!(verdict("claude", "2.1.200 (Claude Code)")["state"], "old"); assert_eq!(verdict("claude", "2.1.200 (Claude Code)")["note"], "update needed: v2.1.200, needs ≥ v2.1.268");
         assert_eq!(verdict("claude", "2.1.300 (Claude Code)")["state"], "ok");

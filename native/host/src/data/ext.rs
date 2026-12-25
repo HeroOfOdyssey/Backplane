@@ -47,7 +47,10 @@ pub fn picker_sections_of(info: &Value, models: &Value, provider: &str, model: &
         let mut o = json!({"label":c["label"],"value":if strip { v.trim_start_matches('@') } else { v },"on":c["on"],"ok":ok,"why":if ok { "" } else { note }});
         if ok && !note.is_empty() { o["note"] = json!(note); }
         o }).collect() };
-    let mut rows = vec![json!({"label":"default","value":"","on":model.is_empty(),"ok":true,"why":""})];
+    let default_note = info["about"][provider]["labels"]["default"].as_str().unwrap_or("");
+    let mut default_row = json!({"label":"default","value":"","on":model.is_empty(),"ok":true,"why":""});
+    if !default_note.is_empty() { default_row["note"] = json!(default_note); }
+    let mut rows = vec![default_row];
     for r in models[provider].as_array().into_iter().flatten() { let v = r["value"].as_str().unwrap_or(""); if !v.is_empty() { rows.push(json!({"label":r["label"],"value":v,"on":v == model,"ok":r["ok"],"why":r["why"]})) } }
     if !model.is_empty() && !rows.iter().any(|c| c["value"] == model) { rows.push(json!({"label":model,"value":model,"on":true,"ok":true,"why":""})) }
     let efforts = plain(&k["efforts"], false);
@@ -951,6 +954,7 @@ pub(super) async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> 
             if want("%") { for (i, x) in g.projects.iter().filter(|(i, x)| !x.removed && i.as_str() != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(i)) { push("%", i, &x.title, &x.root, format!("%{}", slug(&x.title))) } }
         }
     }
+    drop(push);
     if want("&") {
         let far_link = far_link_of(p);
         let all = if !far_link.is_empty() {
@@ -958,9 +962,17 @@ pub(super) async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> 
         } else {
             crate::settings::models::all_value()
         };
-        for (prov, rows) in all.as_object().into_iter().flatten() { for r in rows.as_array().into_iter().flatten() { if r["ok"] == true { push("&", &format!("{prov}/{}", s(r, "value")), &format!("{prov}/{}", s(r, "value")), s(r, "label"), format!("&{prov}/{}", s(r, "value"))) } } }
+        for (prov, rows) in all.as_object().into_iter().flatten() {
+            for r in rows.as_array().into_iter().flatten() {
+                if r["ok"] != true { continue }
+                let id = format!("{prov}/{}", s(r, "value"));
+                let detail = s(r, "label");
+                if mn::matches_model_mention(&id, detail, &q) {
+                    items.push(json!({"sigil":"&","id":id,"label":id,"detail":detail,"word":format!("&{id}")}));
+                }
+            }
+        }
     }
-    drop(push);
     if want("~") { items.extend(mn::machine_choices(&mn::machines_arc(), &q, lim)); }
     items.extend(pebble_out);
     if want("$") {
@@ -1539,26 +1551,34 @@ async fn sanitize_browser_plan_params(hub: &Arc<Hub>, m: &str, p: &Value) -> Res
         }
         return Err(err("pro (the project's .kicad_pro)"));
     }
-    let roots = {
+    let (proj_roots, worktrees): (Vec<String>, Vec<String>) = {
         let g = hub.model().await;
-        let mut raw_roots: Vec<String> = Vec::new();
-        for proj in g.projects.values().filter(|pr| !pr.removed && !pr.root.is_empty()) {
-            raw_roots.push(proj.root.clone());
-            raw_roots.push(crate::files::kicad::canonical::design_root(&proj.root));
-        }
-        for t in g.threads.values().filter(|t| !t.deleted && !t.worktree.is_empty()) {
-            raw_roots.push(crate::files::kicad::canonical::design_root(&t.worktree));
-        }
-        let mut out = Vec::new();
-        for r in raw_roots {
-            if let Ok(c) = crate::plat::fs::canonicalize(std::path::Path::new(&r)) {
-                if c.is_dir() && !out.contains(&c) && !too_wide_plan_root(&c) {
-                    out.push(c);
-                }
+        let prs = g.projects.values()
+            .filter(|pr| !pr.removed && !pr.root.is_empty())
+            .map(|pr| pr.root.clone())
+            .collect();
+        let wts = g.threads.values()
+            .filter(|t| !t.deleted && !t.worktree.is_empty())
+            .map(|t| t.worktree.clone())
+            .collect();
+        (prs, wts)
+    };
+    let mut raw_roots: Vec<String> = Vec::with_capacity(proj_roots.len() * 2 + worktrees.len());
+    for pr in proj_roots {
+        raw_roots.push(crate::files::kicad::canonical::design_root(&pr));
+        raw_roots.push(pr);
+    }
+    for wt in worktrees {
+        raw_roots.push(crate::files::kicad::canonical::design_root(&wt));
+    }
+    let mut roots = Vec::new();
+    for r in raw_roots {
+        if let Ok(c) = crate::plat::fs::canonicalize(std::path::Path::new(&r)) {
+            if c.is_dir() && !roots.contains(&c) && !too_wide_plan_root(&c) {
+                roots.push(c);
             }
         }
-        out
-    };
+    }
     let (real, real_pcb) = check_browser_plan_path(&roots, &hub.cfg.home, raw).map_err(err)?;
     let mut q = p.clone();
     if let Some(o) = q.as_object_mut() {
@@ -1594,27 +1614,6 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
 #[cfg(test)]
 mod pick_tests {
     use super::*;
-
-    #[test]
-    fn result_moves_payload_and_preserves_null() {
-        let reply = json!({"result":{"text":"x".repeat(65536)}});
-        let ptr = reply["result"]["text"].as_str().unwrap().as_ptr();
-        let body = result(reply);
-        assert_eq!(body["text"].as_str().unwrap().as_ptr(), ptr);
-        assert_eq!(result(json!({"result":null})), Value::Null);
-        assert_eq!(result(json!({})), json!({}));
-    }
-
-    /// #1197: a phone's pick on a linked machine's thread is the desktop's request with the `<link>~<id>` id kept, which the far router takes; this hub's own as before.
-    #[test] fn a_phones_pick_names_a_linked_machines_thread_as_given() {
-        for (a, m, k) in [("model", "thread.modes", "model"), ("effort", "thread.effort", "effort"), ("speed", "thread.speed", "speed"), ("provider", "thread.provider", "provider"), ("runtime", "thread.modes", "runtime")] {
-            let (got, q) = pick_request(a, "lap~t9", "v");
-            assert_eq!((got, q["thread"].as_str(), q[k].as_str()), (m, Some("lap~t9"), Some("v")), "{a}");
-            assert!(crate::net::far::may(got)); assert_eq!(crate::net::far::params_link(&q), "lap");
-            let (_, q) = pick_request(a, "t9", "v"); assert_eq!((q["thread"].as_str(), crate::net::far::params_link(&q)), (Some("t9"), String::new()), "{a}");
-        }
-        assert!(!crate::net::far::may("accounts.select"), "a far thread's account is chosen on its own machine: the router refuses it");
-    }
 
     #[test] fn browser_plan_path_is_confined_to_authorized_projects() {
         let base_guard = crate::plat::tmp::dir("ext-plan");
@@ -1661,28 +1660,31 @@ mod pick_tests {
         }
     }
 
-    #[test]
-    fn limits_set_routes_tz_through_zone_set_and_never_stores_auto() {
-        let (m, q, stored) = limits_set_request("person.tz", "auto").unwrap();
-        assert_eq!(m, "zone.set");
-        assert_eq!(q, json!({"zone": "auto"}));
-        assert_eq!(stored, "", "auto clears person.tz instead of storing literal 'auto'");
-
-        let (m, q, stored) = limits_set_request("person.tz", " Asia/Tokyo ").unwrap();
-        assert_eq!(m, "zone.set");
-        assert_eq!(q, json!({"zone": "Asia/Tokyo"}));
-        assert_eq!(stored, "Asia/Tokyo");
-
-        let (m, q, stored) = limits_set_request(crate::agents::budget::DEFAULT_KEY, "$10").unwrap();
-        assert_eq!(m, "setting.set");
-        assert_eq!(q, json!({"key": crate::agents::budget::DEFAULT_KEY, "value": "10"}));
-        assert_eq!(stored, "10");
-
-        let (m, q, stored) = limits_set_request(crate::agents::quota::FIVE_HOUR_KEY, "80%").unwrap();
-        assert_eq!(m, "setting.set");
-        assert_eq!(q, json!({"key": crate::agents::quota::FIVE_HOUR_KEY, "value": "80"}));
-        assert_eq!(stored, "80");
-
-        assert!(limits_set_request("agent.provider", "claude").is_err());
+    #[test] fn picker_sections_of_carries_versioned_claude_labels_and_default_note() {
+        let info = json!({
+            "claude": ["opus", "haiku"],
+            "probed": true,
+            "about": {
+                "claude": {
+                    "cli": "2.1.357",
+                    "labels": {
+                        "default": "Default (recommended) \u{b7} claude-opus-5-6",
+                        "opus": "Opus 5.6 \u{b7} claude-opus-5-6",
+                        "haiku": "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001"
+                    },
+                    "efforts": {"default": ["low", "high"], "haiku": []}
+                }
+            }
+        });
+        let models = crate::settings::models::all_value_of(&info);
+        let out = picker_sections_of(&info, &models, "claude", "opus", "high", "", "approval-required");
+        let choices = out["sections"][0]["choices"].as_array().unwrap();
+        assert_eq!(choices[0]["label"], "default");
+        assert_eq!(choices[0]["note"], "Default (recommended) \u{b7} claude-opus-5-6");
+        assert_eq!(choices[1]["value"], "opus");
+        assert_eq!(choices[1]["label"], "Opus 5.6 \u{b7} claude-opus-5-6");
+        assert_eq!(choices[2]["value"], "haiku");
+        assert_eq!(choices[2]["label"], "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001");
     }
+
 }

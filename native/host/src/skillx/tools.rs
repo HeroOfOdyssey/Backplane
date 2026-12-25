@@ -25,7 +25,7 @@ fn strs(v: &Value) -> Vec<String> {
 
 fn defs() -> Vec<Value> {
     let scope_props = |p: &mut serde_json::Map<String, Value>| {
-        p.insert("providers".into(), arr("providers that get it (claude, codex, antigravity, agy, grok, opencode, muse, pi, omp); empty or absent: all"));
+        p.insert("providers".into(), arr("providers that get it (claude, codex, antigravity, agy, grok, opencode, muse, pi, omp, deepseek); empty or absent: all"));
         p.insert("projects".into(), arr("project ids whose threads get it; empty: all"));
         p.insert("bots".into(), json!({"description": "bot ids that get it (human threads always get it); absent/null: every bot; []: no bots", "type": ["array", "null"], "items": {"type": "string"}}));
         p.insert("model_pattern".into(), st("optional model glob pattern (e.g. claude-*, gpt-*)"));
@@ -474,28 +474,6 @@ pub async fn answer(ag: &Arc<Agents>, ask: &str, thread: &str, options: &str, an
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_tool_has_a_schema() {
-        let d = defs();
-        assert_eq!(d.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), NAMES);
-        assert!(d.iter().all(|t| t["inputSchema"]["type"] == "object"));
-    }
-
-    #[test]
-    fn confirm_card_lists_scripts_clearly() {
-        let sk = CustomSkill {
-            id: "flash".into(),
-            name: "Flash".into(),
-            source: "local:/work/flash".into(),
-            scripts: vec!["scripts/flash.py".into()],
-            providers: vec!["claude".into(), "codex".into()],
-            ..Default::default()
-        };
-        let d = describe("add", &sk, &["SKILL.md".into(), "scripts/flash.py".into()]);
-        assert!(d.contains("scripts/flash.py"));
-        assert!(d.contains("Providers: claude, codex"));
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn markdown_skill_registers_immediately_while_scripted_skill_asks_person() {

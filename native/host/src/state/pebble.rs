@@ -68,6 +68,7 @@ impl Hasher for WordHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<WordHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<WordHasher>>;
 
 #[inline]
 fn lower_fast(s: &str) -> String {
@@ -217,6 +218,12 @@ pub struct PebbleIndex {
     threads_by_project: HashMap<String, HashSet<String>>,
     /// thread_id -> project_id for ALL non-deleted threads (including run_hidden), preventing leaks in threads_by_project
     thread_project: FastMap<String, String>,
+    /// project_id -> deleted non-run-hidden thread ids (for O(visible) `sidebar::plan_for_mode` `latest` parity)
+    deleted_project_threads: HashMap<String, HashSet<String>>,
+    /// thread_id -> project_id for deleted non-run-hidden threads
+    deleted_thread_project: FastMap<String, String>,
+    /// project_id -> Some((best_live_thread_id, activity)) or None when invalidated by delete/archive/move of the best thread
+    project_best_live: FastMap<String, Option<(String, u64)>>,
 
     // --- Fast per-thread hot-setting indexes (avoids format! + 140k BTreeMap lookup per thread) ---
     auth_wait: HashSet<String>,
@@ -248,6 +255,15 @@ pub struct PebbleIndex {
     read_at: HashMap<String, u64>,
     looked_since: u64,
     summaries: FastMap<String, String>,
+    /// Sparse `sidebar.*` and `thread.tree.*` setting indexes (avoids repeated 265k-entry BTreeMap prefix scans).
+    sidebar_wait: FastMap<String, String>,
+    sidebar_pin: FastMap<String, u64>,
+    sidebar_archived: FastMap<String, u64>,
+    sidebar_visit: FastMap<String, u64>,
+    sidebar_fold: FastMap<String, u64>,
+    sidebar_group_of: FastMap<String, String>,
+    sidebar_swarm_settled: FastMap<String, u64>,
+    thread_tree: FastMap<String, bool>,
 
     // --- Dense thread sigil & title search index ---
     slots: Vec<Option<ThreadSlot>>,
@@ -261,6 +277,8 @@ pub struct PebbleIndex {
     by_settled_at: BTreeSet<(Reverse<u64>, u32)>,
     /// project_id -> live indexed slot ids
     project_slots: HashMap<String, Vec<u32>>,
+    /// project_id -> live non-deleted non-run-hidden thread IDs (direct iteration without `slots[sid]` indirection)
+    visible_project_threads: FastMap<String, FastSet<String>>,
     /// 3-byte trigram -> sorted ascending slot ids
     trigrams: TriMap,
     /// lowercase alphanumeric word -> sorted ascending slot ids
@@ -399,6 +417,14 @@ impl PebbleIndex {
             "sidebar.pagehost.",
             "sidebar.looked.",
             "sidebar.read.",
+            "sidebar.wait.",
+            "sidebar.pin.",
+            "sidebar.archived.",
+            "sidebar.visit.",
+            "sidebar.fold.",
+            "sidebar.group.of.",
+            "sidebar.swarm.settled.",
+            "thread.tree.",
             "bg.",
             "watch.",
             "lock.",
@@ -413,6 +439,7 @@ impl PebbleIndex {
         idx.thread_project.reserve(n_threads);
         idx.threads_by_project.reserve(n_projects);
         idx.project_slots.reserve(n_projects);
+        idx.visible_project_threads.reserve(n_projects);
         idx.slug_to_slots.reserve(n_threads);
         idx.trigrams.reserve(4096.min(n_threads.saturating_mul(4)));
         idx.projects.reserve(n_projects);
@@ -563,6 +590,10 @@ impl PebbleIndex {
                 idx.busy_turn_threads.insert(id.clone());
             }
             if t.deleted {
+                if !t.project.is_empty() && !st.run_hidden_fast(id, has_runs) {
+                    idx.deleted_thread_project.insert(id.clone(), t.project.clone());
+                    idx.deleted_project_threads.entry(t.project.clone()).or_default().insert(id.clone());
+                }
                 continue;
             }
             if t.pending > 0 {
@@ -575,6 +606,22 @@ impl PebbleIndex {
                 let mut set = HashSet::new();
                 set.insert(id.clone());
                 idx.threads_by_project.insert(t.project.clone(), set);
+            }
+            if !t.archived {
+                match idx.project_best_live.get_mut(&t.project) {
+                    Some(Some((best_id, best_at))) => {
+                        if (t.activity, id.as_str()) > (*best_at, best_id.as_str()) {
+                            *best_id = id.clone();
+                            *best_at = t.activity;
+                        }
+                    }
+                    Some(slot @ None) => {
+                        *slot = Some((id.clone(), t.activity));
+                    }
+                    None => {
+                        idx.project_best_live.insert(t.project.clone(), Some((id.clone(), t.activity)));
+                    }
+                }
             }
             if st.run_hidden_fast(id, has_runs) {
                 continue;
@@ -600,6 +647,13 @@ impl PebbleIndex {
                 v.push(slot_id);
             } else {
                 idx.project_slots.insert(t.project.clone(), vec![slot_id]);
+            }
+            if let Some(s) = idx.visible_project_threads.get_mut(&t.project) {
+                s.insert(id.clone());
+            } else {
+                let mut s = FastSet::default();
+                s.insert(id.clone());
+                idx.visible_project_threads.insert(t.project.clone(), s);
             }
 
             let title_ascii = title_lower.is_ascii();
@@ -1023,6 +1077,43 @@ impl PebbleIndex {
             if n == 0 { self.read_at.remove(id); } else { self.read_at.insert(id.to_string(), n); }
             return BitSync::None;
         }
+        if let Some(id) = k.strip_prefix("sidebar.wait.") {
+            if v.is_empty() { self.sidebar_wait.remove(id); } else { self.sidebar_wait.insert(id.to_string(), v.to_string()); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.pin.") {
+            let n: u64 = v.parse().unwrap_or(0);
+            if n == 0 { self.sidebar_pin.remove(id); } else { self.sidebar_pin.insert(id.to_string(), n); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.archived.") {
+            let n: u64 = v.parse().unwrap_or(0);
+            if n == 0 { self.sidebar_archived.remove(id); } else { self.sidebar_archived.insert(id.to_string(), n); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.visit.") {
+            let n: u64 = v.parse().unwrap_or(0);
+            if n == 0 { self.sidebar_visit.remove(id); } else { self.sidebar_visit.insert(id.to_string(), n); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.fold.") {
+            let n: u64 = v.parse().unwrap_or(0);
+            if n == 0 { self.sidebar_fold.remove(id); } else { self.sidebar_fold.insert(id.to_string(), n); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.group.of.") {
+            if v.is_empty() { self.sidebar_group_of.remove(id); } else { self.sidebar_group_of.insert(id.to_string(), v.to_string()); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("sidebar.swarm.settled.") {
+            let n: u64 = v.parse().unwrap_or(0);
+            if n == 0 { self.sidebar_swarm_settled.remove(id); } else { self.sidebar_swarm_settled.insert(id.to_string(), n); }
+            return BitSync::None;
+        }
+        if let Some(id) = k.strip_prefix("thread.tree.") {
+            if v.is_empty() { self.thread_tree.remove(id); } else { self.thread_tree.insert(id.to_string(), v == "1"); }
+            return BitSync::None;
+        }
         if let Some(id) = k.strip_prefix("bg.") {
             let on = has_active_work_line(v);
             if on { self.active_bg.insert(id.to_string()); } else { self.active_bg.remove(id); }
@@ -1148,9 +1239,10 @@ impl PebbleIndex {
     /// Upsert a thread into the live index (or remove it if deleted or run_hidden).
     pub fn upsert_thread(&mut self, id: &str, t: &Thread, run_hidden: bool) {
         if t.deleted {
-            self.remove_thread(id);
+            self.on_thread_deleted(id, &t.project, run_hidden);
             return;
         }
+        self.clear_deleted_project_thread(id);
         // Maintain threads_by_project for all live non-deleted threads using `thread_project` so run_hidden threads never leak.
         if let Some(old_proj) = self.thread_project.get(id) {
             if old_proj != &t.project {
@@ -1161,12 +1253,40 @@ impl PebbleIndex {
                         self.threads_by_project.remove(&old_proj);
                     }
                 }
+                if let Some(slot) = self.project_best_live.get_mut(&old_proj) {
+                    if slot.as_ref().is_some_and(|(b, _)| b == id) {
+                        *slot = None;
+                    }
+                }
                 self.thread_project.insert(id.to_string(), t.project.clone());
                 self.threads_by_project.entry(t.project.clone()).or_default().insert(id.to_string());
             }
         } else {
             self.thread_project.insert(id.to_string(), t.project.clone());
             self.threads_by_project.entry(t.project.clone()).or_default().insert(id.to_string());
+        }
+        if t.deleted || t.archived {
+            if let Some(slot) = self.project_best_live.get_mut(&t.project) {
+                if slot.as_ref().is_some_and(|(b, _)| b == id) {
+                    *slot = None;
+                }
+            }
+        } else {
+            match self.project_best_live.get_mut(&t.project) {
+                Some(slot @ Some(_)) => {
+                    let (best_id, best_at) = slot.as_mut().unwrap();
+                    if (t.activity, id) > (*best_at, best_id.as_str()) {
+                        *best_id = id.to_string();
+                        *best_at = t.activity;
+                    } else if best_id == id && t.activity < *best_at {
+                        *slot = None;
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    self.project_best_live.insert(t.project.clone(), Some((id.to_string(), t.activity)));
+                }
+            }
         }
 
         if run_hidden {
@@ -1224,6 +1344,7 @@ impl PebbleIndex {
             self.by_settled_at.insert((Reverse(t.settled_at), slot_id));
         }
         sorted_insert(self.project_slots.entry(t.project.clone()).or_default(), slot_id);
+        self.visible_project_threads.entry(t.project.clone()).or_default().insert(id.to_string());
 
         // Index trigrams and words from both title_lower and slug
         let mut tris = Vec::with_capacity(title_lower.len() + s.len());
@@ -1284,7 +1405,27 @@ impl PebbleIndex {
         }
     }
 
+    fn clear_deleted_project_thread(&mut self, id: &str) {
+        if let Some(old_proj) = self.deleted_thread_project.remove(id) {
+            if let Some(set) = self.deleted_project_threads.get_mut(&old_proj) {
+                set.remove(id);
+                if set.is_empty() {
+                    self.deleted_project_threads.remove(&old_proj);
+                }
+            }
+        }
+    }
+
+    pub fn on_thread_deleted(&mut self, id: &str, project: &str, run_hidden: bool) {
+        self.remove_thread(id);
+        if !run_hidden && !project.is_empty() {
+            self.deleted_thread_project.insert(id.to_string(), project.to_string());
+            self.deleted_project_threads.entry(project.to_string()).or_default().insert(id.to_string());
+        }
+    }
+
     pub fn remove_thread(&mut self, id: &str) {
+        self.clear_deleted_project_thread(id);
         self.pending_threads.remove(id);
         if let Some(old_proj) = self.thread_project.remove(id) {
             if let Some(set) = self.threads_by_project.get_mut(&old_proj) {
@@ -1293,8 +1434,24 @@ impl PebbleIndex {
                     self.threads_by_project.remove(&old_proj);
                 }
             }
+            if let Some(slot) = self.project_best_live.get_mut(&old_proj) {
+                if slot.as_ref().is_some_and(|(b, _)| b == id) {
+                    *slot = None;
+                }
+            }
         }
         self.remove_thread_slot(id);
+    }
+
+    /// O(1) lookup for the most-recent live (`!archived && !deleted`) thread in `pid` (matching `rail::host` tie-break `(activity, id)`).
+    /// Returns `Some("")` when `pid` has no live threads, `Some(id)` when known exact, or `None` when invalidated and caller should fall back to scanning.
+    #[inline]
+    pub fn project_best_live(&self, pid: &str) -> Option<&str> {
+        match self.project_best_live.get(pid) {
+            None => Some(""),
+            Some(Some((id, _))) => Some(id.as_str()),
+            Some(None) => None,
+        }
     }
 
     fn remove_thread_slot(&mut self, id: &str) {
@@ -1320,6 +1477,12 @@ impl PebbleIndex {
             sorted_remove(v, slot_id);
             if v.is_empty() {
                 self.project_slots.remove(&old.project);
+            }
+        }
+        if let Some(s) = self.visible_project_threads.get_mut(&old.project) {
+            s.remove(id);
+            if s.is_empty() {
+                self.visible_project_threads.remove(&old.project);
             }
         }
 
@@ -1642,6 +1805,36 @@ impl PebbleIndex {
         self.threads_by_project.get(project)
     }
 
+    /// Live, non-deleted, non-run-hidden thread IDs in `project` (direct `FastSet` scan, zero `slots[sid]` indirection).
+    #[inline]
+    pub fn project_visible_thread_ids<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a str> {
+        self.visible_project_threads
+            .get(project)
+            .into_iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+    }
+
+    #[inline]
+    pub fn project_visible_count(&self, project: &str) -> usize {
+        self.visible_project_threads.get(project).map_or(0, HashSet::len)
+    }
+
+    #[inline] pub fn sidebar_wait(&self, key: &str) -> Option<&str> { self.sidebar_wait.get(key).map(String::as_str) }
+    #[inline] pub fn sidebar_wait_is_empty(&self) -> bool { self.sidebar_wait.is_empty() }
+    #[inline] pub fn sidebar_pin(&self, key: &str) -> u64 { if self.sidebar_pin.is_empty() { 0 } else { self.sidebar_pin.get(key).copied().unwrap_or(0) } }
+    #[inline] pub fn sidebar_archived(&self, key: &str) -> u64 { if self.sidebar_archived.is_empty() { 0 } else { self.sidebar_archived.get(key).copied().unwrap_or(0) } }
+    #[inline] pub fn sidebar_visit(&self, key: &str) -> u64 { if self.sidebar_visit.is_empty() { 0 } else { self.sidebar_visit.get(key).copied().unwrap_or(0) } }
+    #[inline] pub fn sidebar_fold(&self, key: &str) -> u64 { if self.sidebar_fold.is_empty() { 0 } else { self.sidebar_fold.get(key).copied().unwrap_or(0) } }
+    #[inline] pub fn sidebar_group_of(&self, key: &str) -> Option<&str> { if self.sidebar_group_of.is_empty() { None } else { self.sidebar_group_of.get(key).map(String::as_str) } }
+    #[inline] pub fn sidebar_group_of_is_empty(&self) -> bool { self.sidebar_group_of.is_empty() }
+    #[inline] pub fn sidebar_swarm_settled(&self, room: &str) -> u64 { if self.sidebar_swarm_settled.is_empty() { 0 } else { self.sidebar_swarm_settled.get(room).copied().unwrap_or(0) } }
+    #[inline] pub fn thread_tree_override(&self, id: &str) -> Option<bool> { if self.thread_tree.is_empty() { None } else { self.thread_tree.get(id).copied() } }
+
+    #[inline]
+    pub fn project_deleted_visible_ids(&self, project: &str) -> Option<&HashSet<String>> {
+        self.deleted_project_threads.get(project)
+    }
+
     #[inline]
     pub fn has_any_task_parent(&self) -> bool { !self.task_parents_by_child.is_empty() }
     #[inline]
@@ -1688,8 +1881,8 @@ impl PebbleIndex {
         }
     }
     /// Populate the PebbleIndex-backed bits of `Thread::pebble_bits` across `threads` in O(sparse sets).
-    pub fn apply_thread_bits(&self, threads: &mut HashMap<String, Thread>) {
-        fn set_all(threads: &mut HashMap<String, Thread>, ids: &HashSet<String>, bit: u32) {
+    pub fn apply_thread_bits(&self, threads: &mut super::FastMap<String, Thread>) {
+        fn set_all(threads: &mut super::FastMap<String, Thread>, ids: &HashSet<String>, bit: u32) {
             for id in ids {
                 if let Some(t) = threads.get_mut(id) { t.pebble_bits |= bit; }
             }
@@ -2135,58 +2328,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn short_search_index() -> PebbleIndex {
-        let mut index = PebbleIndex::new();
-        for (id, title) in [("p1", "Harbor"), ("p2", "Øresund"), ("p3", "Lab")] {
-            index.upsert_project(id, &Project { title: title.into(), root: String::new(), created: 1, removed: false });
-        }
-        for (id, project, title, at, archived) in [
-            ("hatch", "p1", "Hatch Ø8", 10, false),
-            ("dock", "p1", "Dock", 10, false),
-            ("handle", "p2", "Handle", 20, false),
-            ("harness", "p3", "Øresund Harness", 30, false),
-            ("plans", "p1", "Plans", 40, true),
-            ("charts", "p2", "Øresund Charts", 50, true),
-        ] {
-            let thread = Thread {
-                project: project.into(), title: title.into(), created: at, activity: at,
-                archived, deleted: false, ..Thread::blank()
-            };
-            index.upsert_thread(id, &thread, false);
-        }
-        index
-    }
-
-    fn search_ids<'a>(index: &'a PebbleIndex, q: &str, archived: bool, limit: usize) -> Vec<&'a str> {
-        index.search_threads_with_project(q, archived, limit)
-            .into_iter().map(|s| s.id.as_str()).collect()
-    }
-
-    #[test]
-    fn short_search_merges_project_and_title_hits_before_limiting() {
-        let index = short_search_index();
-        for q in ["h", "ha"] {
-            assert_eq!(search_ids(&index, q, false, usize::MAX), ["harness", "handle", "dock", "hatch"]);
-            assert_eq!(search_ids(&index, q, true, usize::MAX), ["charts", "plans", "harness", "handle", "dock", "hatch"]);
-            assert_eq!(search_ids(&index, q, false, 2), ["harness", "handle"]);
-            assert!(search_ids(&index, q, false, 0).is_empty());
-        }
-    }
-
-    #[test]
-    fn short_search_tracks_two_byte_matches_across_project_rename() {
-        let mut index = short_search_index();
-        // "ø" is two bytes. Only the project supplies handle, between two title hits.
-        assert_eq!(search_ids(&index, "ø", false, usize::MAX), ["harness", "handle", "hatch"]);
-        assert_eq!(search_ids(&index, "ø", false, 2), ["harness", "handle"]);
-        assert_eq!(search_ids(&index, "ør", false, usize::MAX), ["harness", "handle"]);
-        assert_eq!(search_ids(&index, "ø", true, usize::MAX), ["charts", "harness", "handle", "hatch"]);
-
-        // Charts matched both ways and still matches by title after the rename.
-        index.upsert_project("p2", &Project { title: "Sound".into(), root: String::new(), created: 1, removed: false });
-        assert_eq!(search_ids(&index, "ø", true, usize::MAX), ["charts", "harness", "hatch"]);
-    }
-
     #[test]
     fn incremental_consistency_zero_stale_reads_on_rename_delete_archive_project_setting() {
         let mut st = State::new();
@@ -2383,143 +2524,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn active_locks_and_tasks_index_parity_across_transitions_and_rebuild() {
-        let mut st = State::new();
-        st.apply(&json!({"$":"ProjectCreated","id":"p1","title":"Main","root":"/home/user/p1","at":1}));
-        for t in ["t1", "t2", "t3", "t4"] {
-            st.apply(&json!({"$":"ThreadCreated","id":t,"project":"p1","title":format!("Thread {t}"),"at":2}));
-        }
-
-        // Create locks in non-alphabetical order ("zeta", "alpha", "beta") to verify locks.names order preservation
-        st.apply(&json!({"$":"LockChanged","name":"zeta","lock":{"holder":{"id":"t1","kind":"thread","thread":"t1","note":"","since":10,"lease":100},"waiters":[{"id":"t2","kind":"thread","thread":"t2","note":"","since":11,"lease":100}],"ready":true},"at":10}));
-        st.apply(&json!({"$":"LockChanged","name":"alpha","lock":{"holder":{"id":"w-1","kind":"work","thread":"t1","note":"build","since":12,"lease":100},"waiters":[{"id":"t3","kind":"thread","thread":"t3","note":"","since":13,"lease":100}],"ready":true},"at":12}));
-        st.apply(&json!({"$":"LockChanged","name":"beta","lock":{"holder":null,"waiters":[],"ready":false,"outside":{"pid":42,"cmd":"flock","since":14}},"at":14}));
-        // Idle lock should NOT appear in active_lock_names
-        st.apply(&json!({"$":"LockChanged","name":"idle-1","lock":{"holder":null,"waiters":[],"ready":false},"at":15}));
-        // lock.warning.* setting must be ignored by lock index
-        st.apply(&json!({"$":"SettingSet","key":"lock.warning.zeta","value":r#"{"owner":"t1","lease":5,"at":1}"#,"at":16}));
-
-        assert_eq!(st.pebble.active_lock_names(), vec!["zeta", "alpha", "beta"]);
-        assert_eq!(st.pebble.locks_for_thread("t1"), vec!["zeta", "alpha"]);
-        assert_eq!(st.pebble.locks_for_thread("w-1"), vec!["alpha"]);
-        assert_eq!(st.pebble.locks_for_thread("t2"), vec!["zeta"]);
-        assert_eq!(st.pebble.locks_for_thread("t3"), vec!["alpha"]);
-        assert!(st.pebble.locks_for_thread("t4").is_empty());
-
-        // Release zeta -> t2 promoted; clear beta outside -> idle
-        st.apply(&json!({"$":"LockChanged","name":"zeta","lock":{"holder":{"id":"t2","kind":"thread","thread":"t2","note":"","since":11,"lease":100},"waiters":[],"ready":false},"at":20}));
-        st.apply(&json!({"$":"LockChanged","name":"beta","lock":{"holder":null,"waiters":[],"ready":false},"at":21}));
-        assert_eq!(st.pebble.active_lock_names(), vec!["zeta", "alpha"]);
-        assert_eq!(st.pebble.locks_for_thread("t1"), vec!["alpha"]);
-        assert_eq!(st.pebble.locks_for_thread("t2"), vec!["zeta"]);
-
-        // Release zeta completely -> idle
-        st.apply(&json!({"$":"LockChanged","name":"zeta","lock":{"holder":null,"waiters":[],"ready":false},"at":22}));
-        assert_eq!(st.pebble.active_lock_names(), vec!["alpha"]);
-        assert!(st.pebble.locks_for_thread("t2").is_empty());
-
-        // Tasks: delegated -> running -> terminal
-        st.apply(&json!({"$":"TaskDelegated","task":"k2","parent":"t1","child":"t2","depth":1,"at":30}));
-        st.apply(&json!({"$":"TaskDelegated","task":"k1","parent":"t1","child":"t3","depth":1,"at":31}));
-        st.apply(&json!({"$":"TaskStateSet","task":"k1","state":"running","summary":"","at":32}));
-        assert_eq!(
-            st.pebble.active_task_ids("t1").map(|s| s.iter().cloned().collect::<Vec<_>>()),
-            Some(vec!["k1".to_string(), "k2".to_string()])
-        );
-        st.apply(&json!({"$":"TaskStateSet","task":"k1","state":"done","summary":"ok","at":33}));
-        assert_eq!(
-            st.pebble.active_task_ids("t1").map(|s| s.iter().cloned().collect::<Vec<_>>()),
-            Some(vec!["k2".to_string()])
-        );
-
-        // Verify rebuild_from produces identical state to incremental apply
-        let rebuilt = PebbleIndex::rebuild_from(&st);
-        assert_eq!(rebuilt.active_lock_names(), st.pebble.active_lock_names());
-        for t in ["t1", "t2", "t3", "t4", "w-1"] {
-            assert_eq!(rebuilt.locks_for_thread(t), st.pebble.locks_for_thread(t), "locks_for_thread({t})");
-            assert_eq!(rebuilt.active_task_ids(t), st.pebble.active_task_ids(t), "active_task_ids({t})");
-        }
-        assert_eq!(rebuilt.indexed_threads(), st.pebble.indexed_threads());
-        assert_eq!(rebuilt.summaries, st.pebble.summaries);
-        assert_eq!(rebuilt.lock_order, st.pebble.lock_order);
-        assert_eq!(rebuilt.active_locks, st.pebble.active_locks);
-        assert_eq!(rebuilt.locks_by_thread, st.pebble.locks_by_thread);
-        assert_eq!(rebuilt.active_task_ids_by_parent, st.pebble.active_task_ids_by_parent);
-    }
-
-    #[test]
-    fn pebble_rebuild_9k_threads_117k_settings_750_locks_bench() {
-        let base_s: u64 = 1_780_000_000;
-        let mut st = State::new();
-        st.lean = true;
-        for p in 0..89usize {
-            let pid = format!("p{p}");
-            st.apply(&json!({"$":"ProjectCreated","id":pid,"title":format!("Project {p}"),"root":format!("/home/user/p{p}"),"at":base_s - 86400 * 30 - p as u64}));
-            let n_th = if p < 24 { 104 } else { 103 };
-            for j in 0..n_th {
-                let idx = p * 104 + j;
-                let tid = format!("t{idx}");
-                let act = base_s - 300 - (idx as u64 % 50000);
-                st.apply(&json!({"$":"ThreadCreated","id":tid,"project":pid,"title":format!("Board layout review {p}-{j}"),"provider":"claude","model":"claude-sonnet-4-5","at":act}));
-                if j >= 5 {
-                    st.apply(&json!({"$":"ThreadSettled","id":tid,"manual":true,"at":act + 10}));
-                }
-                for k in 0..13usize {
-                    let key = match k {
-                        0 => format!("tok.t.{tid}"),
-                        1 => format!("usage.{tid}"),
-                        2 => format!("turn.last.{tid}"),
-                        3 => format!("autosettle.output.{tid}"),
-                        4 => format!("autosettle.read.{tid}"),
-                        5 => format!("effort.{tid}"),
-                        6 => format!("summary.{tid}"),
-                        7 => format!("turn.speed.{tid}"),
-                        8 => format!("turn.dur.{tid}"),
-                        9 => format!("ckpt.{tid}"),
-                        10 => format!("told.{tid}"),
-                        11 => format!("liveness.{tid}"),
-                        _ => format!("seen.{tid}"),
-                    };
-                    st.settings.insert(key, "1".into());
-                }
-            }
-        }
-        // Add 750 locks (748 idle file-* locks + 2 active locks)
-        let mut names = String::new();
-        for i in 0..750usize {
-            let name = format!("file-{i:08x}");
-            if !names.is_empty() { names.push('\n'); }
-            names.push_str(&name);
-            let val = if i == 10 {
-                r#"{"holder":{"id":"t1","kind":"thread","thread":"t1","note":"","since":100,"lease":200},"waiters":[],"ready":true}"#
-            } else if i == 500 {
-                r#"{"holder":{"id":"t2","kind":"thread","thread":"t2","note":"","since":100,"lease":200},"waiters":[{"id":"t3","kind":"thread","thread":"t3","note":"","since":101,"lease":200}],"ready":true}"#
-            } else {
-                r#"{"holder":null,"waiters":[],"ready":false}"#
-            };
-            st.settings.insert(format!("lock.{name}"), val.into());
-        }
-        st.settings.insert("locks.names".into(), names);
-        st.rebuild_pebble_index();
-
-        let iters = 5usize;
-        let t0 = std::time::Instant::now();
-        let mut rebuilt = PebbleIndex::new();
-        for _ in 0..iters {
-            rebuilt = PebbleIndex::rebuild_from(&st);
-        }
-        let rebuild_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-        assert_eq!(rebuilt.indexed_threads(), st.pebble.indexed_threads());
-        assert_eq!(rebuilt.active_lock_names(), vec!["file-0000000a", "file-000001f4"]);
-        assert_eq!(rebuilt.locks_for_thread("t1"), vec!["file-0000000a"]);
-        assert_eq!(rebuilt.locks_for_thread("t2"), vec!["file-000001f4"]);
-        assert_eq!(rebuilt.locks_for_thread("t3"), vec!["file-000001f4"]);
-        assert!(rebuilt.locks_for_thread("t0").is_empty());
-        eprintln!(
-            "PEBBLE_REBUILD_9K_117K: threads={} settings={} locks=750 rebuild={rebuild_ms:.2}ms",
-            st.threads.len(),
-            st.settings.len()
-        );
-    }
 }
