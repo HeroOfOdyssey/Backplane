@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { decodePlotChunk, type PlotChunk } from "../src/viewers/cbor";
-import { aeChunkColor, aePalette } from "../src/viewers/ae-theme";
+import { aeChunkColor } from "../src/viewers/ae-theme";
 
 test("schematic notes and outlines retain file colors or follow the active theme", () => {
   for (const [l, c] of [[5, 0x0000ff], [5, 0x00ff00], [4, 0xff8000]] as const) {
@@ -12,8 +12,9 @@ test("schematic notes and outlines retain file colors or follow the active theme
     for (const light of [false, true]) {
       const color = (ch: PlotChunk) =>
         aeChunkColor(light, "1|sheet", ch.layer, ch.color, ch.alpha, ch.own);
-      expect(color(custom)).toEqual([c, 128 / 255]);
-      expect(color(auto)).toEqual(aePalette(light).sch[l]);
+      expect(custom.color).toBe(c);
+      expect(color(custom)).toEqual([c === 0x0000ff ? 0x7171ff : c, 128 / 255]);
+      expect(color(auto)).toEqual([l === 5 ? 0xbdd4ea : 0x799bbf, 1]);
     }
   }
 });

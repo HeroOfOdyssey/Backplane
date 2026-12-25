@@ -48,7 +48,7 @@ function collection(key: string, builtins: (number[] | undefined)[]) {
     colors = active(lib);
     changed.dispatchEvent(new Event("change"));
   }
-  if (typeof window !== "undefined") window.addEventListener("storage", e => {
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("storage", e => {
     if (e.key === key || e.key === null) apply(read());
   });
   return {key, builtins, apply, get library() { return library; },
