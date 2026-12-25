@@ -81,6 +81,7 @@ pub enum Cmd {
     /// Steer.go: a running non-Claude turn stops and starts again with the text; Claude takes it in place.
     /// Wake.ride: add a message to the thread's ride (see `Agents::wake_ride`, `Agents::ride_defer`, `Agents::ride_note`).
     WakeRide { id: String, text: String, mode: RideMode, epoch: Option<u64>, reply: oneshot::Sender<Result<(), String>> },
+    TakeRide { reply: oneshot::Sender<Option<String>> },
     /// A system message that starts a turn of its own only on an idle thread (`Agents::deliver_system_when_idle`): Ok(false), nothing posted, while a turn runs.
     SystemIdle { msg: String, text: String, reply: oneshot::Sender<Result<bool, String>> },
     Steer { text: String, reply: oneshot::Sender<Result<(), String>> },
@@ -483,8 +484,15 @@ impl Agents {
         Err("the thread's agent is busy".into())
     }
     /// Ride.mcp: a running turn's Backplane tool result carries the waiting mail (once); the ride is emptied in the same commit.
-    pub async fn ride_take(&self, thread: &str) -> Option<String> {
+    pub async fn ride_take(self: &Arc<Self>, thread: &str) -> Option<String> {
         if crate::copy::person_only() { return None } // a copy (side-by-side or not): mail waits for the person's next message, never into a running agent
+        if self.world().await.setting(&format!("ride.{thread}")).is_empty() { return None }
+        // Serialize the read and clear with arrivals, turn end and other tool results on this thread.
+        let (reply, rx) = oneshot::channel();
+        self.actor(thread).try_send(Cmd::TakeRide { reply }).ok()?;
+        rx.await.ok().flatten()
+    }
+    async fn take_waiting_ride(&self, thread: &str) -> Option<String> {
         let (ride, running) = { let w = self.world().await; (w.setting(&format!("ride.{thread}")).to_string(), w.running(thread)) };
         if ride.is_empty() || !running { return None }
         let ev = codex::ride_done(thread, &ride, "into the running turn", now_s());
@@ -1574,6 +1582,9 @@ impl Actor {
             }
             Cmd::Stop { cancel_questions, reply } => { if cancel_questions { self.ag.cancel_questions(&self.th).await; } self.cx.running = false; self.writer_lock_tries = 0; if self.live_proc.is_some() { self.ag.stats.procs_exited.fetch_add(1, Relaxed); } if self.codex { self.queue_stop() } else { self.stop().await } self.lines = None; self.exit = None; self.next_ride = false; self.asked.clear(); self.live_proc = None; let _ = reply.send(()); }
             Cmd::StartQueued { text, taken, reply } => { self.early = Some(reply); let r = self.start_queued(text, taken).await; if let Some(re) = self.early.take() { let _ = re.send(r); } }
+            Cmd::TakeRide { reply } => {
+                if !reply.is_closed() { let _ = reply.send(self.ag.take_waiting_ride(&self.th).await); }
+            }
             Cmd::WakeRide { id, text, mode, epoch, reply } => {
                 if epoch.is_some_and(|e| e != self.hist_ends.stop_gen()) {
                     let _ = reply.send(Ok(()));
@@ -1673,9 +1684,15 @@ impl Actor {
                 let (now, th) = (now_s(), self.th.clone()); self.commit(vec![json!({"$":"ActivityLogged","thread":th,"act":hub_id("rf", now, self.ag.seq()),"tone":"error","kind":"refused","summary":format!("not started: {why}"),"at":now})]).await; return Err(why) }
             t.runtime = person::runtime_for(&t.runtime).to_string(); t.session.clear();
         }
+        // Peer room broadcasts must not restart an active reply. The person's room posts still steer,
+        // even though the room fan-out sets person=false for everyone. Claude accepts input in place.
+        // Decide here, in the actor's order, before changing the running turn's flags.
+        if t.provider != "claude" && (self.cx.running || t.turn == "running") && !person
+            && origin.as_ref().is_some_and(|(from, kind, _)| kind == "room" && from != "person") {
+            return self.codex_ride(&msg, &text, &role, origin).await
+        }
         self.person = sbs; self.pressed = person;
-        // every message cuts into a running turn at once: the person's, a bot's, the uberbot's, another thread's (thread_send), a report, mail. Claude: the line
-        // carries priority now (on an idle process it is just the next turn, and it is set always so a message sent as a turn is starting does not wait for it)
+        // Direct messages still steer. Claude takes the line with priority even as a turn starts.
         self.steer_now = true;
         // #1304: the person's own message into a running turn: the agent is told to answer it before its next tool call, and the thread says so if it has not after a while
         if person && role == "user" && origin.is_none() { devturns::person_sent(&self.th, now_s()); } // a new build waits for this turn (fresh-watch.sh, /dev/turns waited)
@@ -1855,7 +1872,8 @@ impl Actor {
         let ride = { let w = self.ag.world().await; w.setting(&format!("ride.{th}")).to_string() };
         let mut ev = vec![json!({"$":"MessagePosted","thread":th,"msg":msg,"role":role,"text":text,"at":now})];
         if let Some((from, kind, r)) = &origin { ev.push(json!({"$":"MessageFrom","thread":th,"msg":msg,"from":from,"kind":kind,"ref":r,"at":now})) }
-        ev.push(set(format!("ride.{th}"), codex::ride_add(&ride, msg, text), now));
+        let next = if origin.as_ref().is_some_and(|o| o.1 == "room") { codex::ride_add_room(&ride, msg, text) } else { codex::ride_add(&ride, msg, text) };
+        ev.push(set(format!("ride.{th}"), next, now));
         self.commit(ev).await; self.recent.push_back(msg.to_string()); if self.recent.len() > RECENT { self.recent.pop_front(); }
         Ok(())
     }
@@ -2593,6 +2611,12 @@ impl Actor {
             self.ahead.push_str(&self.live.clone());
         }
         ev.push(json!({"$":"TurnChanged","thread":th,"state":"interrupted","at":now}));
+        if self.codex {
+            let key = format!("ride.{th}");
+            if let Some(held) = codex::ride_stop_rooms(&self.ag.world().await.setting(&key)) {
+                ev.push(set(key, held, now));
+            }
+        }
         let user = if self.last_user.is_empty() { self.ag.world().await.threads.get(&th).map(|t| t.last_user.clone()).unwrap_or_default() } else { self.last_user.clone() };
         if !user.is_empty() { ev.push(set(format!("stopped.{user}"), "1".into(), now)) }
         ev.push(set(format!("restart.retry.{th}"), String::new(), now)); ev.push(set(format!("provider.resume.{th}"), String::new(), now));

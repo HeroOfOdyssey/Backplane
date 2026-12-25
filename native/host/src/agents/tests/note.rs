@@ -2,6 +2,73 @@
 use super::*;
 use super::lost::rig;
 
+async fn room_post(ag: &Arc<Agents>, from: &str, id: &str, body: &str) {
+    let name = if from == "person" { "you" } else { "peer" };
+    let text = format!("[message from {name} in #lab]\n{body}");
+    ag.deliver(T1, id, &text, Some((from.into(), "room".into(), "lab".into())), vec![]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn room_burst_waits_for_the_original_codex_reply_and_runs_once_in_order() {
+    let (hub, ag, sd) = codex_start("room-burst").await;
+    let from = len(&hub).await;
+    room_post(&ag, "bot:one", "first", "slow original").await;
+    wait_file(&sd.join("pid")).await;
+    for id in ["update-a", "update-b", "update-b", "update-c"] {
+        room_post(&ag, "bot:two", id, id).await;
+    }
+    let ev = until(&hub, from, 20, |ev| ev.iter().filter(|e| turn_is(e, "completed")).count() >= 2).await;
+    assert!(!ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "steer"));
+    assert_eq!(ag.stats.procs_spawned.load(Relaxed), 2);
+    let replies: Vec<_> = ev.iter().filter(|e| is(e, "MessagePosted") && e["role"] == "assistant").map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(replies[0].contains("slow original") && !replies[0].contains("update-"));
+    let mut rest = replies[1];
+    for id in ["update-a", "update-b", "update-c"] {
+        assert_eq!(ev.iter().filter(|e| is(e, "MessageFrom") && e["msg"] == id && e["from"] == "bot:two" && e["kind"] == "room").count(), 1);
+        assert_eq!(replies[1].matches(id).count(), 1);
+        rest = rest.split_once(id).unwrap().1;
+    }
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn room_stop_holds_pending_posts_and_does_not_replay_tool_delivery() {
+    for take in [false, true] {
+        let (hub, ag, sd) = codex_start("room-stop").await;
+        room_post(&ag, "person", "initial", "hang").await;
+        wait_file(&sd.join("pid")).await;
+        room_post(&ag, "bot:peer", "p1", "waiting-peer").await;
+        if take {
+            let (a, b) = tokio::join!(ag.ride_take(T1), ag.ride_take(T1));
+            let blocks: Vec<_> = [a, b].into_iter().flatten().collect();
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].contains("waiting-peer"));
+        }
+        ag.interrupt(T1).await.unwrap();
+        assert_eq!(ag.stats.procs_spawned.load(Relaxed), 1);
+        let pending = ag.world().await.setting(&format!("ride.{T1}")).to_string();
+        assert!(!codex::ride_wakes(&pending));
+        assert_eq!(pending.contains("waiting-peer"), !take);
+        let from = len(&hub).await;
+        room_post(&ag, "person", "next", "continue").await;
+        let ev = until(&hub, from, 20, |ev| ev.iter().any(|e| turn_is(e, "completed"))).await;
+        let reply = ev.iter().find(|e| is(e, "MessagePosted") && e["role"] == "assistant").unwrap();
+        assert_eq!(reply["text"].as_str().unwrap().contains("waiting-peer"), !take);
+        ag.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn room_person_can_still_redirect_a_busy_codex_turn() {
+    let (hub, ag, sd) = codex_start("room-person").await;
+    room_post(&ag, "bot:peer", "initial", "hang").await;
+    wait_file(&sd.join("pid")).await;
+    let from = len(&hub).await;
+    room_post(&ag, "person", "redirect", "new direction").await;
+    let ev = until(&hub, from, 20, |ev| ev.iter().any(|e| turn_is(e, "completed"))).await;
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "steer"));
+    assert!(ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "assistant" && e["text"].as_str().unwrap().contains("new direction")));
+    ag.shutdown();
+}
+
 const SESSION_OK: &str = "{\"$\":\"SessionSet\",\"id\":\"t1700000001-2\",\"session\":\"fresh-old\",\"at\":1700000060}\n";
 
 #[tokio::test(flavor = "multi_thread")] async fn a_note_on_an_idle_thread_starts_no_turn_and_the_next_message_takes_it() {
