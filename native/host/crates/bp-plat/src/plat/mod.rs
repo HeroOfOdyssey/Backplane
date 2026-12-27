@@ -506,7 +506,12 @@ fn windows_file_identity_and_ctime(path: &std::path::Path, meta: &std::fs::Metad
 pub fn file_stamp(path: &std::path::Path) -> std::io::Result<FileStamp> {
     #[cfg(unix)]
     use fs::MetadataExt;
-    let m = match path.metadata() {
+    // Studio's optional fabrication sidecar is read only as a regular sibling.
+    // Watch the name even when absent, without following a project symlink.
+    let fab = path.file_name().is_some_and(|s| s.as_encoded_bytes().ends_with(b".fab.json"));
+    let meta = if fab { path.symlink_metadata() } else { path.metadata() };
+    let m = match meta {
+        Ok(m) if fab && !m.is_file() => return Ok(None),
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,46 @@ def model_paths(pcb_path: Path, data: bytes) -> set[Path]:
     return paths
 
 
+def fab_style(pcb_path: Path) -> dict[str, str]:
+    """Read only this board's sibling spec. Never open a path supplied by the spec."""
+    path = pcb_path.with_suffix(".fab.json")
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return {}
+        # Don't follow a symlink or block on a FIFO swapped in after lstat.
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(path, "rb", opener=lambda p, mode: os.open(p, mode | flags)) as f:
+            data = f.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return {}
+        spec = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(spec, dict) or spec.get("kind") not in (
+        "pcb", "hdi", "flex", "aluminum", "copper_core", "rogers", "ptfe"
+    ):
+        return {}
+    source = spec.get("source")
+    if not isinstance(source, str) or Path(source) != Path(pcb_path.name):
+        return {}
+    options = spec.get("options")
+    if not isinstance(options, dict):
+        return {}
+
+    style = {}
+    color = options.get("color")
+    if isinstance(color, str) and color.strip().lower() in (
+        "green", "black", "white", "blue", "red", "yellow", "purple"
+    ):
+        style["soldermask"] = color.strip().lower()
+    finish = options.get("finish")
+    if isinstance(finish, str):
+        finish = finish.strip().lower()
+        if finish in ("hasl", "hasl_lead_free", "enig", "osp"):
+            style["finish"] = "hasl" if finish == "hasl_lead_free" else finish
+    return style
+
+
 def _compute_digest(
     pcb_path: Path,
     style_override: dict[str, Any],
@@ -90,30 +131,35 @@ def _compute_digest(
     include_dnp: bool,
     fallback_models: bool = True,
     assembly_realism: bool = True,
+    fab: dict[str, str] | None = None,
 ) -> str:
     h = hashlib.sha256()
     h.update(
-        f"schema:{SCHEMA_VERSION}|materials:6|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
+        f"schema:{SCHEMA_VERSION}|materials:7|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
     )
     h.update(json.dumps(style_override, sort_keys=True).encode())
-    h.update(source_fingerprint(pcb_path)[0])
+    h.update(source_fingerprint(pcb_path, fab)[0])
     return h.hexdigest()[:16]
 
 
-def source_fingerprint(pcb_path: Path) -> tuple[bytes, set[Path]]:
+def source_fingerprint(pcb_path: Path, fab: dict[str, str] | None = None) -> tuple[bytes, set[Path]]:
     """Hash the same inputs for cache validation and live updates."""
     data = pcb_path.read_bytes()
     h = hashlib.sha256(data)
     # Identical board copies may share a cache directory but have different
     # source paths. The path in the manifest must always identify this board.
     h.update(os.fsencode(pcb_path))
+    if fab is None:
+        fab = fab_style(pcb_path)
+    if fab:
+        h.update(json.dumps(fab, sort_keys=True).encode())
     models = model_paths(pcb_path, data)
     for path in sorted(models):
         if path.is_file():
             with path.open("rb") as source:
                 h.update(os.fsencode(path))
                 h.update(hashlib.file_digest(source, "sha256").digest())
-    return h.digest(), models | {pcb_path}
+    return h.digest(), models | {pcb_path, pcb_path.with_suffix(".fab.json")}
 
 
 def _assembly_metadata(footprints, components):
@@ -172,6 +218,9 @@ def prepare_scene(
     }
     if material_overrides:
         style_override["material_overrides"] = material_overrides
+    # Bake the exact options hashed here. The check before publication reads
+    # the spec again, and the manifest keeps only explicit Studio overrides.
+    fab = fab_style(pcb_path)
     digest = _compute_digest(
         pcb_path,
         style_override,
@@ -179,6 +228,7 @@ def prepare_scene(
         include_dnp,
         fallback_models,
         assembly_realism,
+        fab,
     )
     scene_dir = pdir / ".kicad-mcp" / "sexcrandr" / digest
     manifest_path = scene_dir / "scene.json"
@@ -348,12 +398,7 @@ def prepare_scene(
         bbox_mm = pcb_mod.board_bbox(ast)
         if not bbox_mm:
             raise ValueError(f"Board {pcb_path} has no Edge.Cuts outline")
-        detected_style = tex_mod.detect_board_style(ast)
-        style = {
-            "soldermask": soldermask or detected_style["soldermask"],
-            "silkscreen": silkscreen or detected_style["silkscreen"],
-            "finish": finish or detected_style["finish"],
-        }
+        style = tex_mod.detect_board_style(ast, fab=fab, overrides=style_override)
         raster = workers.submit(
             tex_mod.raster_layers, pcb_path, tmp_dir, bbox_mm, kicad_cli, max_dim_px, plot
         )

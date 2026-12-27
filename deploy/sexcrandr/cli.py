@@ -5,6 +5,7 @@ import argparse
 import gc
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -41,14 +42,18 @@ def main() -> int:
         cache = safety.ProjectCache()
         # Record inputs before digest computation. The hub checks them again
         # after publication, including model candidates which do not exist yet.
-        def stamp(path):
+        def stamp(path, *, regular_only=False):
             try:
-                st = path.stat()
+                st = path.lstat() if regular_only else path.stat()
+                if regular_only and not stat.S_ISREG(st.st_mode):
+                    return None
             except FileNotFoundError:
                 return None
             return [st.st_size, st.st_mtime_ns]
 
         inputs = {str(pcb): stamp(pcb)}
+        fab = pcb.with_suffix(".fab.json")
+        inputs[str(fab)] = stamp(fab, regular_only=True)
         inputs.update({str(p): stamp(p) for p in model_paths(pcb, pcb.read_bytes())})
         res = prepare_scene(cache, pcb=str(pcb), force=args.force)
         scene_json = Path(res["scene_json"]).resolve()
