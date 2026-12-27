@@ -48,6 +48,34 @@ check(
     "20pt from bottom re-attaches"
 )
 
+// Latest during an upward fling. The final pre-tap sample and a later
+// momentum sample both say false, so a Boolean geometry observer won't fire.
+var latestY = 1400.0
+func latestGeometry() -> Bool {
+    ThreadScrollLogic.isAtEnd(contentHeight: 3000, visibleMaxY: latestY + 600, visibleHeight: 600,
+                              previouslyAtEnd: false, userScrolling: true)
+}
+check(!latestGeometry(), "Latest starts visible")
+let interrupted = ThreadScrollLogic.jumpToLatest(contentHeight: 3000, viewportHeight: 600, topInset: 0, bottomInset: 0) { target in
+    check(target == 2400, "tap targets the last row during a fling")
+    latestY -= 100
+    return latestY
+}
+check(interrupted == false && !latestGeometry(), "continued upward momentum must not hide Latest")
+let arrived = ThreadScrollLogic.jumpToLatest(contentHeight: 3200, viewportHeight: 600, topInset: 46, bottomInset: 34) { target in
+    latestY = target
+    return latestY
+}
+check(arrived == true && latestY == 2634, "retry follows new rows and the current bottom inset")
+check(ThreadScrollLogic.jumpToLatest(contentHeight: 100, viewportHeight: 600, topInset: 46, bottomInset: 34) {
+    check($0 == -46, "short list uses its top inset")
+    return $0
+} == true, "short list is already at Latest")
+check(ThreadScrollLogic.jumpToLatest(contentHeight: 3000, viewportHeight: 0, topInset: 0, bottomInset: 0) {
+    check(false, "no scroll during layout")
+    return $0
+} == nil, "wait for a measured viewport")
+
 // 5. Auto-scroll NEVER fires while user is touching/dragging/decelerating, even if still atEnd.
 check(
     ThreadScrollLogic.shouldAutoScrollToBottom(atEnd: true, userScrolling: true, restoringAnchor: false) == false,

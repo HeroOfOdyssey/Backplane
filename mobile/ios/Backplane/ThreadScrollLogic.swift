@@ -41,6 +41,17 @@ enum ThreadScrollLogic {
         max(-topInset, contentHeight + bottomInset - viewportHeight)
     }
 
+    /// Latest is an explicit request. Only the measured position after the move
+    /// can confirm it. A list awaiting layout needs another chance at rest.
+    static func jumpToLatest(
+        contentHeight: Double, viewportHeight: Double, topInset: Double, bottomInset: Double,
+        move: (Double) -> Double
+    ) -> Bool? {
+        guard viewportHeight > 0, contentHeight > 0 else { return nil }
+        let end = maxOffset(contentHeight: contentHeight, viewportHeight: viewportHeight, topInset: topInset, bottomInset: bottomInset)
+        return abs(move(end) - end) <= 1
+    }
+
     /// A list that nothing has moved for a moment, with no finger on it: where it goes, if it has to, and whether its reader is at its end.
     ///
     /// Until then nothing is concluded. While bars, the composer, the keyboard and rows are laid out, the list is short of its end for a frame or more,
