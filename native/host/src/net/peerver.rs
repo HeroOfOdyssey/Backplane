@@ -10,6 +10,11 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+/// This hub joins a message that came in parts (`peerws::TAG_PART`).
+pub const PARTS: &str = "wireParts";
+/// This hub types each numbered request once and in order (net/fartype.rs).
+pub const TYPED: &str = "typedOnce";
+
 /// Peer-to-peer capabilities supported by this hub build.
 pub const PEER_FEATURES: &[&str] = &[
     "peerws",
@@ -29,6 +34,8 @@ pub const PEER_FEATURES: &[&str] = &[
     "reclaim_epoch",
     "peerModels",
     super::peerpack::FEATURE,
+    PARTS,
+    TYPED,
 ];
 
 /// Capabilities a target hub MUST advertise before `home.move` commits any transfer,

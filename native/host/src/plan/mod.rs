@@ -237,12 +237,22 @@ async fn board_of(hub: &Arc<Hub>, thread: &str, path: &str) -> Result<String, St
 fn spec(pcb: &str) -> Value { crate::fab::setup::spec(pcb) }
 /// Whether the KiCad this board goes to has the plan API.
 async fn capable(hub: &Arc<Hub>, thread: Option<&str>, pcb: &str) -> Result<(), String> {
+    // first, as asking for the status starts a KiCad for the board
+    if let Some(why) = lacking(hub).await { return Err(why) }
     let st = crate::files::kicad::ipc::kicad_ipc_status_in(hub, thread, pcb).await?;
     let caps = st["capabilities"]["capabilities"].as_array().or(st["capabilities"].as_array()).cloned().unwrap_or_default();
     let txt = st["capabilities"].to_string();
-    if caps.iter().any(|c| c == CAP) || txt.contains(CAP) { Ok(()) } else { Err(format!("this KiCad ({}) has no routing plan: it needs Backplane KiCad bp.11 or later", st["version"].as_str().unwrap_or("unknown version"))) }
+    if caps.iter().any(|c| c == CAP) || txt.contains(CAP) { return Ok(()) }
+    Err(format!("this KiCad ({}) has no routing plan: it needs Backplane KiCad bp.11 or later", st["version"].as_str().unwrap_or("unknown version")))
+}
+/// Why there are no routing plans at all, when the runtime is a KiCad without them (Blood's): opening the board does not help.
+pub async fn lacking(hub: &Arc<Hub>) -> Option<String> {
+    let rt = crate::files::kicad::ipc::runtime(hub).await;
+    if rt.caps.iter().any(|c| c == CAP) { return None }
+    crate::files::kicad::blood::lacks(&rt.cli, "routing plan")
 }
 async fn call(hub: &Arc<Hub>, thread: Option<&str>, pcb: &str, ty: &str, msg: Value) -> Result<Value, String> {
+    if let Some(why) = lacking(hub).await { return Err(why) }
     let o = crate::files::kicad::ipc::kicad_ipc_in(hub, thread, pcb, &format!("{NS}{ty}"), msg).await
         .map_err(|e| if e.contains("AS_UNHANDLED") { "the routing plan needs the board open in KiCad (Backplane KiCad's background server has no plan API yet): ask the person to open it (Open in KiCad), then try again".to_string() } else { e })?;
     Ok(o.get("message").cloned().unwrap_or(o))
@@ -482,11 +492,6 @@ fn normalize_person_ops_checked(ops: &[Value]) -> Result<Vec<NormOp>, String> {
     Ok(out)
 }
 
-/// Validate and normalize person steering ops into KiCad `UpdatePlan` JSON ops (`set` uses `"fields"`, `"note"` becomes `add` note).
-pub fn normalize_person_ops(ops: &[Value]) -> Result<Vec<Value>, String> {
-    Ok(normalize_person_ops_checked(ops)?.into_iter().map(|n| n.wire).collect())
-}
-
 fn ensure_layer_entry(plan: &mut Value, layer: &str, role: &str) {
     if layer.is_empty() { return }
     let arr = plan.as_object_mut().and_then(|m| {
@@ -500,33 +505,6 @@ fn ensure_layer_entry(plan: &mut Value, layer: &str, role: &str) {
     }
 }
 
-/// Apply normalized person ops directly to a saved `<board>.kicad_plan` JSON document.
-pub fn apply_person_ops(plan: &mut Value, ops: &[Value]) -> Result<Vec<String>, String> {
-    let wrapped: Vec<NormOp> = ops.iter().map(|op| {
-        let mut wire = op.clone();
-        let preserve_holes = if wire["op"] == "set" {
-            let raw_o = wire["fields"].get("outline").or_else(|| wire.get("outline")).cloned();
-            if let Some(ov) = raw_o {
-                let flat = is_flat_outline(&ov);
-                if flat {
-                    let norm = norm_outline(&ov)?;
-                    if let Some(flds) = wire.get_mut("fields").and_then(Value::as_object_mut) {
-                        flds.insert("outline".into(), norm);
-                    } else if let Some(obj) = wire.as_object_mut() {
-                        obj.insert("outline".into(), norm);
-                    }
-                }
-                flat
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        Ok(NormOp { wire, preserve_holes })
-    }).collect::<Result<Vec<_>, String>>()?;
-    apply_norm_ops(plan, &wrapped)
-}
 
 fn apply_norm_ops(plan: &mut Value, ops: &[NormOp]) -> Result<Vec<String>, String> {
     if !plan.is_object() { return Err("invalid routing plan JSON".into()) }

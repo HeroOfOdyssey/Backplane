@@ -155,7 +155,7 @@ async fn kicad(hub: &Arc<Hub>, typed: &str) -> Value {
     let Some(cli) = first_of(typed, &set, "BACKPLANE_KICAD_CLI", pf.kicad_names, places) else { return json!({"path": "", "runs": false}) };
     kicad_version(&cli, TIMEOUT).await
 }
-/// The KiCad at `cli` asked its version, via the shared single-flight probe cache (`ipc::cli_version_cached`) with pre-seeded
+/// The KiCad at `cli` asked its version, via the shared single-flight probe cache (`ipc::cli_version_cached_path`) with pre-seeded
 /// settings (`proc::ProbeHome`, #1204 / #1160) so it never writes the person's KiCad folders or triggers `FindPythonInterpreter`,
 /// and any hung process group is killed and reaped on timeout.
 async fn kicad_version(cli: &Path, limit: Duration) -> Value {
@@ -611,7 +611,6 @@ mod tests {
         assert_eq!(codex_account_signed(&Value::Null), None);
     }
     #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn codex_is_ready_with_chatgpt_api_key_or_custom_provider() {
-        use std::os::unix::fs::PermissionsExt;
         let d = crate::plat::tmp::dir("onboard-codex-signed"); let codex = d.join("codex");
         let chatgpt = "echo 'Logged in using ChatGPT'";
         let key = "echo 'API key configured - sk-test***0000' >&2";
@@ -636,23 +635,20 @@ mod tests {
             (out, "", "no"),
         ] {
             let serve = if account.is_empty() { "exit 1".to_string() } else { format!("printf '%s\\n' \"$*\" >> '{}'; read -r l; echo '{{\"id\":1,\"result\":{{}}}}'; read -r l; read -r l; echo '{{\"id\":2,\"result\":{account}}}'; read -r l", args_log.display()) };
-            std::fs::write(&codex, format!("#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then {status}; exit 0; fi\n{serve}\n")).unwrap();
-            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::plat::tmp::exe(&codex, format!("#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then {status}; exit 0; fi\n{serve}\n"));
             assert_eq!(probe_codex_signed(&codex, None, TIMEOUT).await, want, "{status} {account}");
         }
         let logged_args = std::fs::read_to_string(&args_log).unwrap_or_default();
         assert!(!logged_args.is_empty(), "app-server fallback should have been exercised");
         assert!(!logged_args.contains("cli_auth_credentials_store"), "default-login probe must not override credential store: {logged_args}");
         // Hung app-server is bounded by `limit` and falls back to `login status`'s result
-        std::fs::write(&codex, "#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then echo 'Not logged in' >&2; exit 1; fi\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&codex, "#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then echo 'Not logged in' >&2; exit 1; fi\nexec sleep 30\n");
         let t0 = std::time::Instant::now();
         assert_eq!(probe_codex_signed(&codex, None, Duration::from_millis(1500)).await, "no");
         assert!(t0.elapsed() < Duration::from_secs(6), "hung app-server exceeded budget: {:?}", t0.elapsed());
         // Hung `login status` consumes the shared budget and skips app-server
         let marker = d.join("app-server-called");
-        std::fs::write(&codex, format!("#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then exec sleep 30; fi\necho called > '{}'\n", marker.display())).unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&codex, format!("#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then exec sleep 30; fi\necho called > '{}'\n", marker.display()));
         let t1 = std::time::Instant::now();
         assert_eq!(probe_codex_signed(&codex, None, Duration::from_millis(1500)).await, "unknown");
         assert!(t1.elapsed() < Duration::from_secs(6), "hung login status exceeded budget: {:?}", t1.elapsed());
@@ -686,18 +682,16 @@ mod tests {
     /// rename), its cache and its documents folder, each to its KICAD_*_HOME when set, else into `person` (the person's home); it logs
     /// the folders it was given. With `hang`, it hangs mid-save as a stuck probe does (#1160): the temp written, SIGTERM ignored.
     #[cfg(unix)] fn writing_kicad(dir: &Path, person: &Path, hang: bool) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let (cli, log) = (dir.join("kicad-cli"), dir.join("given.log"));
         let p = person.display();
-        std::fs::write(&cli, format!(r#"#!/bin/sh
+        crate::plat::tmp::exe(&cli, format!(r#"#!/bin/sh
 echo "$$ ${{KICAD_CONFIG_HOME:-}} ${{KICAD_CACHE_HOME:-}} ${{KICAD_DOCUMENTS_HOME:-}}" >> '{log}'
 C="${{KICAD_CONFIG_HOME:-{p}/.config/kicad}}/10.99"; mkdir -p "$C" "${{KICAD_CACHE_HOME:-{p}/.cache/kicad}}/10.99" "${{KICAD_DOCUMENTS_HOME:-{p}/.local/share/kicad}}/10.99"
 echo '{{"rewritten": true}}' > "$C/kicad_common.json.kicad-save-$$-0"
 {hang}
 mv "$C/kicad_common.json.kicad-save-$$-0" "$C/kicad_common.json"
 echo 10.99.0
-"#, log = log.display(), hang = if hang { "trap '' TERM; exec sleep 60" } else { "" })).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#, log = log.display(), hang = if hang { "trap '' TERM; exec sleep 60" } else { "" }));
         (cli, log)
     }
     /// Every file under `d` with its bytes (the person's home as a probe found it).

@@ -47,7 +47,7 @@ fn pilot_args(name: &str, args: &Value) -> bool {
         return false;
     };
     match name {
-        "thread_list" => obj.is_empty(),
+        "thread_list" => obj.iter().all(|(k, v)| match k.as_str() { "limit" => v.as_u64().is_some_and(|n| (1..=40).contains(&n)), "offset" => v.is_u64(), "query" | "turn" => v.is_string(), "settled" => v.is_boolean(), _ => false }),
         "thread_read" => {
             obj.keys()
                 .all(|k| matches!(k.as_str(), "threadId" | "limit"))
@@ -205,7 +205,7 @@ impl Caller<'_> {
     // from this function into the mutating or forwarding dispatchers.
     pub async fn read(&self, name: &str, args: &Value) -> (bool, Value) {
         match name {
-            "thread_list" => self.ag.tool_list(self.thread).await,
+            "thread_list" => self.ag.tool_list(self.thread, args).await,
             "thread_read" => self.ag.tool_read(self.thread, args).await,
             "files_list" | "files_read" => {
                 let tools = self.ag.tool_sets();

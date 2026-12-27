@@ -18,6 +18,11 @@ on:
       - "scripts/e2e-sizes.sh"
       - ".github/workflows/e2e-sizes.yml"
 env:
+  # rust-cache hashes CARGO* and RUST* variables. Match the jobs that seed
+  # the shared debug caches on main, including their diagnostic settings.
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
 concurrency:
@@ -169,7 +174,7 @@ jobs:
           workspaces: |
             native/host
             native/gpui
-          shared-key: sizes-windows-latest
+          shared-key: windows-smoke  # ci.yml and browser-e2e frames
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: enable lld-link
         run: |
@@ -273,7 +278,7 @@ jobs:
           workspaces: |
             native/host
             native/gpui
-          shared-key: sizes-macos-latest
+          shared-key: browser-e2e-frames
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: |
@@ -337,7 +342,7 @@ jobs:
             ${{ runner.temp }}/sizes/*/client.log
           retention-days: 7
 
-  # The phone halves (docs/e2e/SIZES.md). Hub and debug APK are built once; each emulator shard is one size and one orientation (three font scales inside), kept short.
+  # The phone halves (docs/e2e/SIZES.md). Hub and debug APK are built once; split full runs by font scale too. Quick keeps its two combinations, one per emulator.
   android-build:
     needs: changes
     if: github.event.action != 'closed' && (github.event_name != 'pull_request' || needs.changes.outputs.android == 'true')
@@ -374,7 +379,8 @@ jobs:
       matrix:
         size: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && fromJSON('["quick"]') || fromJSON('["small","regular","large","tablet"]') }}
         orient: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && fromJSON('["both"]') || fromJSON('["portrait","landscape"]') }}
-    name: sizes android ${{ matrix.size }} ${{ matrix.orient }}
+        font: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && fromJSON('["1.0","1.3"]') || fromJSON('["0.85","1.0","1.3"]') }}
+    name: sizes android ${{ matrix.size }} ${{ matrix.orient }} ${{ matrix.font }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -399,7 +405,7 @@ jobs:
           force-avd-creation: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 3072 -cores 3
-          script: bash test/e2e/layout/android-ci.sh ${{ matrix.size }} ${{ matrix.orient }} ${{ runner.temp }}/sizes-android
+          script: bash test/e2e/layout/android-ci.sh ${{ matrix.size }} ${{ matrix.orient }} ${{ runner.temp }}/sizes-android ${{ matrix.font }}
       - name: summary
         if: always()
         run: |
@@ -408,7 +414,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: sizes-android-${{ matrix.size }}-${{ matrix.orient }}
+          name: sizes-android-${{ matrix.size }}-${{ matrix.orient }}-${{ matrix.font }}
           path: |
             ${{ runner.temp }}/sizes-android/report.md
             ${{ runner.temp }}/sizes-android/report.json
@@ -431,7 +437,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native/host
-          shared-key: sizes-hub-mac
+          shared-key: hub-macos-latest  # ci-hub.yml, same native/host dependency graph
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - id: ios-dd-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

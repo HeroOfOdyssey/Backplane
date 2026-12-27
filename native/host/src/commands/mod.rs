@@ -14,7 +14,10 @@ pub mod home;
 pub mod seam;
 pub mod clone;
 pub mod worktree;
+mod carry;
+pub mod fetch;
 pub mod merge;
+pub mod quiet;
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +31,7 @@ pub fn start(hub: Arc<Hub>) { start_with(hub, None) }
 /// `seam`: the agents module to call instead of the process-wide one (tests that run a real one).
 pub fn start_with(hub: Arc<Hub>, seam: Option<Arc<dyn seam::Seam>>) {
     let fold = { let f = Arc::new(tokio::sync::Mutex::new(fold::Fold::load(&hub.store))); let f2 = f.clone(); crate::ckpt::register(move |store| f2.blocking_lock().save(store)); f };
-    hub.register_ticker(Arc::new(merge::MergeTicker { fold: fold.clone(), seen: Default::default() }));
+    hub.register_ticker(Arc::new(merge::MergeTicker { fold: fold.clone(), seen: Default::default(), not_in: Default::default(), quiet: Default::default() }));
     // catch the fold up now, off the request path: the first command (a new thread) must not fold the whole log while the person waits
     { let (fold, hub) = (fold.clone(), hub.clone()); tokio::task::spawn_blocking(move || { let _ = fold.blocking_lock().sync(&hub.store); }); }
     hub.register_rpc(Arc::new(Commands { fold, seam }));
@@ -411,10 +414,20 @@ pub(crate) async fn lost_session_context(hub: &Arc<Hub>, th: &str, sent: &str) -
     plan::hand_text(&format!("The agent session this thread was resuming is no longer available, so you start a new one. Recent conversation (at most 128 items), oldest first; use thread_read with threadId {th} for earlier history:"), &es, th)
 }
 
+/// What was said in a thread whose first turn a restart cut before its agent got anything, for the turn that carries it on; "" when nothing was.
+pub(crate) async fn unread_context(hub: &Arc<Hub>, th: &str) -> String {
+    let mut es = entries_upto(hub, th, 128).await.entries; es.retain(|l| l.msg);
+    if es.is_empty() { return String::new() }
+    plan::hand_text("The restart came before you were given anything. What was said to you, oldest first:", &es, th)
+}
+
+fn plain_folder(th: &str) -> bool {
+    !th.is_empty() && !th.starts_with('.') && th.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// BotJob.scratch: `<home>/scratch/<thread>` made at once (a name that is not a plain folder name makes nothing), a git repository, and the thread's folder recorded.
 fn scratch_folder(hub: &Arc<Hub>, th: &str) {
-    let plain = !th.is_empty() && !th.starts_with('.') && th.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !plain { return }
+    if !plain_folder(th) { return }
     let path = hub.cfg.home.join("scratch").join(th);
     if std::fs::create_dir_all(&path).is_err() { return }
     let (hub, th, path) = (hub.clone(), th.to_string(), path.to_string_lossy().into_owned());
@@ -426,8 +439,7 @@ fn scratch_folder(hub: &Arc<Hub>, th: &str) {
 
 /// Quick Chats: `<home>/chats/<thread>` made synchronously before the reply (no git init).
 fn chat_folder(hub: &Arc<Hub>, th: &str) {
-    let plain = !th.is_empty() && !th.starts_with('.') && th.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !plain { return }
+    if !plain_folder(th) { return }
     let _ = std::fs::create_dir_all(hub.cfg.home.join("chats").join(th));
 }
 

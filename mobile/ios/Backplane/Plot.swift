@@ -6,7 +6,7 @@ import simd
 // is decided here: which chunks, their order, colour and opacity come from
 // the hub, which piece a tap picks from , the fade and zoom range from
 // the screen. A plot lists each chunk as the index of one this app holds
-// (the last plot applied) or the chunk itself; applying it is Plot.apply
+// (of the plot it names, `base`) or the chunk itself; applying it is Plot.apply
 // (law plot_delta_exact), so `held` always mirrors what the hub thinks
 // this connection holds, index for index (a tap names a chunk by it).
 
@@ -586,12 +586,26 @@ private final class PlotMeshAssets: @unchecked Sendable {
     }
 }
 
+/// The pieces the hub counts on this connection holding, per picture: a change lists a piece by its place in the picture the frame names
+/// (`base`; none named is the last one applied). Split shows two pictures at once, so the last one received is not always that one.
+struct HeldPieces<T> {
+    private var pictures: [String: [T]] = [:], order: [String] = []
+    private let most: Int
+    init(most: Int = 4) { self.most = most }
+    func of(_ base: String) -> [T] { pictures[base.isEmpty ? order.last ?? "" : base] ?? [] }
+    mutating func keep(_ key: String, _ all: [T]) {
+        order.removeAll { $0 == key }; order.append(key); pictures[key] = all
+        while order.count > most { pictures[order.removeFirst()] = nil }
+    }
+    mutating func clear() { pictures = [:]; order = [] }
+}
+
 @MainActor
 @Observable
 final class PlotStore {
     private(set) var frame: PlotFrame?
     private(set) var mesh: MeshFrame?
-    @ObservationIgnored private var held: [PlotChunk] = []
+    @ObservationIgnored private var held = HeldPieces<PlotChunk>()
     @ObservationIgnored private var splitFrames: [String: PlotFrame] = [:]
     @ObservationIgnored private var splitOrder: [String] = []
     @ObservationIgnored private let queue = DispatchQueue(label: "plot", qos: .userInitiated)
@@ -607,14 +621,6 @@ final class PlotStore {
         ? ProcessInfo.processInfo.environment["BACKPLANE_QUALIFICATION_DROP_PLOTS"] ?? "" : ""
     #endif
 
-    // A dedicated simulator may withhold incoming geometry to qualify actual
-    // loading UX while the real socket remains healthy. Retry ends the drop.
-    func resumeQualificationDelivery() {
-        #if DEBUG && targetEnvironment(simulator)
-        qualificationDrop = ""
-        #endif
-    }
-
     func cachedMesh(_ key: String) -> MeshFrame? { assets.frame(key) }
 
     // The view on show: the hub's keys of the plots it shows (`viewer.watch` answers them), nil while its watch is on its way.
@@ -629,9 +635,6 @@ final class PlotStore {
     @ObservationIgnored private var disk: [String: Any]?
     /// The latest watch (`begin`): only its answer opens the gate
     @ObservationIgnored private var watching = 0
-    /// A 3D model's frames other than the model (`parts`, `part`: kicad's native board mesher streams the parts after the board), already
-    /// gated to the view on show; the parts' decoding hooks in here. A `parts` frame may come alone when the phone's kept model was the board.
-    @ObservationIgnored var more: ((String, [String: Any]) -> Void)?
     private func wanted(_ key: String) -> Bool? { accept.map { $0.contains(key) } }
     private func park(_ key: String, _ o: [String: Any]?, _ f: PlotFrame?) {
         // a newer plot or model replaces the parked one of its key; a model's parts all wait, in order
@@ -668,9 +671,14 @@ final class PlotStore {
         if let o = disk, let key = o["key"] as? String { accept = [key]; showDisk(o, key) }
         disk = nil
     }
+    private static func isAbsPath(_ p: String) -> Bool {
+        if p.hasPrefix("/") || p.hasPrefix("\\\\") { return true }
+        let u = Array(p.utf8)
+        return u.count >= 3 && ((u[0] >= 65 && u[0] <= 90) || (u[0] >= 97 && u[0] <= 122)) && u[1] == 58 && (u[2] == 47 || u[2] == 92)
+    }
     /// The keys a view shows by the hub's rule (kicad/watch.rs `key`), for a hub that does not answer them.
     static func keys(kind: String, root: String, path: String) -> [String] {
-        let p = path.isEmpty || path.hasPrefix("/") ? path : root + "/" + path
+        let p = path.isEmpty || isAbsPath(path) ? path : root + "/" + path
         let k = { (n: Int, q: String) in "\(n)|\(root)|\(q)" }
         switch kind {
         case "board": return [k(0, p)]
@@ -724,7 +732,7 @@ final class PlotStore {
         generation += 1
         assets.reset()
         parts.reset()
-        held = []
+        held.clear()
         splitFrames = [:]
         splitOrder = []
         frame = nil
@@ -761,11 +769,12 @@ final class PlotStore {
             guard drop != "all", !(drop == "mesh" && solid) else { return }
             // a note about the model (parts with no 3D model) is not a model
             if o["none"] is String || solid {
-                // a model's other frames (its parts streaming in after it, `parts`/`part`) pass the same gate to `more`; a bare note does not
+                // A model and its streamed parts pass through the same routing checks.
                 if solid && o["none"] == nil && o["mesh"] == nil && !PlotStore.isPart(o) { return }
                 DispatchQueue.main.async { MainActor.assumeIsolated { guard gen == self.generation else { return }; self.route(o) } }
                 return
             }
+            let base = o["base"] as? String ?? ""
             let refs = o["cs"] as? [Any] ?? []
             var cs: [PlotChunk?] = Array(repeating: nil, count: refs.count)
             var fresh = Set<Int>()
@@ -796,22 +805,23 @@ final class PlotStore {
                             }
                         }
                     }
+                    let from = self.held.of(base)
                     for (i, r) in refs.enumerated() {
-                        if let k = r as? Int, k >= 0, k < self.held.count {
-                            cs[i] = self.held[k]
+                        if let k = r as? Int, k >= 0, k < from.count {
+                            cs[i] = from[k]
                         } else if let h = r as? String, let cached = self.chunkCache[h] {
                             cs[i] = cached
                         }
                     }
                     guard cs.allSatisfy({ $0 != nil }) else {
-                        self.held = []
+                        self.held.keep(key, [])
                         guard self.wanted(key) != false else { return }
                         self.frame = PlotFrame(key: key, fam: fam, box: [], edge: [], thick: 0, chunks: [], fresh: [], none: "Invalid geometry reference. Retry to reload this view.", at: Date())
                         self.keepFrame()
                         return
                     }
                     let all = cs.compactMap { $0 }
-                    self.held = all // the hub's deltas count on what it sent, shown or not
+                    self.held.keep(key, all) // the hub's deltas count on what it sent, shown or not
                     let f = PlotFrame(key: key, fam: fam, box: box, edge: edge, thick: thick, chunks: all, fresh: fresh, none: "", at: Date())
                     switch self.wanted(key) {
                     case .some(true): self.frame = f; self.keepFrame()
@@ -829,13 +839,13 @@ final class PlotStore {
         switch wanted(key) { case .none: park(key, o, nil); return; case .some(false): return; default: break }
         let fam = (o["fam"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
         let solid = key.hasPrefix("2|") || key.hasPrefix("3|") || key.hasPrefix("4|")
-        if solid && PlotStore.isPart(o) { parts.receive(key, o); more?(key, o); return } // parts after (or without) the model: for the view on show only
+        if solid && PlotStore.isPart(o) { parts.receive(key, o); return } // parts after (or without) the model: for the view on show only
         let assets = self.assets, meshQueue = self.meshQueue, gen = generation, slot = self.slot
         guard let ticket = solid ? assets.issue(key, epoch: assets.epoch()) : 0 else { return }
         let previous = solid ? assets.frame(key)?.mesh : nil
         if let why = o["none"] as? String {
             if solid { mesh = MeshFrame(key: key, mesh: previous, none: why + (previous == nil ? "" : " — previous saved revision shown"), at: Date()); return }
-            held = []
+            held.keep(key, [])
             frame = PlotFrame(key: key, fam: fam, box: [], edge: [], thick: 0, chunks: [], fresh: [], none: why, at: Date())
             keepFrame()
             return

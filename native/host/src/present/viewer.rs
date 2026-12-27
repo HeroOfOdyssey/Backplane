@@ -966,9 +966,6 @@ pub fn masks(sch: bool, off: u32, f: Focus) -> (u32, u32) {
 /// Lyr.pick: a layer's name makes it the active one and the others dim; again puts every layer back.
 pub fn pick(f: Focus, l: u32) -> Focus { if f.on() && f.active == l { Focus { active: l, mode: 0 } } else { Focus { active: l, mode: if f.mode == 0 { 1 } else { f.mode } } } }
 /// Lyr.first by what the plot draws: the first layer in the list's order with art on it (`present`, a bit each, 0 when the plot is not known), else front copper or the schematic's first layer.
-fn first_art(sch: bool, present: u32) -> u32 {
-    first_art_kind(if sch { "schematic" } else { "board" }, present)
-}
 fn first_art_kind(kind: &str, present: u32) -> u32 {
     let has = |l: &u32| present & bit(*l) != 0;
     let first = match kind {
@@ -2672,11 +2669,9 @@ pub fn show_want(kind: &str, shown: &str, root: &str, d: &ShowDefaults) -> ShowW
 /// the one `want` names: the page, and its source compared whole (a key with no path is the project's own file, resolved to its name first). Already
 /// showing counts. A report with no page, no key or an empty one never matches a page that has a source; only Browser and Review, and Files with no
 /// folder named, match by page alone.
-/// A path in one shape for comparing: `/` for `\`, no trailing `/`.
-fn norm_path(p: &str) -> String { p.replace('\\', "/").trim_end_matches('/').to_string() }
 /// Two paths name the same file as the hub compares them: the same text in one separator shape, and on Windows without regard to case (the project's own file
 /// comes from the platform's `Path::join`, a path an agent names or the viewer draws may come with `/`). (From #1473, the agent-show lane's.)
-fn path_eq(a: &str, b: &str) -> bool { let (a, b) = (norm_path(a), norm_path(b)); if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b } }
+fn path_eq(a: &str, b: &str) -> bool { crate::files::threadpath::path_eq(&a.replace('\\', "/"), &b.replace('\\', "/")) }
 pub fn show_settled(want: &ShowWant, report: &Value, d: &ShowDefaults) -> bool { show_settled_with(want, report, d, None) }
 /// `show_settled`, with the board and schematic the session resolved a Split show to (else the board asked and its sibling).
 pub fn show_settled_with(want: &ShowWant, report: &Value, d: &ShowDefaults, resolved: Option<&(String, String)>) -> bool {
@@ -2784,8 +2779,6 @@ pub fn refresh_gerber_sets_for(owner: u64, root: &str, layout: &super::layout::L
     while c.refs.len() > GERBER_OWNERS { let oldest = c.refs.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()); if let Some(k) = oldest { c.refs.remove(&k); } else { break } }
     for (rel, ok) in &updates { gerber_put(&mut c, root, rel, *ok); }
 }
-/// `refresh_gerber_sets_for` for an owner that is not a session (tests).
-pub fn refresh_gerber_sets(root: &str, layout: &super::layout::Layout) { refresh_gerber_sets_for(0, root, layout) }
 /// Re-check all tracked Gerber sets under `root` when a watch updates.
 pub fn refresh_gerber_sets_for_root(root: &str) {
     if root.is_empty() { return; }
@@ -3095,7 +3088,7 @@ fn memory_layout(st: &State, root: &str) -> Option<super::layout::Layout> {
 /// Whether a remembered tile can be drawn now. A default source (empty) is the project's actual file for the page, which must exist; a version resolves its
 /// repository first and then the revision must hold the file (the default's name when none is named).
 fn tile_resolvable(root: &str, t: &super::layout::Tile, resolver: &super::layout::VersionSourceMap, budget: &crate::files::rv::ProbeBudget) -> bool {
-    use super::layout::{PageKind, VersionResolver};
+    use super::layout::PageKind;
     let root_p = std::path::Path::new(root);
     let own = cached_project_files(root);
     // the project's own file for a page (relative to the root; "" when it has none)
@@ -3390,9 +3383,7 @@ fn commit_layout_core(
     }
 
     // 3. Versioned or unresolved focused tile MUST go through the version resolver — NEVER watches live artwork.
-    let is_versioned = ft.unresolved_version
-        || ft.version.is_some()
-        || ft.overlay.as_ref().is_some_and(|ov| ov.version.is_some());
+    let is_versioned = is_tile_versioned(ft);
     if is_versioned {
         let resolver = project_version_resolver(root);
         let watch_ctx = super::layout::WatchContext {
@@ -3669,9 +3660,7 @@ fn build_tiles_picture(
         let is_gvb = tile.kind == PageKind::Board
             && tile.overlay.as_ref().is_some_and(|ov| ov.kind == PageKind::Gerbers);
         let is_gerbers = tile.kind == PageKind::Gerbers || is_gvb;
-        let is_versioned = tile.unresolved_version
-            || tile.version.is_some()
-            || tile.overlay.as_ref().is_some_and(|ov| ov.version.is_some());
+        let is_versioned = is_tile_versioned(tile);
 
         // A Gerber set is "vanished" ONLY when state (resolved on layout/watch change via contained
         // Gerber member listing — zero filesystem calls here) says it has no Gerber members left.
@@ -3848,9 +3837,11 @@ fn probe_budget() -> std::sync::Arc<crate::files::rv::ProbeBudget> {
     OP_BUDGET.with(|b| b.borrow().clone()).unwrap_or_else(|| std::sync::Arc::new(crate::files::rv::ProbeBudget::new(crate::files::rv::PROBE_BUDGET)))
 }
 /// Run `f` as one operation with one probe budget (nested, it joins the one already running).
-fn with_probe_budget<R>(f: impl FnOnce() -> R) -> R {
+fn with_probe_budget<R>(f: impl FnOnce() -> R) -> R { within_probe_budget(crate::files::rv::PROBE_BUDGET, f) }
+/// `with_probe_budget` of `total`; zero: no git is started.
+fn within_probe_budget<R>(total: std::time::Duration, f: impl FnOnce() -> R) -> R {
     let had = OP_BUDGET.with(|b| b.borrow().is_some());
-    if !had { OP_BUDGET.with(|b| *b.borrow_mut() = Some(std::sync::Arc::new(crate::files::rv::ProbeBudget::new(crate::files::rv::PROBE_BUDGET)))); }
+    if !had { OP_BUDGET.with(|b| *b.borrow_mut() = Some(std::sync::Arc::new(crate::files::rv::ProbeBudget::new(total)))); }
     let r = f();
     if !had { OP_BUDGET.with(|b| *b.borrow_mut() = None); }
     r
@@ -3859,7 +3850,7 @@ fn with_probe_budget<R>(f: impl FnOnce() -> R) -> R {
 /// Every version a layout names (a tile's, or an overlay's) resolves in this project: the repository id is the hub's, and the revision holds the source
 /// (the project's own file for a page when none is named). The probe has a deadline; a version it cannot confirm is unresolved.
 fn check_versions(l: &super::layout::Layout, root: &str, linked: bool) -> Result<(), super::layout::Refusal> {
-    use super::layout::{PageKind, Refusal, VersionResolver};
+    use super::layout::{PageKind, Refusal};
     let versioned = l.tiles().iter().any(|t| t.version.is_some() || t.overlay.as_ref().is_some_and(|o| o.version.is_some()));
     // a version the hub cannot check (a thread of another machine, a thread with no folder) is refused, never taken on trust
     if (linked || root.is_empty()) && versioned { return Err(Refusal::UnresolvedVersion) }
@@ -3930,6 +3921,36 @@ fn apply_memory_inner(st: &State, hub: &str, session: &Value, client_id: Option<
         }
     }
     Some(commit_checked(st, hub, session, sel, &root, &mem, false, client_id.unwrap_or(0), locale))
+}
+
+/// The tiles a window brought back over a lost connection or a hub restart, looked at once before they are drawn: a tile whose file or folder is gone meanwhile
+/// is closed; with fewer than two left the one open page stays. A tile of a version stays as it is (a revision does not go away, and the tile says its own
+/// error): nothing here starts git, which on a busy computer could hold up the first picture. None: nothing is known to be gone (also a linked machine's
+/// thread, whose files are not here, and a project folder that is not there at all, as on a disk not yet mounted).
+pub fn reopened(st: &State, hub: &str, session: &Value, client_id: Option<u64>, locale: &str) -> Option<ViewOut> {
+    within_probe_budget(std::time::Duration::ZERO, || {
+        let sel = s(session, "sel");
+        if sel.is_empty() || sel.contains('~') || !st.threads.contains_key(sel) { return None }
+        let was = parse_stored_layout(&session["drafts"], sel).filter(|l| l.tiles().len() >= 2)?;
+        let root = root_of(st, sel);
+        if root.is_empty() || !std::path::Path::new(&root).is_dir() { return None }
+        let (resolver, budget) = (project_version_resolver(&root), probe_budget());
+        let gone = |t: &super::layout::Tile| {
+            if t.version.is_some() || t.unresolved_version { return false }
+            let mut live = t.clone();
+            live.overlay = live.overlay.filter(|o| o.version.is_none());
+            !tile_resolvable(&root, &live, &resolver, &budget)
+        };
+        let gone: Vec<String> = was.tiles().iter().filter(|t| gone(t)).map(|t| t.id.clone()).collect();
+        if gone.is_empty() { return None }
+        if was.tiles().len() - gone.len() < 2 { return Some(ViewOut { patch: json!({"drafts": {format!("@view.layout:{sel}"): ""}}), before: vec![], boards_look: false }) }
+        let left = gone.iter().try_fold(was, |l, id| super::layout::close(&l, id, None)).ok()?;
+        match commit_checked(st, hub, session, sel, &root, &left, false, client_id.unwrap_or(0), locale) {
+            // (what the project remembers is written when a person changes the tiles, not here)
+            LayoutOut::Ok(mut o) => { o.before.retain(|c| !c["text"].as_str().is_some_and(|x| x.contains("\"m\":\"setting.set\""))); Some(o) }
+            LayoutOut::Refused { .. } => None,
+        }
+    })
 }
 
 /// `layout-forget`: the project's remembered layout is cleared.

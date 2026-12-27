@@ -148,6 +148,12 @@ impl Registry {
         }
         self.entry = row; self.entry_id = key; self.idx = 0;
     }
+    /// A row's id changed and it is the same row (history.rs `land`): a selection in it stays, and a drag goes on.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        for k in self.keyed.iter_mut().chain(self.drag_origin.iter_mut()).flat_map(|(a, b)| [a, b]) { if k.entry == old { k.entry = new.to_string() } }
+        for b in &mut self.blocks { if b.id == old { b.id = new.to_string() } }
+        self.rebuild_index();
+    }
     fn next_idx(&mut self) -> usize { let i = self.idx; self.idx += 1; i }
     /// The asks' cards draw again (the window's own frame): what they drew last is gone.
     pub fn begin_asks(&mut self) { self.blocks.retain(|b| !b.id.starts_with(ASK_ID)); self.rebuild_index(); }
@@ -164,9 +170,7 @@ impl Registry {
     /// Whether a window point is on a block of the surface itself (not in a margin, a gutter or a button between blocks): a double or triple click
     /// selects only there.
     pub fn inside(&self, p: Point<Pixels>, rows_only: bool) -> bool { self.blocks.iter().any(|b| in_scope(b, Some(rows_only)) && b.layout.as_ref().is_some_and(|l| l.bounds().contains(&p))) }
-    /// From the first block of the rows' surface to the end of its last: Select all.
-    pub fn rows_span(&self) -> Option<Selection> { self.span(true) }
-    /// From the first block of a surface (the rows, or the open document's page) to the end of its last.
+    /// From the first block of a surface (the rows, or the open document's page) to the end of its last: Select all.
     pub fn span(&self, rows_only: bool) -> Option<Selection> {
         let first = self.blocks.iter().position(|b| in_scope(b, Some(rows_only)))?; let last = self.blocks.iter().rposition(|b| in_scope(b, Some(rows_only)))?;
         Some(Selection { anchor: Pos { block: first, off: 0 }, head: Pos { block: last, off: self.blocks[last].text.len() } })
@@ -262,11 +266,9 @@ impl Registry {
         }
         anchor.zip(head).map_or(String::new(), |(anchor, head)| select::extract(&texts, &Selection { anchor, head }))
     }
-    pub fn anchor(&self) -> Selection { self.sel }
     pub fn texts(&self) -> Vec<Text> { self.blocks.iter().map(|b| Text { text: b.text.clone(), entry: b.entry, more: b.more.clone() }).collect() }
     /// The position under a window point: inside a block its character; elsewhere the nearest block, above it its start, below its end.
-    pub fn hit(&self, p: Point<Pixels>) -> Option<Pos> { self.hit_scoped(p, None) }
-    /// Like `hit`, optionally restricted to timeline row blocks (`Some(true)`) or doc/outside blocks (`Some(false)`).
+    /// Optionally restricted to timeline row blocks (`Some(true)`) or doc/outside blocks (`Some(false)`).
     pub fn hit_scoped(&self, p: Point<Pixels>, rows_only: Option<bool>) -> Option<Pos> {
         let matches = |b: &Info| in_scope(b, rows_only);
         // the block under the point first (a table's cells share a row, so distance alone would pick the first), else the nearest
@@ -642,9 +644,6 @@ impl BlockLayout {
     pub fn line_height(&self) -> Pixels {
         match self { Self::Text(l) => l.line_height(), Self::Flow(l) => l.line_height }
     }
-    pub fn index_for_position(&self, p: Point<Pixels>) -> Result<usize, usize> {
-        match self { Self::Text(l) => l.index_for_position(p), Self::Flow(l) => l.index_for_position(p) }
-    }
     pub fn closest_index_for_position(&self, p: Point<Pixels>) -> Result<usize, usize> {
         match self { Self::Text(l) => l.closest_index_for_position(p), Self::Flow(l) => l.index_for_position(p) }
     }
@@ -670,7 +669,6 @@ pub struct FlowLine {
     pub height: Pixels,
     pub text_y: Pixels,
     pub range: Range<usize>,
-    pub has_chip: bool,
     pub items: Vec<FlowItem>,
 }
 
@@ -832,7 +830,6 @@ struct BuiltLine {
     height: Pixels,
     text_y: Pixels,
     range: Range<usize>,
-    has_chip: bool,
     items: Vec<BuiltItem>,
 }
 
@@ -1038,7 +1035,7 @@ impl FlowText {
 
         for hl in hard_lines {
             if hl.pieces.is_empty() {
-                built_lines.push(BuiltLine { top: y, height: lh, text_y: px(0.), range: hl.range.clone(), has_chip: false, items: Vec::new() });
+                built_lines.push(BuiltLine { top: y, height: lh, text_y: px(0.), range: hl.range.clone(), items: Vec::new() });
                 y += lh;
                 continue;
             }
@@ -1139,7 +1136,7 @@ impl FlowText {
                     }
                 }
                 max_w = max_w.max(x.ceil());
-                built_lines.push(BuiltLine { top: y, height: line_h, text_y, range: line_byte_range, has_chip, items: merged });
+                built_lines.push(BuiltLine { top: y, height: line_h, text_y, range: line_byte_range, items: merged });
                 y += line_h;
             }
         }
@@ -1200,7 +1197,7 @@ impl Element for FlowText {
                     FlowItem::Chip { rect, range, amp, label, amp_x, label_x, paint }
                 }
             }).collect();
-            FlowLine { top, height: vl.height, text_y: vl.text_y, range: vl.range, has_chip: vl.has_chip, items }
+            FlowLine { top, height: vl.height, text_y: vl.text_y, range: vl.range, items }
         }).collect();
         let layout = FlowLayout { bounds, line_height: built.lh, text_len: self.text_len, lines };
 
@@ -1281,6 +1278,14 @@ pub(crate) fn line_text(reg: &Reg, light: bool, shown: String, whole: &str) -> A
     let more = More { whole: (!whole.is_empty() && whole != shown).then(|| whole.to_string()), tight: true, cell: None };
     let el = SelText::new(reg, plain_spans(&shown), Kind::Plain, light).into_any_element();
     reg.borrow_mut().mark_last(more); el
+}
+
+/// The block of a `line_text` or `code_line` that is out of view and not drawn (the Diff page's rows): the selection, Select all and a copy
+/// see the same blocks in the same order as if it were; it has no place on screen.
+pub(crate) fn line_undrawn(reg: &Reg, text: &str) {
+    let mut r = reg.borrow_mut();
+    let (entry, id, idx) = (r.entry, r.entry_id.clone(), r.next_idx());
+    r.push_block(Info { text: text.to_string(), entry, id, idx, links: vec![], copy_spans: vec![], layout: None, more: More { whole: None, tight: true, cell: None } });
 }
 
 /// A line of code that selects and copies as `line_text` does, drawn in the colours given: `paint` is each run's length in bytes, colour
@@ -1711,8 +1716,8 @@ fn doc_img(cx: &mut Context<Backplane>, light: bool, img: &Img, key: &str, doc: 
             let (shown, n, link) = (pic.clone(), name.clone(), img.link.clone());
             let src_img = doc.imgs.decoded(&url).map_or(ImageSource::Image(pic), ImageSource::Render);
             // the same menu as a message's pictures; Open, Show in folder and Copy path only for a file named by its full path
-            let file = if src.starts_with('/') || src.starts_with("~/") { src.clone() } else { String::new() };
-            let file_name = src.rsplit('/').next().unwrap_or("").split(['?', '#']).next().unwrap_or("").to_string();
+            let file = if super::linkroute::whole_path(&src) { src.clone() } else { String::new() };
+            let file_name = src.rsplit(if file.is_empty() || file.starts_with(['/', '~']) { &['/'][..] } else { &['/', '\\'][..] }).next().unwrap_or("").split(['?', '#']).next().unwrap_or("").to_string();
             let open = super::images::Shown { img: shown.clone(), name: if file_name.is_empty() { n.clone() } else { file_name }, file, src: doc.target.cloned().map(|t| (t, url.clone())), shrunk };
             let open2 = open.clone();
             frame.cursor_pointer()
@@ -1765,14 +1770,15 @@ fn chat_img(cx: &mut Context<Backplane>, light: bool, img: &Img, key: &str, imgs
         if s.is_empty() { name.clone() } else { s.to_string() }
     });
     let id = SharedString::from(format!("cimg-{key}"));
-    match imgs.get(target, &url) {
+    match imgs.get_kept(target, &url) {
         Slot::Ready(pic) => {
-            let shrunk = imgs.shrunk(&url);
+            let key_in = super::images::shown_key(&url);
+            let shrunk = imgs.shrunk(&key_in);
             let natural = shrunk.or_else(|| super::images::dims(&pic.bytes)).map(|(w, h)| (w as f32, h as f32));
             let size = PictureBox::new(img, natural, true).unwrap_or(PictureBox { pixels: Some(240.), fraction: 1., aspect: 1.5 });
             let frame = size.frame().id(id).border_1().border_color(c("line")).cursor_pointer();
             let (shown, link) = (pic.clone(), img.link.clone());
-            let src_img = imgs.decoded(&url).map_or(ImageSource::Image(pic), ImageSource::Render);
+            let src_img = imgs.decoded(&key_in).map_or(ImageSource::Image(pic), ImageSource::Render);
             let open = super::images::Shown { img: shown, name: file_name, file: String::new(), src: target.cloned().map(|t| (t, url.clone())), shrunk };
             let open2 = open.clone();
             frame
@@ -1878,19 +1884,20 @@ pub fn images_n(cx: &mut Context<Backplane>, light: bool, list: &Value, key: &st
     for (i, it) in items.iter().take(MAX_IMAGES).enumerate() {
         let url = it["url"].as_str().unwrap_or("");
         let name = shown_name(it);
-        let el = match imgs.get(target, url) {
+        let el = match imgs.get_kept(target, url) {
             Slot::Ready(img) => { let shown = img.clone(); let n = name.clone();
-                let (bw, bh) = match super::images::dims(&img.bytes) { Some((w, h)) => thumb_size(w, h, if numbered { items.len() } else { 1 }), None => (480., 120.) };
+                let key_in = super::images::shown_key(url); let shrunk = imgs.shrunk(&key_in);
+                let (bw, bh) = match shrunk.or_else(|| super::images::dims(&img.bytes)) { Some((w, h)) => thumb_size(w, h, if numbered { items.len() } else { 1 }), None => (480., 120.) };
                 // a box of the picture's own aspect: layout and paint agree, so the picture never spills over the rows below. In a column
                 // narrower than the picture (a viewer open beside the thread) the box narrows with it and its height follows, so the picture
                 // is drawn whole instead of being cut at the column's edge.
                 let (copy, ipath) = (img.clone(), it["path"].as_str().unwrap_or("").to_string());
                 let mut frame = div().w(px(bw)).max_w_full().flex_none(); frame.style().aspect_ratio = Some(bw / bh.max(1.0));
-                let open = super::images::Shown { img: shown, name: n, file: ipath.clone(), src: target.cloned().map(|t| (t, url.to_string())), shrunk: imgs.shrunk(url) };
+                let open = super::images::Shown { img: shown, name: n, file: ipath.clone(), src: target.cloned().map(|t| (t, url.to_string())), shrunk };
                 let save = super::images::Save { img: copy.clone(), name: open.name.clone(), src: open.src.clone(), shrunk: open.shrunk.is_some() };
                 frame.overflow_hidden().cursor_pointer().on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| { cx.stop_propagation(); this.screens.ctx_img = Some(copy.clone()); this.screens.ctx_save = Some(save.clone()); this.ctx_open(e.position, super::ctxmenu::image_items(&ipath), cx); }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| { this.lightbox_open(open.clone(), window, cx); }))
-                    .child(gpui::img(imgs.decoded(url).map_or(ImageSource::Image(img), ImageSource::Render)).id(SharedString::from(format!("timg-{key}-{i}"))).size_full().object_fit(ObjectFit::Contain)).into_any_element() }
+                    .child(gpui::img(imgs.decoded(&key_in).map_or(ImageSource::Image(img), ImageSource::Render)).id(SharedString::from(format!("timg-{key}-{i}"))).size_full().object_fit(ObjectFit::Contain)).into_any_element() }
             Slot::Loading => div().px_2().py_1().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(crate::i18n::tf("gpui.timeline.loading", &[("name", name.as_str().into())])).into_any_element(),
             Slot::Failed => div().px_2().py_1().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("bad")).child(crate::i18n::tf("gpui.timeline.could.not.load", &[("name", name.as_str().into())])).into_any_element(),
         };
@@ -1954,6 +1961,15 @@ pub fn attachments(cx: &mut Context<Backplane>, light: bool, list: &Value, key: 
     out
 }
 
+/// For a list that has drawn its rows, which ask for their pictures after the window looked whether a poll is needed: it starts when this
+/// frame is over, not with whatever draws the next one.
+pub fn poll_after_frame(this: &Entity<Backplane>, window: &mut Window, cx: &mut App) {
+    let needed = |b: &Backplane| !b.screens.img_poll && b.screens.images.loading();
+    if !needed(this.read(cx)) { return }
+    let this = this.clone();
+    window.defer(cx, move |window, cx| this.update(cx, |b, cx| if needed(b) { b.screens.img_poll = true; poll(window, cx); }));
+}
+
 /// Repaint a few times a second while an image is still arriving, then stop (no standing repaint loop).
 pub fn poll(window: &mut Window, cx: &mut Context<Backplane>) {
     let mut seen = None;
@@ -1965,7 +1981,10 @@ pub fn poll(window: &mut Window, cx: &mut Context<Backplane>) {
             // Check loading first: if the last worker finishes between the two reads, we must see its new count before stopping.
             let more = this.screens.images.loading();
             let done = this.screens.images.done();
-            if seen != Some(done) { seen = Some(done); this.screens.images.release(window, cx); cx.notify(); }
+            this.screens.images.looked();
+            // the only place their textures go: never in a frame (a part GPUI reuses paints its pictures from the last one, and with a texture
+            // gone the renderer panics), and every part is drawn again without them
+            if this.screens.images.release(window, cx) | (seen != Some(done)) { seen = Some(done); cx.notify(); }
             if !more { this.screens.img_poll = false; } more
         }) else { return };
         if !more { return; }
@@ -2174,7 +2193,7 @@ impl Backplane {
     }
     /// Select all (the right-click menu): every block of the thread's rows on screen, and the asks' cards under them.
     pub(crate) fn timeline_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let all = self.screens.reg.borrow().rows_span();
+        let all = self.screens.reg.borrow().span(true);
         if let Some(s) = all { self.screens.reg.borrow_mut().select(s); self.timeline_selection_made(window, cx); }
         self.notify_sel(true, cx);
     }
@@ -2370,7 +2389,8 @@ pub fn copy_claim(composer_focused: bool, root_focused: bool) -> Claim {
 }
 
 /// Self-contained GPUI view for the `@working:` breathing square + "Working..." dots.
-/// Ticks at `part::PULSE` (83 ms) by notifying ONLY itself so the rest of the visible timeline never rebuilds during an active turn.
+/// Asks for a frame at each step (`part::pulse_wait`) by notifying only itself. GPUI redraws a notified view's ancestors too, so a step draws the
+/// timeline's visible rows again; the sidebar and the other parts are reused.
 pub struct WorkingPulse {
     pub started: std::time::Instant,
     pub light: bool,
@@ -2384,11 +2404,12 @@ impl WorkingPulse {
 impl Render for WorkingPulse {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         prof!("ui.timeline.view");
-        let (d, dots) = crate::part::pulse(self.started.elapsed());
+        let (t, still) = (self.started.elapsed(), crate::plat::reduce_motion());
+        let (d, dots) = crate::part::pulse(t, still);
         if !self.ticking {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(crate::part::PULSE).await;
+                cx.background_executor().timer(crate::part::pulse_wait(t, still)).await;
                 let _ = this.update(cx, |this, cx| {
                     this.ticking = false;
                     cx.notify();
@@ -2424,6 +2445,63 @@ mod tests {
         assert_ne!(owner("one|t", "/project"), owner("one|t", "/worktree"));
     }
 
+
+    /// Every breath shows the same poses, the smallest and the whole square among them, and no two steps in a row look the same.
+    #[test] fn the_working_square_changes_at_every_step() {
+        use crate::part::{pulse, pulse_wait, PULSE};
+        let at = |ms: u64, still| pulse(std::time::Duration::from_millis(ms), still);
+        let step = PULSE.as_millis() as u64;
+        let breath: Vec<f32> = (0..6).map(|i| at(i * step, false).0).collect();
+        assert!(breath[0] < 0.01 && breath[3] > 0.99, "{breath:?}");
+        for i in 0..18 {
+            assert!((at(i * step, false).0 - at((i + 1) * step, false).0).abs() > 0.15, "step {i} looks still: {breath:?}");
+            assert_eq!(at(i * step, false), at(i * step + step - 1, false), "nothing changes between two steps");
+            assert_eq!(at(i * step, true).0, 1.0, "less motion: the square is whole");
+        }
+        assert_eq!([0, 599, 600, 1200, 1799, 1800].map(|ms| at(ms, true).1), [1, 1, 2, 3, 3, 1]);
+        let wait = |ms, still| pulse_wait(std::time::Duration::from_millis(ms), still).as_millis();
+        assert_eq!([wait(0, false), wait(250, false), wait(250, true)], [200, 150, 350]);
+        // however late a slow machine draws, half a step goes by before the next draw, and that one is on a step
+        for late in 0..400 {
+            let w = wait(late, false);
+            assert!((100..300).contains(&w) && (late as u128 + w) % 200 == 0, "{late}: {w}");
+        }
+    }
+
+    /// Frames asked for in 2 s by the row in a window (one that draws nowhere), each in a program of its own: 10, or 3 to 4 with less motion.
+    #[cfg(target_os = "linux")]
+    #[test] fn the_working_row_asks_for_five_frames_a_second() {
+        for (less, most) in [("0", 11), ("1", 4)] {
+            let home = crate::tmp::dir(&format!("pulse-{less}"));
+            let o = crate::screens::size_matrix::child("screens::timeline::tests::pulse_in_a_window", &home).env("BACKPLANE_REDUCE_MOTION", less).output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{said}");
+            let n: usize = said.lines().find_map(|l| l.strip_prefix("PULSES ")).expect("a count").parse().unwrap();
+            assert!((2..=most).contains(&n), "less motion {less}: {n} frames asked for in 2 s, at most {most} wanted");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opens a window: the_working_row_asks_for_five_frames_a_second runs it in a home of its own"]
+    fn pulse_in_a_window() {
+        gpui::enable_headless_windows();
+        Application::headless().run(|cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.)));
+            let window = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, |_, cx| cx.new(|_| WorkingPulse::new(std::time::Instant::now(), false))).unwrap();
+            cx.spawn(async move |cx| {
+                let n = std::rc::Rc::new(std::cell::Cell::new(0));
+                let c = n.clone();
+                window.update(cx, |_, _, cx| cx.observe_self(move |_, _| c.set(c.get() + 1)).detach()).unwrap();
+                let (any, from): (AnyWindowHandle, _) = (window.into(), std::time::Instant::now());
+                while from.elapsed() < std::time::Duration::from_millis(2000) {
+                    any.update(cx, |_, w, cx| w.draw(cx).clear()).unwrap();
+                    cx.background_executor().timer(std::time::Duration::from_millis(5)).await;
+                }
+                eprintln!("PULSES {}", n.get());
+                let _ = cx.update(|cx| cx.quit());
+            }).detach();
+        });
+    }
 
     #[test] fn a_selection_in_the_timeline_is_what_the_copy_chord_copies_wherever_the_keyboard_was() {
         // the composer's own Ctrl+C would copy its older selection (a draft copied before): it is dropped, the keyboard stays to type on
@@ -2526,6 +2604,18 @@ mod tests {
         frame(&mut r, &[("e0", 0, "old one"), ("e1", 0, "old two"), ("e2", 0, "second"), ("e3", 0, "third message")]);
         assert_eq!(select::extract(&r.texts(), &r.sel), "cond\n\nthird", "same text after the shift");
         assert_eq!((r.sel.anchor.block, r.sel.head.block), (2, 3));
+    }
+    #[test] fn a_selection_and_a_drag_go_on_when_the_message_takes_the_row_of_its_paragraphs() {
+        let mut r = Registry::default();
+        r.push_block(info("@paras:t:1", 0, "One line.")); r.push_block(info("@paras:t:1", 1, "Two."));
+        r.select(Selection { anchor: Pos { block: 0, off: 4 }, head: Pos { block: 1, off: 3 } });
+        r.rename("@paras:t:1", "m1");
+        r.begin(); // the next frame draws the whole message
+        for (i, t) in ["One line.", "Two.", "Three."].iter().enumerate() { r.push_block(info("m1", i, t)); }
+        r.resolve();
+        assert_eq!(r.sel, Selection { anchor: Pos { block: 0, off: 4 }, head: Pos { block: 1, off: 3 } });
+        r.extend(Pos { block: 2, off: 5 });
+        assert_eq!(r.sel, Selection { anchor: Pos { block: 0, off: 4 }, head: Pos { block: 2, off: 5 } });
     }
     #[test] fn copying_a_selection_scrolled_off_reads_the_rows_not_drawn() {
         let thread: Vec<Value> = ["one", "two", "three"].iter().enumerate().map(|(i, t)| serde_json::json!({"id": format!("e{}", i + 1), "text": t})).collect();

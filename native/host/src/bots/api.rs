@@ -25,8 +25,6 @@ pub async fn chat_thread(hub: &Arc<Hub>, bot: &str) -> Option<String> {
     let th = if w.uber_is(bot) { w.ub_chat() } else { own };
     (!th.is_empty()).then_some(th)
 }
-/// `BU.tab.dflt`: every client opens a bot on Chat, the uberbot too (Status is not drawn yet, and it stays an explicit choice).
-pub fn default_tab() -> &'static str { "chat" }
 
 /// BU.tabs.mail, BU.nav.tabs: a bot's tabs; the uberbot's bar folds Status under Mailroom, Tasks under Browser and Hooks under Settings
 const TABS: [&str; 9] = ["chat", "mail", "space", "browser", "tasks", "memory", "routines", "hooks", "settings"];
@@ -46,7 +44,6 @@ fn memory_pages(sizes: impl Iterator<Item = usize>) -> Vec<usize> {
     for (i, n) in sizes.enumerate() { if n > left && i > *starts.last().unwrap() { starts.push(i); left = MEMORY_BYTES } left = left.saturating_sub(n) }
     starts
 }
-/// BU.ago, in words short enough for a row
 /// A mailroom row's sender as the person knows it: a bot by its name, a thread by its title, or a clean label without internal prefixes.
 pub(crate) fn mail_who(w: &super::world::World, addr: &str, title: &dyn Fn(&str) -> Option<String>) -> String {
     if let Some(id) = addr.strip_prefix("bot:") { if let Some(b) = w.bot(id) { return b.name.clone() } }
@@ -75,7 +72,7 @@ pub(crate) fn mail_head(w: &super::world::World, head: &str, title: &dyn Fn(&str
 }
 /// A routine row's last run, for the person who pressed Run or waits for the next: "ran just now", "ran 5m ago"; empty when it never ran.
 pub(crate) fn ran_text(now: u64, last: u64) -> String { if last == 0 { String::new() } else { format!("ran {}", ago(now, last)) } }
-/// How long after a routine fired a running turn of its bot is taken as that routine's run (Plane's ROUTINE_WINDOW).
+/// How long after a routine fired a running turn of its bot is taken as that routine's run (the plane's rows too).
 pub(crate) const ROUTINE_RUN_WINDOW: u64 = 900;
 /// Whether a routine that last fired at `last` is running now: its bot's turn runs and it fired within the window.
 pub(crate) fn routine_running(turn_running: bool, last: u64, now: u64) -> bool { turn_running && last > 0 && now <= last + ROUTINE_RUN_WINDOW }
@@ -112,7 +109,7 @@ pub async fn bot_view_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from:
     let chat_th = { let th = if uber { w.ub_chat() } else { own }; (!th.is_empty()).then_some(th) };
     let Some(me) = w.bot(bot).filter(|b| !b.deleted).cloned() else { return (chat_th, None) };
     let tabs: &[&str] = if uber { &UBER_TABS } else { &TABS };
-    let on = if tabs.contains(&nav_parent(uber, tab)) { tab } else { default_tab() };
+    let on = if tabs.contains(&nav_parent(uber, tab)) { tab } else { "chat" };
     let parent = nav_parent(uber, on);
     let chat = if uber { w.ub_chat() } else { me.thread.clone() };
     let mut v = json!({"kind":"bot","id":bot,"name":me.name,"title":me.name,"look":me.look,"color":me.color,"auto":me.auto,"tab":on,"navTab":parent,"tabs":tabs_json(tabs),"subtabs":tabs_json(nav_sections(uber, parent)),"edit":true,"uber":uber,"chat":chat});
@@ -139,6 +136,27 @@ pub async fn bot_view_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from:
         }).collect();
         return (chat_th, Some(v));
     }
+    if on == "memory" {
+        let mut ms: Vec<super::world::Mem> = w.mems.values().filter(|m| m.bot == bot).cloned().collect();
+        drop(w);
+        ms.sort_by(|a, c| c.updated.cmp(&a.updated).then_with(|| a.key.cmp(&c.key)));
+        let starts = memory_pages(ms.iter().map(|m| m.text.len() + m.key.len() + 96));
+        let at = starts.iter().rposition(|s| *s <= from).unwrap_or(0); let first = starts.get(at).copied().unwrap_or(0);
+        let end = starts.get(at + 1).copied().unwrap_or(ms.len());
+        let rows: Vec<Value> = ms[first..end].iter().map(|m| json!({"key":m.key,"kind":m.kind,"text":m.text,"tags":m.tags,"updated":ago(now, m.updated)})).collect();
+        v["memoryMore"] = json!(ms.len() - end); v["memoryFrom"] = json!(first); v["memoryTotal"] = json!(ms.len()); v["memory"] = Value::Array(rows);
+        if end < ms.len() { v["memoryNext"] = json!(end) }
+        if at > 0 { v["memoryPrev"] = json!(starts[at - 1]) }
+        return (chat_th, Some(v));
+    }
+    if on == "space" {
+        let spec = w.spaces.get(bot).cloned().unwrap_or_default();
+        let has_page = w.pages.get(bot).map_or(false, |p| !p.0.is_empty());
+        drop(w);
+        v["space"] = serde_json::from_str::<Value>(&spec).ok().filter(Value::is_object).unwrap_or(Value::Null);
+        v["spacePage"] = json!(has_page);
+        return (chat_th, Some(v));
+    }
     if tab_of_world(&w, bot, on, now, from, &mut v) {
         // Settings: the memory tree's state (its engine reads the world itself)
         if on == "settings" && v["recall"].is_object() { drop(w); if let Some(rc) = b.recall.get() { let (n, lines, left) = rc.stats(&me.thread).await; v["recall"]["messages"] = json!(n); v["recall"]["lines"] = json!(lines); v["recall"]["left"] = json!(left); if v["recall"]["on"] == true && rc.on(&me.thread) { v["recall"]["progress"] = rc.publish(&me.thread, false).await; } } }
@@ -146,7 +164,9 @@ pub async fn bot_view_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from:
     }
     match on {
         "hooks" => {
-            let mut hs: Vec<_> = w.hooks.values().filter(|h| h.bot == bot && !h.revoked).collect(); hs.sort_by(|a, c| a.id.cmp(&c.id));
+            let mut hs: Vec<super::world::Hook> = w.hooks.values().filter(|h| h.bot == bot && !h.revoked).cloned().collect();
+            drop(w);
+            hs.sort_by(|a, c| a.id.cmp(&c.id));
             v["hooks"] = hs.iter().map(|h| json!({"id":h.id,"name":h.name,"path":format!("/hook/{}", h.id),"count":h.count,"last":ago(now, h.last)})).collect();
         }
         "status" => {
@@ -244,7 +264,7 @@ fn tab_of_world(w: &super::world::World, bot: &str, on: &str, now: u64, from: us
 /// settings. `edit` is false and `mark` names the machine: changes are made there (a request about it is answered "that is done on its own machine").
 pub fn far_page(w: &super::world::World, bot: &str, tab: &str, now: u64, from: usize, uber: bool, mark: &Value) -> Option<Value> {
     let me = w.bot(bot).filter(|b| !b.deleted)?;
-    let on = if FAR_TABS.contains(&tab) { tab } else { default_tab() };
+    let on = if FAR_TABS.contains(&tab) { tab } else { "chat" };
     let mut v = json!({"kind":"bot","id":bot,"name":me.name,"title":me.name,"look":me.look,"color":me.color,"auto":me.auto,"tab":on,"navTab":on,"tabs":tabs_json(&FAR_TABS),"subtabs":[],"edit":false,"uber":uber,"chat":me.thread,"mark":mark});
     tab_of_world(w, bot, on, now, from, &mut v);
     Some(v)
@@ -423,7 +443,7 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
         (r.name.clone(), super::swarm::names(&w, r).into_iter().map(|x| x.1).collect::<Vec<_>>(), (r.ephemeral, r.closed), sw, lines, snap)
     };
     let posts: Vec<Value> = if swarm { vec![] } else {
-        room_posts_from_lines(hub, &lines, 200).into_iter().map(|p| { let from = p["from"].as_str().unwrap_or("").to_string();
+        room_posts_from_lines_async(hub, lines, 200).await.into_iter().map(|p| { let from = p["from"].as_str().unwrap_or("").to_string();
             post_json(&p, &from, now) }).collect()
     };
     // Life.keep: a bots' exchange opened by its id offers Keep (a linked machine's is kept there)
@@ -476,15 +496,15 @@ fn room_post(hub: &Hub, e: &Value) -> Value {
     }
     post
 }
-fn room_posts_from_lines(hub: &Arc<Hub>, lines: &[usize], limit: usize) -> Vec<serde_json::Value> {
-    let idxs: Vec<usize> = lines.iter().rev().take(limit).rev().copied().filter(|l| *l > 0).map(|l| l - 1).collect();
-    let mut out = vec![];
-    for raw in hub.store.get_many(&idxs).unwrap_or_default() {
-        if let Ok(e) = serde_json::from_str::<serde_json::Value>(&raw) {
-            out.push(room_post(hub, &e));
-        }
-    }
-    out
+async fn room_posts_from_lines_async(hub: &Arc<Hub>, lines: Vec<usize>, limit: usize) -> Vec<serde_json::Value> {
+    if lines.is_empty() || limit == 0 { return vec![] }
+    let hub2 = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        super::swarm::read_room_events_cached(&hub2.store, &lines, limit)
+            .into_iter()
+            .map(|e| room_post(&hub2, &e))
+            .collect()
+    }).await.unwrap_or_default()
 }
 /// `room.posts`: the newest `limit` posts of a room, oldest first (`{id, from, text, at}`).
 pub async fn room_posts(hub: &Arc<Hub>, room: &str, limit: usize) -> Option<Vec<serde_json::Value>> {
@@ -499,7 +519,7 @@ pub async fn room_posts(hub: &Arc<Hub>, room: &str, limit: usize) -> Option<Vec<
     w.room(room)?;
     let lines = w.room_lines.get(room).cloned().unwrap_or_default();
     drop(w);
-    Some(room_posts_from_lines(hub, &lines, limit))
+    Some(room_posts_from_lines_async(hub, lines, limit).await)
 }
 
 #[cfg(test)]

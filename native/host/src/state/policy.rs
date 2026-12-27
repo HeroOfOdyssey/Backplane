@@ -44,7 +44,7 @@ pub fn lean_keeps(k: &str) -> bool {
     // the Context panel's readings (present/tokstats.rs): one short string a thread, and the epoch that names the thread totals' key; a provider's day (`.dv.`, Settings › Accounts)
     if ["tok.epoch", "tok.recount"].contains(&k) || ["turn.last.", "turn.speed.", "turn.models.", "turn.live.", "turn.tier."].iter().any(|p| k.starts_with(p)) || (k.starts_with("tok.") && [".t.", ".td.", ".tr.", ".tm.", ".bl.", ".bm.", ".dv."].iter().any(|p| k.starts_with(&format!("tok{p}")) || k.contains(p))) { return true }
     // the Settings pages' values (present/settings.rs): short strings, one per control
-    if ["web.enabled", "settle.idle.minutes", "settle.personal.minutes", "settle.done", "restart.continue", "thread.env", "agent.provider", "agent.model", "models.favorites", "telemetry.share", "telemetry.usage.asked", "telemetry.asked", "telemetry.usage.generation", "telemetry.choice.revision", "telemetry.reset", "telemetry.notice", "onboard.usage", "update.channel", "update.silent.app", "update.silent.providers", "update.silent.peers", "text.provider", "text.model", "kicad.path", "freecad.path", "kicad.ipc", "labs.kicad_code", "eda.backend", "tscircuit.path", "viewer.board3d", "viewer.mech", "plan.routing", "fallback.chain", "fallback.on", "fallback.add.provider", "fallback.add.model", "recall.bots", "browser.start"].contains(&k) || ["push.webhook.", "notify.", "tz.rule.", "eda.project."].iter().any(|p| k.starts_with(p)) { return true }
+    if ["web.enabled", "settle.idle.minutes", "settle.personal.minutes", "settle.done", "restart.continue", "thread.env", "agent.provider", "agent.model", "models.favorites", "telemetry.share", "telemetry.usage.asked", "telemetry.asked", "telemetry.usage.generation", "telemetry.choice.revision", "telemetry.reset", "telemetry.notice", "onboard.usage", "update.channel", "update.silent.app", "update.silent.providers", "update.silent.peers", "text.provider", "text.model", "kicad.path", "freecad.path", "kicad.ipc", "kicad.engine", "labs.kicad_code", "eda.backend", "tscircuit.path", "viewer.board3d", "viewer.mech", "plan.routing", "fallback.chain", "fallback.on", "fallback.add.provider", "fallback.add.model", "recall.bots", "browser.start"].contains(&k) || ["push.webhook.", "notify.", "tz.rule.", "eda.project."].iter().any(|p| k.starts_with(p)) { return true }
     // Settings, Voice (voice/page.rs, drawn by present/settings.rs from this copy): the engine, the model and the microphone, and the dictionary's
     // entries and learned fixes (a short line each, a removed one is gone, `blank_gone`). Without them every choice there looked unchosen (matrix S09).
     if k.starts_with("mouse.") { return true }
@@ -486,7 +486,7 @@ impl Policy {
         most
     }
     /// The 0.14 import is about to write lines no transform sees: hold every batch from now on, as a start does, until `finish_boot` folds the
-    /// log again (`host::refold_end`). False when a fold is already pending (its own `finish_boot` covers the import too).
+    /// log again. False when a fold is already pending (its own `finish_boot` covers the import too).
     pub fn begin_refold(&self) -> bool {
         let mut g = self.lock();
         if g.booting.is_some() { return false }
@@ -821,57 +821,13 @@ mod tests {
     }
 
     #[test]
-    fn perf_policy_line_freshness_cache_bench() {
+    fn a_line_moments_after_another_changes_nothing() {
         let p = booted();
         let text_line = json!({"type":"stream_event","event":{"delta":{"text":"chunk"}}});
-        let ping_line = json!({"type":"system","subtype":"ping"});
         let ev = p.line("t1", 1000, &text_line);
         p.before_commit(3, ev);
         // Prime freshness cache for [1000..1005).
         assert!(p.line_why("t1", 1001, "agent tool or stream output").is_empty());
-
-        let iters = 20_000u32;
-        // Before: uncached state.read + watchdog::line per streamed line (simulated 80% output, 20% pings).
-        let t_uncached = std::time::Instant::now();
-        for i in 0..iters {
-            let line = if i % 5 == 0 { &ping_line } else { &text_line };
-            let g = p.shared();
-            let res = watchdog::line(&g.core.st, 1002, "t1", line);
-            std::hint::black_box(res);
-        }
-        let uncached_ms = t_uncached.elapsed().as_secs_f64() * 1e3;
-
-        // After: Policy::line (pure line_why short-circuit + lock-free booted + freshness cache).
-        let t_cached = std::time::Instant::now();
-        for i in 0..iters {
-            let line = if i % 5 == 0 { &ping_line } else { &text_line };
-            let res = p.line("t1", 1002, line);
-            std::hint::black_box(res);
-        }
-        let cached_ms = t_cached.elapsed().as_secs_f64() * 1e3;
-
-        // Batch-accumulated: 1 call per 20-line batch via Policy::line_why.
-        let t_batch = std::time::Instant::now();
-        for b in 0..(iters / 20) {
-            let mut batch_why: Option<&'static str> = None;
-            for j in 0..20u32 {
-                let line = if (b * 20 + j) % 5 == 0 { &ping_line } else { &text_line };
-                if let Some(why) = watchdog::line_why(line) {
-                    if batch_why.is_none() || (batch_why == Some("agent thinking") && why != "agent thinking") {
-                        batch_why = Some(why);
-                    }
-                }
-            }
-            if let Some(why) = batch_why {
-                std::hint::black_box(p.line_why("t1", 1002, why));
-            }
-        }
-        let batch_ms = t_batch.elapsed().as_secs_f64() * 1e3;
-        eprintln!(
-            "PERF_POLICY_LINE ({iters} streamed lines): uncached_state_read={uncached_ms:.3}ms -> cached_line={cached_ms:.3}ms ({:.1}x) | batch_line_why={batch_ms:.3}ms ({:.1}x)",
-            uncached_ms / cached_ms.max(0.001),
-            uncached_ms / batch_ms.max(0.001),
-        );
     }
 }
 

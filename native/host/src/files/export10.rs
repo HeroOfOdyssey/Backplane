@@ -68,6 +68,9 @@ async fn project_export(home: &str, pro: &str, cli: &str, anyway: bool, expected
 }
 /// KExport.export: `anyway` accepts the reported changes (a person's when `expected` is the report they saw, an agent's outright)
 pub async fn export(rt: &ipc::Env, home: &str, pro: &str, anyway: bool, expected: &str, agent: bool) -> J {
+    if let Some(why) = super::kicad::blood::lacks(&rt.cli, "KiCad 10 export").filter(|_| !rt.caps.iter().any(|c| c == "export-v10")) {
+        return J::obj(&[("kicad", J::str(&rt.status)), ("export10", J::str("unavailable")), ("text", J::str(&why))])
+    }
     if rt.status != "ok" || !rt.caps.iter().any(|c| c == "export-v10") {
         return J::obj(&[("kicad", J::str(&rt.status)), ("export10", J::str("unavailable")), ("text", J::str("KiCad 10 export needs a healthy Backplane KiCad runtime with export-v10 capability."))])
     }
@@ -121,8 +124,7 @@ mod tests {
     /// a stand-in kicad-cli for `project downgrade`: the report it writes comes from $REPORT
     fn rt(dir: &str, report: &str) -> ipc::Env {
         let p = format!("{dir}/kicad-cli");
-        std::fs::write(&p, format!("#!/bin/sh\nrep=; out=; prev=; for a in \"$@\"; do [ \"$prev\" = --report-json ] && rep=$a; [ \"$prev\" = -o ] && out=$a; prev=$a; done\nprintf '%s' '{report}' > \"$rep\"\ncase \" $* \" in *' --dry-run '*) ;; *) mkdir -p \"$out\"; echo \"$*\" > \"$out/args\";; esac\n")).unwrap();
-        use crate::plat::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&p, format!("#!/bin/sh\nrep=; out=; prev=; for a in \"$@\"; do [ \"$prev\" = --report-json ] && rep=$a; [ \"$prev\" = -o ] && out=$a; prev=$a; done\nprintf '%s' '{report}' > \"$rep\"\ncase \" $* \" in *' --dry-run '*) ;; *) mkdir -p \"$out\"; echo \"$*\" > \"$out/args\";; esac\n"));
         ipc::Env { cli: p, status: "ok".into(), caps: vec!["export-v10".into()], ..Default::default() }
     }
     const LOSSY: &str = r#"{"entries":[{"category":"lower","feature":"Text","detail":"Converted","count":2}]}"#;

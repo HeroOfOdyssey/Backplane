@@ -243,6 +243,31 @@ pub struct State {
     /// (projects, threads, swarm rooms, asks, or `uber.bot`) may have changed.
     #[serde(skip)]
     pub jump_rev: u64,
+    /// Fine-grained monotonic counter bumped only when inputs to `sidebar::plan`'s thread shelves,
+    /// project ordering, `latest`, or display-parent tree change (immune to swarm-member turns,
+    /// assistant messages, `RoomPosted`, `autosettle.*`, `liveness.*`, `summary.*`, `bg.*`, `watch.*`, etc.).
+    #[serde(skip)]
+    pub plan_rev: u64,
+    /// Fine-grained monotonic counter bumped only when `thread.parent.*` or thread existence/project/archive
+    /// state changes (so `sidebar::plan` skips rebuilding the 2,400+ entry display-parent tree on cold plan rebuilds).
+    #[serde(skip)]
+    pub tree_rev: u64,
+    /// Monotonic counter bumped on sidebar-affecting events EXCEPT live-swarm-only churn
+    /// (`RoomPosted`, live `RoomSet` metadata updates, and live-swarm-member turns/messages/asks/work).
+    #[serde(skip)]
+    pub non_swarm_sidebar_rev: u64,
+    /// Per-project sidebar revision bumped on single-project non-swarm thread/setting mutations
+    /// so `present::sections` can keep unchanged projects cached across single-project updates.
+    #[serde(skip)]
+    pub proj_sidebar_rev: FastMap<std::sync::Arc<str>, u64>,
+    /// Global sidebar revision bumped on any cross-project mutation (project add/remove/rename,
+    /// groups, folders, fold/pin/visit/wait/swept/attention, rooms, bots, runs, or unknown targets).
+    #[serde(skip)]
+    pub proj_sidebar_global_rev: u64,
+    /// Monotonic counter bumped on events that can affect non-swarm fields of `present.unified.projects`
+    /// (immune to live-swarm churn, assistant messages, and `sections`-only settings).
+    #[serde(skip)]
+    pub projects_non_swarm_rev: u64,
     /// Unique monotonic identity for this `State` instance (for process-global caches).
     #[serde(skip)]
     pub state_id: StateId,
@@ -902,6 +927,11 @@ impl State {
         self.join_rev = self.join_rev.wrapping_add(1);
         self.sidebar_rev = self.sidebar_rev.wrapping_add(1);
         self.jump_rev = self.jump_rev.wrapping_add(1);
+        self.plan_rev = self.plan_rev.wrapping_add(1);
+        self.tree_rev = self.tree_rev.wrapping_add(1);
+        self.non_swarm_sidebar_rev = self.non_swarm_sidebar_rev.wrapping_add(1);
+        self.proj_sidebar_global_rev = self.proj_sidebar_global_rev.wrapping_add(1);
+        self.projects_non_swarm_rev = self.projects_non_swarm_rev.wrapping_add(1);
         self.ref_rev = self.ref_rev.wrapping_add(1);
         self.usage_global_rev = self.usage_global_rev.wrapping_add(1);
         self.proj_usage_rev = self.proj_usage_rev.wrapping_add(1);
@@ -1015,6 +1045,49 @@ impl State {
     #[inline]
     pub fn usage_proj_rev(&self, pid: &str) -> u64 {
         self.usage_proj_revs.get(pid).copied().unwrap_or(0)
+    }
+    #[inline]
+    pub fn proj_sidebar_rev(&self, pid: &str) -> u64 {
+        self.proj_sidebar_rev.get(pid).copied().unwrap_or(0)
+    }
+    #[inline]
+    fn bump_proj_sidebar_key(&mut self, pid: &str) {
+        if let Some(v) = self.proj_sidebar_rev.get_mut(pid) {
+            *v = v.wrapping_add(1);
+        } else {
+            self.proj_sidebar_rev.insert(std::sync::Arc::from(pid), 1);
+        }
+    }
+    #[inline]
+    fn bump_proj_sidebar(&mut self, pid: &str) {
+        if pid.is_empty() {
+            self.proj_sidebar_global_rev = self.proj_sidebar_global_rev.wrapping_add(1);
+            return;
+        }
+        self.bump_proj_sidebar_key(pid);
+    }
+    #[inline]
+    fn bump_proj_sidebar_global(&mut self) {
+        self.proj_sidebar_global_rev = self.proj_sidebar_global_rev.wrapping_add(1);
+    }
+    #[inline]
+    fn bump_proj_sidebar_for_thread(&mut self, tid: &str) {
+        if let Some(t) = self.threads.get(tid) {
+            if !t.project.is_empty() {
+                let pid = t.project.clone();
+                self.bump_proj_sidebar_key(&pid);
+            } else if (t.pebble_bits & PB_RUN) != 0 || is_mail_run_id(tid) {
+                // Hidden run (mail/routine run) with no project: never shown in project sidebars.
+            } else {
+                // Non-project thread (bot conversation / scratch): bump the `""` key instead of
+                // `proj_sidebar_global_rev` so all real projects' caches stay warm.
+                self.bump_proj_sidebar_key("");
+            }
+        } else if is_mail_run_id(tid) {
+            // Known hidden run id not in `threads`: never shown in project sidebars.
+        } else {
+            self.bump_proj_sidebar_global();
+        }
     }
     fn bump_usage_proj(&mut self, pid: &str) {
         if pid.is_empty() { return; }
@@ -1256,9 +1329,13 @@ impl State {
         let pb_bool_change: Option<(&str, bool)> = if let Some(tid) = k.strip_prefix("provider.resume.") {
             Some((tid, self.pebble.has_provider_resume(tid) != !v.is_empty()))
         } else if let Some(tid) = k.strip_prefix("carry.wait.") {
-            Some((tid, self.pebble.has_carry_wait(tid) != (v == "1")))
+            let affects = self.pebble.has_carry_wait(tid) != (v == "1")
+                && self.threads.get(tid).is_some_and(|t| !t.deleted && t.turn == Turn::Interrupted);
+            Some((tid, affects))
         } else if let Some(tid) = k.strip_prefix("sidebar.cut.") {
-            Some((tid, self.pebble.has_sidebar_cut(tid) != !v.is_empty()))
+            let affects = self.pebble.has_sidebar_cut(tid) != !v.is_empty()
+                && self.threads.get(tid).is_some_and(|t| !t.deleted && t.turn == Turn::Interrupted);
+            Some((tid, affects))
         } else if let Some(tid) = k.strip_prefix("auth.wait.") {
             Some((tid, self.pebble.has_auth_wait(tid) != !v.is_empty()))
         } else if let Some(tid) = k.strip_prefix("sidebar.pagehost.") {
@@ -1282,22 +1359,24 @@ impl State {
             let member_running = self.threads.get(tid).is_some_and(|t| t.turn == Turn::Running);
             Some((room, live, mon, jsig, member_owns, member_running))
         });
-        match self.pebble.on_setting(k, v) {
-            pebble::BitSync::None => {}
+        let secret_sync_threads: Option<(Option<String>, Option<String>)> = match self.pebble.on_setting(k, v) {
+            pebble::BitSync::None => None,
             pebble::BitSync::One(tid, bit, on) => {
                 self.set_thread_bit(tid, bit, on);
+                None
             }
             pebble::BitSync::Secret { old, new } => {
-                if let Some(old_th) = old {
-                    let on = self.pebble.has_secret_ask(&old_th);
-                    self.set_thread_bit(&old_th, PB_SECRET_ASK, on);
+                if let Some(ref old_th) = old {
+                    let on = self.pebble.has_secret_ask(old_th);
+                    self.set_thread_bit(old_th, PB_SECRET_ASK, on);
                 }
-                if let Some(new_th) = new {
-                    let on = self.pebble.has_secret_ask(&new_th);
-                    self.set_thread_bit(&new_th, PB_SECRET_ASK, on);
+                if let Some(ref new_th) = new {
+                    let on = self.pebble.has_secret_ask(new_th);
+                    self.set_thread_bit(new_th, PB_SECRET_ASK, on);
                 }
+                Some((old, new))
             }
-        }
+        };
         let mail_private_th = k.strip_prefix("mail.private.owner.");
         let mut mail_private_already_hidden = false;
         let autosettle_tid = k.strip_prefix("autosettle.output.").or_else(|| k.strip_prefix("autosettle.read."));
@@ -1363,8 +1442,97 @@ impl State {
         } else {
             (setting_affects_sidebar(k), false)
         };
+        if thread_parent_tid.is_some() {
+            self.tree_rev = self.tree_rev.wrapping_add(1);
+            self.plan_rev = self.plan_rev.wrapping_add(1);
+        } else if mail_private_th.is_some() && !mail_private_already_hidden {
+            self.plan_rev = self.plan_rev.wrapping_add(1);
+        }
+        if let Some(tid) = k.strip_prefix("todos.").filter(|r| !r.starts_with("base.") && !r.starts_with("visible.")) {
+            if !self.swarm_of.contains_key(tid) {
+                self.bump_proj_sidebar_for_thread(tid);
+            }
+        }
         if bump_sidebar {
             self.sidebar_rev = self.sidebar_rev.wrapping_add(1);
+            let swarm_only_setting = k.starts_with("room.")
+                || k.starts_with("sidebar.swarm.")
+                || (work_tid.is_some() && pre_work_swarm.is_some())
+                || summary_tid.is_some_and(|tid| self.swarm_of.contains_key(tid))
+                || liveness_tid.is_some_and(|tid| self.swarm_of.contains_key(tid))
+                || pb_bool_change.is_some_and(|(tid, _)| self.swarm_of.contains_key(tid));
+            if !swarm_only_setting {
+                self.non_swarm_sidebar_rev = self.non_swarm_sidebar_rev.wrapping_add(1);
+                if let Some(tid) = liveness_tid
+                    .or_else(|| pb_bool_change.map(|(t, _)| t))
+                    .or(work_tid)
+                    .or(summary_tid)
+                    .or(autosettle_tid)
+                    .or_else(|| k.strip_prefix("todos."))
+                    .or_else(|| k.strip_prefix("order.state."))
+                {
+                    self.bump_proj_sidebar_for_thread(tid);
+                } else if let Some((old_th, new_th)) = secret_sync_threads {
+                    let mut bumped = false;
+                    if let Some(ref th) = old_th {
+                        self.bump_proj_sidebar_for_thread(th);
+                        bumped = true;
+                    }
+                    if let Some(ref th) = new_th {
+                        self.bump_proj_sidebar_for_thread(th);
+                        bumped = true;
+                    }
+                    if !bumped {
+                        self.bump_proj_sidebar_global();
+                    }
+                } else if let Some(child) = thread_parent_tid {
+                    self.bump_proj_sidebar_for_thread(child);
+                    if let Some(ref old_p) = old_thread_parent {
+                        if !old_p.is_empty() && old_p != v {
+                            self.bump_proj_sidebar_for_thread(old_p);
+                        }
+                    }
+                    if !v.is_empty() {
+                        self.bump_proj_sidebar_for_thread(v);
+                    }
+                } else if let Some(pid) = k.strip_prefix("project.pick.")
+                    .or_else(|| k.strip_prefix("project.icon."))
+                    .or_else(|| k.strip_prefix("project.color."))
+                    .or_else(|| k.strip_prefix("sidebar.visit."))
+                {
+                    if self.projects.contains_key(pid) {
+                        self.bump_proj_sidebar(pid);
+                    } else {
+                        self.bump_proj_sidebar_global();
+                    }
+                } else {
+                    self.bump_proj_sidebar_global();
+                }
+            }
+            let projects_ignored_setting = swarm_only_setting
+                || k.starts_with("sidebar.visit.")
+                || k.starts_with("sidebar.pin.")
+                || k.starts_with("sidebar.fold.")
+                || k.starts_with("sidebar.group.")
+                || k.starts_with("sidebar.folder.")
+                || k.starts_with("sidebar.wait.")
+                || k.starts_with("sidebar.archived.")
+                || k.starts_with("sidebar.hide.")
+                || k.starts_with("sidebar.pagehost.")
+                || k == "sidebar.swept"
+                || k == "sidebar.attention"
+                || k == "sidebar.view"
+                || k == "sidebar.tabs"
+                || k.starts_with("sidebar.pane.")
+                || k.starts_with("summary.")
+                || k.starts_with("todos.")
+                || k.starts_with("autosettle.")
+                || k.starts_with("home.")
+                || k.starts_with("bot.")
+                || k.starts_with("mail.");
+            if !projects_ignored_setting {
+                self.projects_non_swarm_rev = self.projects_non_swarm_rev.wrapping_add(1);
+            }
             let jump_tid = liveness_tid.or_else(|| pb_bool_change.map(|(tid, _)| tid));
             let hidden_for_jump = jump_tid.is_some_and(|tid| {
                 !self.swarm_of.contains_key(tid)
@@ -1524,6 +1692,30 @@ impl State {
         })
     }
 
+    /// Whether `tid` can appear in `sections::jump` as a `JumpKind::Thread` or `JumpKind::Chat` row.
+    /// Returns `false` for hidden runs, bot threads, deleted threads, `SCRATCH`/empty/removed-project
+    /// threads, archived non-asking threads, and swarm-member `CHATS` threads.
+    #[inline]
+    fn thread_in_jump(&self, tid: &str) -> bool {
+        if tid.is_empty() || self.run_hidden(tid) || is_mail_run_id(tid) || self.pebble.is_bot_thread(tid) {
+            return false;
+        }
+        let Some(t) = self.threads.get(tid) else { return false };
+        if t.deleted {
+            return false;
+        }
+        if t.project == "chats" {
+            return !t.archived && (t.pebble_bits & PB_SWARM_MEMBER) == 0;
+        }
+        if t.project.is_empty()
+            || t.project == "_scratch"
+            || self.projects.get(&t.project).map_or(true, |p| p.removed)
+        {
+            return false;
+        }
+        !t.archived || (t.pebble_bits & PB_WANTS_PERSON) != 0
+    }
+
     /// One event line. Returns false when decoder would refuse it (it then counts nowhere).
     pub fn apply_line(&mut self, line: &str) -> bool {
         match serde_json::from_str::<Value>(line) { Ok(v) => self.apply(&v), Err(_) => false }
@@ -1532,13 +1724,72 @@ impl State {
     pub fn apply(&mut self, e: &Value) -> bool {
         let Some(kind) = s(e, "$") else { return false };
         if !KNOWN.contains(&kind) { return false }
-        // Pre-fold checks for jump_rev soundness on deletions / queue clears.
+        // Pre-fold checks for jump_rev soundness on deletions / queue clears / swarm transitions.
         let was_swarm_room = kind == "RoomDeleted"
             && s(e, "id").is_some_and(|rid| self.rooms_nav.get(rid).is_some_and(|r| r.kind == "swarm"));
         let was_limit_held = matches!(kind, "QueueTaken" | "QueueRemoved" | "QueueTakenOne")
             && s(e, "thread").is_some_and(|tid| {
                 self.threads.get(tid).is_some_and(|t| (t.pebble_bits & PB_LIMIT_HELD) != 0)
             });
+        let pre_room_last = if kind == "RoomPosted" {
+            s(e, "room").and_then(|rid| self.rooms_nav.get(rid).filter(|r| r.kind == "swarm").map(|r| r.last))
+        } else {
+            None
+        };
+        let pre_pending_nz = if kind == "PendingChanged" {
+            s(e, "thread").map(|tid| self.threads.get(tid).is_some_and(|t| t.pending > 0))
+        } else {
+            None
+        };
+        let pre_swarm_member = if matches!(kind, "TurnChanged" | "PendingChanged") {
+            s(e, "thread").and_then(|tid| {
+                let room = self.swarm_of.get(tid)?.clone();
+                let live = self.rooms_nav.get(&room).is_some_and(|r| r.swarm_live());
+                let jsig = if live { self.swarm_jump_state(&room) } else { None };
+                let (pre_failed, pre_asking) = self.threads.get(tid).map_or((false, false), |t| {
+                    (t.turn == Turn::Failed, (t.pebble_bits & PB_WANTS_PERSON) != 0)
+                });
+                let pre_in_jump = self.thread_in_jump(tid);
+                Some((room, live, jsig, pre_failed, pre_asking, pre_in_jump))
+            })
+        } else {
+            None
+        };
+        let pre_non_swarm_in_jump = if kind == "TurnChanged" && pre_swarm_member.is_none() {
+            s(e, "thread").map(|tid| self.thread_in_jump(tid))
+        } else {
+            None
+        };
+        let pre_turn_activity = if kind == "TurnChanged" {
+            s(e, "thread").and_then(|tid| self.threads.get(tid).map(|t| t.activity))
+        } else {
+            None
+        };
+        let pre_room_swarm_threads = if matches!(kind, "RoomSet" | "RoomDeleted") {
+            s(e, "id").and_then(|rid| self.rooms_nav.get(rid).filter(|r| r.swarm()).map(|r| r.threads.clone()))
+        } else {
+            None
+        };
+        let pre_room_swarm_live = if kind == "RoomSet" {
+            s(e, "id").and_then(|rid| self.rooms_nav.get(rid).map(|r| (r.swarm(), r.swarm_live())))
+        } else {
+            None
+        };
+        let pre_ask_thread = if kind == "AskClosed" {
+            s(e, "id").and_then(|aid| self.asks.get(aid).map(|(tid, _)| tid.clone()))
+        } else {
+            None
+        };
+        let pre_thread_project = if kind == "ThreadProjectSet" {
+            s(e, "id").or_else(|| s(e, "thread")).and_then(|tid| self.threads.get(tid).map(|t| t.project.clone()))
+        } else {
+            None
+        };
+        let pre_task_threads = if kind == "TaskStateSet" {
+            s(e, "task").and_then(|tk| self.tasks.get(tk).map(|(p, c, _, _)| (p.clone(), c.clone())))
+        } else {
+            None
+        };
         // Change.decode is lenient: a missing or mistyped field takes its default and the event still counts; only an unknown `$` is dropped
         match self.fold(kind, e) {
             Some(sidebar_skip) => {
@@ -1550,8 +1801,149 @@ impl State {
                 if matches!(kind, "RoomSet" | "RoomDeleted") {
                     self.rooms_rev = self.rooms_rev.wrapping_add(1);
                 }
+                if matches!(kind, "ThreadCreated" | "ThreadDeleted" | "ThreadArchived" | "ThreadProjectSet" | "ThreadParentSet") {
+                    self.tree_rev = self.tree_rev.wrapping_add(1);
+                }
                 if !sidebar_skip && event_affects_sidebar(kind) {
                     self.sidebar_rev = self.sidebar_rev.wrapping_add(1);
+                    let swarm_only_event = match kind {
+                        "RoomPosted" => true,
+                        "RoomSet" => {
+                            let rid = e.get("id").and_then(Value::as_str).unwrap_or("");
+                            self.rooms_nav.get(rid).is_some_and(|r| {
+                                r.swarm()
+                                    && r.swarm_live()
+                                    && pre_room_swarm_live == Some((true, true))
+                                    && pre_room_swarm_threads.as_deref() == Some(r.threads.as_slice())
+                            })
+                        }
+                        "TurnChanged" | "MessagePosted" | "PendingChanged"
+                        | "AskOpened" | "AskClosed"
+                        | "TurnQueued" | "QueueTaken" | "QueueRemoved" | "QueueTakenOne" => {
+                            let tid = e.get("thread").and_then(Value::as_str)
+                                .filter(|t| !t.is_empty())
+                                .or_else(|| e.get("id").and_then(Value::as_str))
+                                .unwrap_or("");
+                            !tid.is_empty()
+                                && self.swarm_of.contains_key(tid)
+                                && self.threads.get(tid).is_some_and(|t| (t.pebble_bits & PB_LIVE_SWARM_MEMBER) != 0)
+                        }
+                        _ => false,
+                    };
+                    if !swarm_only_event {
+                        self.non_swarm_sidebar_rev = self.non_swarm_sidebar_rev.wrapping_add(1);
+                        match kind {
+                            "ThreadCreated" | "ThreadRenamed" | "ThreadArchived" | "ThreadDeleted"
+                            | "ThreadSettled" | "ThreadUnsettled" | "ThreadPinned"
+                            | "ThreadSnoozed" | "ThreadUnsnoozed" | "ThreadOrdered" | "ThreadParentSet"
+                            | "TurnChanged" | "MessagePosted" | "PendingChanged" | "AskOpened"
+                            | "TurnQueued" | "QueueTaken" | "QueueRemoved" | "QueueTakenOne"
+                            | "ProviderSet" | "ModesSet" => {
+                                let tid = e.get("thread").and_then(Value::as_str)
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| e.get("id").and_then(Value::as_str))
+                                    .unwrap_or("");
+                                self.bump_proj_sidebar_for_thread(tid);
+                            }
+                            "AskClosed" => {
+                                if let Some(ref tid) = pre_ask_thread {
+                                    self.bump_proj_sidebar_for_thread(tid);
+                                } else if let Some(tid) = e.get("thread").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                                    self.bump_proj_sidebar_for_thread(tid);
+                                } else {
+                                    self.bump_proj_sidebar_global();
+                                }
+                            }
+                            "ThreadProjectSet" => {
+                                let tid = e.get("id").and_then(Value::as_str)
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| e.get("thread").and_then(Value::as_str))
+                                    .unwrap_or("");
+                                if let Some(ref old_p) = pre_thread_project {
+                                    if !old_p.is_empty() {
+                                        self.bump_proj_sidebar(old_p);
+                                    } else {
+                                        self.bump_proj_sidebar_key("");
+                                    }
+                                } else {
+                                    self.bump_proj_sidebar_global();
+                                }
+                                self.bump_proj_sidebar_for_thread(tid);
+                            }
+                            "TaskDelegated" => {
+                                let parent = e.get("parent").and_then(Value::as_str).unwrap_or("");
+                                let child = e.get("child").and_then(Value::as_str).unwrap_or("");
+                                if parent.is_empty() && child.is_empty() {
+                                    self.bump_proj_sidebar_global();
+                                } else {
+                                    if !parent.is_empty() { self.bump_proj_sidebar_for_thread(parent); }
+                                    if !child.is_empty() { self.bump_proj_sidebar_for_thread(child); }
+                                }
+                            }
+                            "TaskStateSet" => {
+                                if let Some((ref parent, ref child)) = pre_task_threads {
+                                    if parent.is_empty() && child.is_empty() {
+                                        self.bump_proj_sidebar_global();
+                                    } else {
+                                        if !parent.is_empty() { self.bump_proj_sidebar_for_thread(parent); }
+                                        if !child.is_empty() { self.bump_proj_sidebar_for_thread(child); }
+                                    }
+                                } else {
+                                    self.bump_proj_sidebar_global();
+                                }
+                            }
+                            _ => {
+                                self.bump_proj_sidebar_global();
+                            }
+                        }
+                        let is_non_user_msg = kind == "MessagePosted"
+                            && e.get("role").and_then(Value::as_str) != Some("user");
+                        if !is_non_user_msg {
+                            self.projects_non_swarm_rev = self.projects_non_swarm_rev.wrapping_add(1);
+                        }
+                    }
+                    let touches_plan = match kind {
+                        "RoomPosted"
+                        | "AskOpened" | "AskClosed" | "PendingChanged"
+                        | "TurnQueued" | "QueueTaken" | "QueueRemoved" | "QueueTakenOne"
+                        | "ProviderSet" | "UberSet" | "ThreadRenamed" => false,
+                        "RoomSet" => {
+                            let rid = e.get("id").and_then(Value::as_str).unwrap_or("");
+                            let post = self.rooms_nav.get(rid).filter(|r| r.swarm()).map(|r| r.threads.as_slice());
+                            let pre = pre_room_swarm_threads.as_deref();
+                            pre != post
+                        }
+                        "RoomDeleted" => pre_room_swarm_threads.as_ref().is_some_and(|v| !v.is_empty()),
+                        "MessagePosted" => {
+                            if e.get("role").and_then(Value::as_str) != Some("user") {
+                                false
+                            } else {
+                                let tid = e.get("thread").and_then(Value::as_str)
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| e.get("id").and_then(Value::as_str))
+                                    .unwrap_or("");
+                                !tid.is_empty()
+                                    && !self.swarm_of.contains_key(tid)
+                                    && !self.run_hidden(tid)
+                                    && !is_mail_run_id(tid)
+                                    && self.threads.get(tid).map_or(true, |t| !t.project.is_empty() && t.project != "scratch" && t.project != "chats")
+                            }
+                        }
+                        "TurnChanged" => {
+                            let tid = e.get("thread").and_then(Value::as_str).unwrap_or("");
+                            let act_changed = self.threads.get(tid).map(|t| t.activity) != pre_turn_activity;
+                            act_changed
+                                && !tid.is_empty()
+                                && !self.swarm_of.contains_key(tid)
+                                && !self.run_hidden(tid)
+                                && !is_mail_run_id(tid)
+                                && self.threads.get(tid).map_or(true, |t| !t.project.is_empty() && t.project != "scratch" && t.project != "chats")
+                        }
+                        _ => true,
+                    };
+                    if touches_plan {
+                        self.plan_rev = self.plan_rev.wrapping_add(1);
+                    }
                     let touches_jump = match kind {
                         "BotSet" | "BotDeleted"
                         | "ProviderSet"
@@ -1567,7 +1959,8 @@ impl State {
                         }
                         "RoomPosted" => {
                             let rid = e.get("room").and_then(Value::as_str).unwrap_or("");
-                            self.rooms_nav.get(rid).is_some_and(|r| r.kind == "swarm")
+                            let post_last = self.rooms_nav.get(rid).filter(|r| r.kind == "swarm").map(|r| r.last);
+                            post_last.is_some() && post_last != pre_room_last
                         }
                         "RoomDeleted" => was_swarm_room,
                         "MessagePosted" => {
@@ -1585,8 +1978,45 @@ impl State {
                                     || !(self.run_hidden(tid) || is_mail_run_id(tid) || self.pebble.is_bot_thread(tid))
                             }
                         }
-                        "TurnChanged" | "PendingChanged"
-                        | "AskOpened"
+                        "PendingChanged" => {
+                            let tid = e.get("thread").and_then(Value::as_str).unwrap_or("");
+                            let post_nz = self.threads.get(tid).is_some_and(|t| t.pending > 0);
+                            if pre_pending_nz == Some(post_nz) {
+                                false
+                            } else if let Some((ref room, live, pre_jsig, _, _, pre_in_jump)) = pre_swarm_member {
+                                if pre_in_jump || self.thread_in_jump(tid) {
+                                    true
+                                } else if !live {
+                                    false
+                                } else {
+                                    !Self::swarm_jump_unchanged(pre_jsig, self.swarm_jump_state(room), false)
+                                }
+                            } else {
+                                tid.is_empty() || self.thread_in_jump(tid)
+                            }
+                        }
+                        "TurnChanged" => {
+                            let tid = e.get("thread").and_then(Value::as_str).unwrap_or("");
+                            if let Some((ref room, live, pre_jsig, pre_failed, pre_asking, pre_in_jump)) = pre_swarm_member {
+                                if pre_in_jump || self.thread_in_jump(tid) {
+                                    true
+                                } else if !live {
+                                    false
+                                } else {
+                                    let (post_failed, post_asking) = self.threads.get(tid).map_or((false, false), |t| {
+                                        (t.turn == Turn::Failed, (t.pebble_bits & PB_WANTS_PERSON) != 0)
+                                    });
+                                    let safe_member = !pre_failed && !post_failed && !pre_asking && !post_asking;
+                                    !Self::swarm_jump_unchanged(pre_jsig, self.swarm_jump_state(room), safe_member)
+                                }
+                            } else if pre_non_swarm_in_jump == Some(false) && !self.thread_in_jump(tid) {
+                                false
+                            } else {
+                                tid.is_empty()
+                                    || !(self.run_hidden(tid) || is_mail_run_id(tid) || self.pebble.is_bot_thread(tid))
+                            }
+                        }
+                        "AskOpened"
                         | "ThreadRenamed" | "ThreadSettled" | "ThreadUnsettled" | "ThreadWoke"
                         | "ThreadPinned" | "ThreadArchived" | "ThreadDeleted" => {
                             let tid = e.get("thread").and_then(Value::as_str)
@@ -2369,6 +2799,30 @@ mod tests {
         let (sr, jr) = (s.sidebar_rev, s.jump_rev);
         s.apply(&serde_json::json!({"$":"TaskStateSet","task":"task1","state":"running","summary":"","at":37}));
         assert_eq!((s.sidebar_rev, s.jump_rev), (sr, jr), "TaskStateSet Queued->Running must not bump sidebar/jump rev");
+
+        // 6. sidebar.cut.<tid> and carry.wait.<tid>: hidden runs (mailcoord-*, run*) and non-interrupted threads
+        //    skip sidebar_rev/jump_rev while keeping PB_* bits synced; interrupted threads MUST bump both.
+        let status_before = visible::status(&s, "t1");
+        let (sr, jr) = (s.sidebar_rev, s.jump_rev);
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"sidebar.cut.mailcoord-b1-1","value":"1","at":38}));
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"carry.wait.mailcoord-b1-1","value":"1","at":39}));
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"sidebar.cut.t1","value":"1","at":40}));
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"carry.wait.t1","value":"1","at":41}));
+        assert_eq!((s.sidebar_rev, s.jump_rev), (sr, jr), "sidebar.cut/carry.wait on hidden or non-interrupted threads must not bump sidebar/jump rev");
+        assert_eq!(visible::status(&s, "t1"), status_before, "non-interrupted thread status unchanged");
+        // Now interrupt t1 -> clearing carry.wait / sidebar.cut on an interrupted thread MUST bump sidebar_rev & jump_rev.
+        s.apply(&serde_json::json!({"$":"TurnChanged","thread":"t1","state":"interrupted","at":42}));
+        assert_eq!(visible::status(&s, "t1"), "running", "PB_CARRY_WAIT bit was still synced while t1 was idle");
+        let (sr_int, jr_int) = (s.sidebar_rev, s.jump_rev);
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"carry.wait.t1","value":"","at":43}));
+        assert_ne!(s.sidebar_rev, sr_int, "clearing carry.wait on interrupted thread must bump sidebar_rev");
+        assert_ne!(s.jump_rev, jr_int, "clearing carry.wait on interrupted thread must bump jump_rev");
+        assert_eq!(visible::status(&s, "t1"), "cut");
+        let (sr_cut, jr_cut) = (s.sidebar_rev, s.jump_rev);
+        s.apply(&serde_json::json!({"$":"SettingSet","key":"sidebar.cut.t1","value":"","at":44}));
+        assert_ne!(s.sidebar_rev, sr_cut, "clearing sidebar.cut on interrupted thread must bump sidebar_rev");
+        assert_ne!(s.jump_rev, jr_cut, "clearing sidebar.cut on interrupted thread must bump jump_rev");
+        assert_eq!(visible::status(&s, "t1"), "interrupted");
         s.apply(&serde_json::json!({"$":"TaskStateSet","task":"task1","state":"done","summary":"ok","at":38}));
         assert_ne!(s.sidebar_rev, sr, "TaskStateSet Running->Done must bump sidebar_rev");
         assert_ne!(s.jump_rev, jr, "TaskStateSet Running->Done must bump jump_rev");
@@ -2494,5 +2948,84 @@ mod tests {
         s.apply(&json!({"$":"MessagePosted","thread":"t2","msg":"md1","role":"assistant","text":"late","at":20}));
         s.apply(&json!({"$":"TurnChanged","thread":"t2","state":"completed","at":21}));
         assert_eq!(s.sidebar_rev, sr, "events on deleted thread must not bump sidebar_rev");
+    }
+
+    #[test]
+    fn non_project_thread_events_keep_proj_sidebar_global_rev_warm() {
+        use serde_json::json;
+        let mut s = State::new();
+        s.apply(&json!({"$":"ProjectCreated","id":"p1","title":"P1","root":"/r1","at":1}));
+        s.apply(&json!({"$":"ProjectCreated","id":"p2","title":"P2","root":"/r2","at":2}));
+        s.apply(&json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"Work 1","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":3}));
+        s.apply(&json!({"$":"ThreadCreated","id":"t2","project":"p2","title":"Work 2","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":4}));
+        // Non-project threads: bot thread, scratch thread, mail-run thread, PB_RUN thread
+        s.apply(&json!({"$":"ThreadCreated","id":"tb","project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":5}));
+        s.apply(&json!({"$":"BotSet","id":"b1","name":"Bub","thread":"tb","look":0,"persona":"","at":5}));
+        s.apply(&json!({"$":"ThreadCreated","id":"ts","project":"","title":"Scratch note","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":6}));
+        s.apply(&json!({"$":"ThreadCreated","id":"mailcoord-b1-1","project":"","title":"Mail run","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":7}));
+        s.apply(&json!({"$":"ThreadCreated","id":"run_1","project":"","title":"Routine run","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":8}));
+        assert!(s.apply(&json!({"$":"RunSet","thread":"run_1","bot":"b1","conv":"routine:r1","mail":"","at":8})));
+
+        let g0 = s.proj_sidebar_global_rev;
+        let p1_0 = s.proj_sidebar_rev("p1");
+        let p2_0 = s.proj_sidebar_rev("p2");
+        let empty_0 = s.proj_sidebar_rev("");
+
+        // 1. Events on bot thread (`tb`, project == "") must NOT bump global rev or real projects,
+        //    and MUST bump the `""` key.
+        s.apply(&json!({"$":"TurnChanged","thread":"tb","state":"running","at":10}));
+        s.apply(&json!({"$":"MessagePosted","thread":"tb","msg":"bm1","role":"user","text":"hey bub","at":11}));
+        s.apply(&json!({"$":"PendingChanged","thread":"tb","count":1,"at":12}));
+        s.apply(&json!({"$":"AskOpened","id":"ask_b","thread":"tb","prompt":"ok?","at":13}));
+        s.apply(&json!({"$":"TurnQueued","thread":"tb","msg":"q1","text":"queued","at":14}));
+        s.apply(&json!({"$":"QueueTaken","thread":"tb","at":15}));
+        s.apply(&json!({"$":"SettingSet","key":"todos.tb","value":"[{\"text\":\"do\",\"status\":\"in_progress\"}]","at":16}));
+        s.apply(&json!({"$":"SettingSet","key":"bg.tb","value":"b1\trunning","at":17}));
+        assert_eq!(s.proj_sidebar_global_rev, g0, "bot thread events must not bump proj_sidebar_global_rev");
+        assert_eq!(s.proj_sidebar_rev("p1"), p1_0, "bot thread events must not bump p1");
+        assert_eq!(s.proj_sidebar_rev("p2"), p2_0, "bot thread events must not bump p2");
+        assert!(s.proj_sidebar_rev("") > empty_0, "bot thread events must bump '' key");
+
+        // 2. Events on scratch thread (`ts`, project == "") must NOT bump global rev or real projects.
+        let empty_1 = s.proj_sidebar_rev("");
+        s.apply(&json!({"$":"MessagePosted","thread":"ts","msg":"sm1","role":"user","text":"note","at":20}));
+        s.apply(&json!({"$":"TurnChanged","thread":"ts","state":"running","at":21}));
+        assert_eq!(s.proj_sidebar_global_rev, g0, "scratch thread events must not bump proj_sidebar_global_rev");
+        assert_eq!(s.proj_sidebar_rev("p1"), p1_0);
+        assert_eq!(s.proj_sidebar_rev("p2"), p2_0);
+        assert!(s.proj_sidebar_rev("") > empty_1, "scratch thread events must bump '' key");
+
+        // 3. Events on hidden mail-run (`mailcoord-b1-1`) and PB_RUN (`run_1`) must NOT bump global rev OR `""`.
+        let empty_2 = s.proj_sidebar_rev("");
+        s.apply(&json!({"$":"MessagePosted","thread":"mailcoord-b1-1","msg":"mm1","role":"user","text":"mail","at":22}));
+        s.apply(&json!({"$":"TurnChanged","thread":"mailcoord-b1-1","state":"running","at":23}));
+        s.apply(&json!({"$":"MessagePosted","thread":"run_1","msg":"rm1","role":"user","text":"run","at":24}));
+        s.apply(&json!({"$":"TurnChanged","thread":"run_1","state":"running","at":25}));
+        assert_eq!(s.proj_sidebar_global_rev, g0, "hidden run events must not bump proj_sidebar_global_rev");
+        assert_eq!(s.proj_sidebar_rev(""), empty_2, "hidden run events must not bump '' key");
+        assert_eq!(s.proj_sidebar_rev("p1"), p1_0);
+        assert_eq!(s.proj_sidebar_rev("p2"), p2_0);
+
+        // 4. ThreadProjectSet moving `ts` from `""` -> `"p1"` must NOT bump global rev,
+        //    must bump `""` and `"p1"`, and must leave `"p2"` untouched.
+        s.apply(&json!({"$":"ThreadProjectSet","id":"ts","project":"p1","at":30}));
+        assert_eq!(s.proj_sidebar_global_rev, g0, "ThreadProjectSet from '' to p1 must not bump global rev");
+        assert!(s.proj_sidebar_rev("") > empty_2);
+        assert!(s.proj_sidebar_rev("p1") > p1_0);
+        assert_eq!(s.proj_sidebar_rev("p2"), p2_0);
+
+        // 5. Per-project `sidebar.visit.<pid>` bumps only that project, not global rev.
+        let p1_1 = s.proj_sidebar_rev("p1");
+        s.apply(&json!({"$":"SettingSet","key":"sidebar.visit.p1","value":"100","at":35}));
+        assert_eq!(s.proj_sidebar_global_rev, g0, "sidebar.visit.p1 must not bump global rev");
+        assert!(s.proj_sidebar_rev("p1") > p1_1);
+        assert_eq!(s.proj_sidebar_rev("p2"), p2_0);
+
+        // 6. Global settings (`sidebar.attention`, `sidebar.fold.*`) MUST still bump global rev.
+        s.apply(&json!({"$":"SettingSet","key":"sidebar.attention","value":"off","at":40}));
+        assert!(s.proj_sidebar_global_rev > g0, "sidebar.attention must bump proj_sidebar_global_rev");
+        let g1 = s.proj_sidebar_global_rev;
+        s.apply(&json!({"$":"SettingSet","key":"sidebar.fold.p1","value":"1","at":41}));
+        assert!(s.proj_sidebar_global_rev > g1, "sidebar.fold.* must bump proj_sidebar_global_rev");
     }
 }

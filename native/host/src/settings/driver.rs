@@ -11,7 +11,6 @@
 //! * The switch itself is `accounts.choose` / `fallback.switch` (commands/plan.rs): the same planner as the person's pick, which keeps each account's native session (a session
 //!   belongs to one account's own store; the CLI cannot resume it under another login) and hands over what the account taking over has not seen. The turn then starts again.
 //! * Once the account a thread left has reset, the thread goes back to it between turns (`returns`).
-//! NOT ported: the preflight that also chooses on a manual start of a held thread (a person's message to a held account finds out on the provider's answer, then fails over).
 use super::{accounts, fallback as fb, models};
 use crate::{agents::{rules, Agents}, api::{Caller, Fut, Ticker}, hub::{now_ms, Hub}};
 use serde_json::{json, Value};
@@ -1780,7 +1779,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn ready_resumes_statehost_fast_path_zero_get_many_and_bench() {
+    async fn ready_resumes_statehost_fast_path_makes_no_get_many() {
         use crate::{hub::Cfg, presenter::Canned};
         let home = crate::plat::tmp::dir("resumes-fast");
         let hub = Hub::start(
@@ -1827,13 +1826,8 @@ mod tests {
             set("provider.resume.t-later", "", now),
         ]).await.unwrap();
         hub.store.reset_get_many_calls();
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            assert!(ready_resumes(&hub, now).await.is_empty());
-        }
-        let fast_us = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
+        assert!(ready_resumes(&hub, now).await.is_empty());
         assert_eq!(hub.store.get_many_calls(), 0, "0-active ready_resumes must make 0 store.get_many calls");
-        eprintln!("READY_RESUMES_BENCH (1000 cleared tombstones, 0 active): {fast_us:.2}us/call (0 store.get_many)");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

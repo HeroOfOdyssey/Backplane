@@ -146,7 +146,7 @@ private let tabs = ["Board", "Schematic", "3D", "Gerbers", "Split", "Mech", "Fil
     let bg = profiles != nil ? colors[24] : AeTheme.background(light: light, open: open)
     let look = colors.map(String.init).joined(separator: ",")
     let j = """
-    {"open":\(q(open)),"key":"","layers":\(q(source)),"choices":[],"bg":\(bg),"look":[\(look)],"fade":220,"margin":0.9,"zmin":0.5,"zmax":0.5,"tap":14,"top":[],"bottom":[],"slab":2060099,"fov":35,
+    {"open":\(q(open)),"key":"","layers":\(q(source)),"bg":\(bg),"look":[\(look)],"fade":220,"margin":0.9,"zmin":0.5,"zmax":0.5,"tap":14,"top":[],"bottom":[],"slab":2060099,"fov":35,
      "picked":\(q(picked)),"off":\(off),"dim":\(dim),"lift":\(lift)}
     """
     return try? JSONDecoder().decode(Viewer.self, from: Data(j.utf8))
@@ -1188,7 +1188,7 @@ struct DataMechSolid: View {
             if !say.isEmpty { Text(Tr.t(say)).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).padding(24) }
             else if mesh?.mesh == nil || mesh?.decoding == true { DLoading(text: Tr.t("Loading 3D model…")) }
         }
-        .task(id: path) { error = ""; do { try await client.watch(thread.id, kind: "3d", path: path) } catch { self.error = error.localizedDescription } }
+        .task(id: path + "|\(client.conn == .online)") { error = ""; do { try await client.watch(thread.id, kind: "3d", path: path) } catch { self.error = error.localizedDescription } }
     }
 }
 
@@ -2598,7 +2598,8 @@ struct DataSplitTab: View {
             }
             if geo.size.width > geo.size.height { HStack(spacing: 0) { panes } } else { VStack(spacing: 0) { panes } }
         }
-        .task(id: root + "|" + bp) { if !root.isEmpty { try? await client.watch(thread.id, kind: "split", board: bp) } }
+        // asked again once the line is back: the hub forgets what a connection watched when it closes
+        .task(id: root + "|" + bp + "|\(client.conn == .online)") { if !root.isEmpty { try? await client.watch(thread.id, kind: "split", board: bp) } }
         .accessibilityIdentifier("data.split")
     }
     @ViewBuilder private func pane(_ label: String, _ id: String, _ frame: PlotFrame?, _ mesh: MeshFrame?, _ open: String, _ none: String) -> some View {

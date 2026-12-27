@@ -537,6 +537,46 @@ pub fn scrub_for(env: &[(String, String)]) -> Vec<String> {
     std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| unset_env(k)).collect()
 }
 
+/// Minimum retention period (days) written into Backplane-managed per-account CLI stores so
+/// isolated stores (e.g. `CLAUDE_CONFIG_DIR` with `--setting-sources user`) do not fall back to
+/// short CLI defaults like Claude Code's 30-day transcript cleanup.
+pub const MIN_HISTORY_RETENTION_DAYS: u64 = 365;
+
+fn write_private_file(path: &Path, body: &str) {
+    let Some(dir) = path.parent() else { return };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!("{name}.{}.tmp", new_id()));
+    let w = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        .and_then(|mut f| { std::io::Write::write_all(&mut f, body.as_bytes())?; f.sync_all() })
+        .and_then(|_| crate::plat::fs::rename(&tmp, path));
+    if w.is_err() { let _ = std::fs::remove_file(&tmp); }
+}
+
+/// Ensures a Backplane-managed Claude store's `settings.json` keeps transcripts for at least
+/// [`MIN_HISTORY_RETENTION_DAYS`] days without lowering a higher value or disturbing other keys.
+fn ensure_claude_store_retention(dir: &Path) {
+    let path = dir.join("settings.json");
+    let mut val = match std::fs::read_to_string(&path) {
+        Ok(s) => match serde_json::from_str::<Value>(&s) { Ok(v) if v.is_object() => v, _ => return },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(_) => return,
+    };
+    if val.get("cleanupPeriodDays").and_then(Value::as_u64).map_or(false, |d| d >= MIN_HISTORY_RETENTION_DAYS) { return }
+    val["cleanupPeriodDays"] = json!(MIN_HISTORY_RETENTION_DAYS);
+    if let Ok(mut s) = serde_json::to_string_pretty(&val) { s.push('\n'); write_private_file(&path, &s); }
+}
+
+/// Seeds a Backplane-managed Codex store's `config.toml` (only when absent) so prompt history
+/// persistence and memory retention stay at or above [`MIN_HISTORY_RETENTION_DAYS`] days.
+fn ensure_codex_store_retention(dir: &Path) {
+    let path = dir.join("config.toml");
+    if path.exists() { return }
+    let body = format!(
+        "[history]\npersistence = \"save-all\"\n\n[memories]\nmax_rollout_age_days = {MIN_HISTORY_RETENTION_DAYS}\nmax_unused_days = {MIN_HISTORY_RETENTION_DAYS}\n"
+    );
+    write_private_file(&path, &body);
+}
+
 impl Accounts {
     pub fn open(home: &Path, resolve: Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>) -> Accounts {
         let canon = crate::plat::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
@@ -699,9 +739,16 @@ impl Accounts {
     fn store_environment(&self, p: &Profile) -> Result<Vec<(String, String)>, ()> {
         let mut env: Vec<(String, String)> = vec![("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()), ("DISABLE_AUTOUPDATER".into(), "1".into()), (crate::agents::rules::MCP_TOOL_TIMEOUT_VAR.into(), crate::agents::rules::MCP_TOOL_TIMEOUT_MS.into()), ("CLAUDE_CODE_ENABLE_TODO_TOOLS".into(), "1".into())];
         // a store that cannot be made or verified is a failure of the op: an empty value would let the CLI fall back to the person's own login
-        let dir = self.directory(p).map_err(|_| ())?.to_string_lossy().to_string();
+        let dir_path = self.directory(p).map_err(|_| ())?;
+        let dir = dir_path.to_string_lossy().to_string();
         if dir.is_empty() { return Err(()) }
-        if p.provider == "codex" { env.push(("CODEX_HOME".into(), dir)); env.push(("RUST_LOG".into(), "error".into())); } else { env.push(("CLAUDE_CONFIG_DIR".into(), dir)); }
+        if p.provider == "codex" {
+            ensure_codex_store_retention(&dir_path);
+            env.push(("CODEX_HOME".into(), dir)); env.push(("RUST_LOG".into(), "error".into()));
+        } else {
+            ensure_claude_store_retention(&dir_path);
+            env.push(("CLAUDE_CONFIG_DIR".into(), dir));
+        }
         Ok(env)
     }
 
@@ -906,7 +953,7 @@ impl Accounts {
     async fn verify(&self, p: &Profile, new_login: bool) -> Result<Profile, String> { self.verify_k(p, new_login, false).await }
     async fn verify_k(&self, p: &Profile, new_login: bool, asked: bool) -> Result<Profile, String> {
         let mut p = p.clone();
-        let (identity, fp_identity, mut catalog, mut allowance);
+        let (identity, fp_identity, mut catalog, mut allowance); let mut limits_read = false; // the allowance is this check's own, not the one from before
         let mut fact = Fact::Unproven;
         let last = |k: &str| self.inner.lock().unwrap().refresh_at.get(k).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0));
         if p.kind == GATEWAY {
@@ -943,7 +990,7 @@ impl Accounts {
             if new_login || asked || p.state == "expired" || at == 0 || now_s().saturating_sub(at) >= 300 {
                 self.inner.lock().unwrap().refresh_at.insert(format!("usage:{}", p.id), now_s());
                 match self.claude_usage(Some(&p)).await {
-                    Ok(u) => { fact = Fact::Proven; allowance = Some(u.allowance(now_s(), "")) }
+                    Ok(u) => { fact = Fact::Proven; allowance = Some(u.allowance(now_s(), "")); limits_read = true }
                     Err(reason) => {
                         if fb_auth(&reason) { fact = Fact::Refused } else if reason == NO_WINDOWS || reason == NO_LIMITS { fact = Fact::Proven }
                         if allowance.as_ref().map_or(true, |a| a["state"] != "ok") { allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now_s(),"source":"claude-cli-usage","reason":reason,"windows":[]})) }
@@ -976,7 +1023,7 @@ impl Accounts {
                 // an answer without windows is still an answer the provider gave with this login
                 match &read { Ok(_) => fact = Fact::Proven, Err(reason) if fb_auth(reason) => fact = Fact::Refused, Err(reason) if reason == NO_WINDOWS || reason == NO_LIMITS => fact = Fact::Proven, Err(_) => {} }
                 match read {
-                    Ok(u) => { allowance = Some(u.allowance(now_s(), "")) }
+                    Ok(u) => { allowance = Some(u.allowance(now_s(), "")); limits_read = true }
                     Err(reason) => {
                         if allowance.as_ref().map_or(true, |a| a["state"] != "ok") { allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now_s(),"source":"claude-cli-usage","reason":reason,"windows":[]})) }
                     }
@@ -999,12 +1046,12 @@ impl Accounts {
                     rpc.request("model/list", json!({"limit":100,"includeHidden":false}), 12).await.ok().map(|m| m["data"].as_array().cloned().unwrap_or_default().into_iter().take(40).filter(|x| x["model"].is_string()).map(|x| json!({"id":label(x["model"].as_str().unwrap_or("")),"label":label(x["displayName"].as_str().or(x["model"].as_str()).unwrap_or("")),
                         "efforts":x["supportedReasoningEfforts"].as_array().map(|a| a.iter().take(12).map(|y| json!(label(y["reasoningEffort"].as_str().or(y.as_str()).unwrap_or("")))).collect::<Vec<_>>()).unwrap_or_default()})).collect()).unwrap_or_default() };
                 let windows = limits.as_ref().map(Self::codex_windows).unwrap_or_default(); let n = now_s();
-                let al = if fresh || windows.is_empty() { p.allowance.clone() } else { Some(json!({"provider":"codex","state":"ok","at":n,"attempted_at":n,"auth":"chatgpt","source":"codex-app-server","windows":windows})) };
-                Ok::<_, ()>((ident, fp, cat, al, limits.is_some()))
+                let read = !fresh && !windows.is_empty(); let al = if !read { p.allowance.clone() } else { Some(json!({"provider":"codex","state":"ok","at":n,"attempted_at":n,"auth":"chatgpt","source":"codex-app-server","windows":windows})) };
+                Ok::<_, ()>((ident, fp, cat, al, limits.is_some(), read))
             }.await;
             rpc.close().await;
-            let (i, f, c, a, answered) = r.map_err(|_| "Codex ChatGPT sign-in could not be verified".to_string())?;
-            identity = i; fp_identity = f; catalog = c; allowance = a; if answered { fact = Fact::Proven }
+            let (i, f, c, a, answered, read) = r.map_err(|_| "Codex ChatGPT sign-in could not be verified".to_string())?;
+            identity = i; fp_identity = f; catalog = c; allowance = a; limits_read = read; if answered { fact = Fact::Proven }
         }
         if !fp_identity.as_array().map_or(false, |a| a.iter().any(|x| x.as_str().map_or(false, |s| !s.is_empty()))) { return Err("Provider did not report a verifiable account identity".into()) }
         let digest = fingerprint(&p.id, &fp_identity);
@@ -1013,7 +1060,9 @@ impl Accounts {
             && p.fingerprint == fingerprint(&p.id, &json!([identity["email"], identity["account"], ""]));
         // a sync account's identity is fixed when it is made: a new token (a renewal) is the same account, and threads on it stay on it;
         // a Claude profile migrating from pre-#1657 (empty org) to its real orgId upgrades its fingerprint in place without retiring bindings
-        if p.kind != SYNC && (new_login || (!p.fingerprint.is_empty() && p.fingerprint != digest && !legacy_orgless)) { p.epoch += 1; if !new_login { catalog = vec![]; allowance = None; } }
+        let other = !p.fingerprint.is_empty() && p.fingerprint != digest && !legacy_orgless;
+        // (signed in as somebody else, and their limits did not come: the last one's are not theirs)
+        if p.kind != SYNC && (new_login || other) { p.epoch += 1; if !new_login { catalog = vec![]; allowance = None; } else if other && !limits_read && allowance == p.allowance { allowance = None } }
         p.fingerprint = digest; p.identity = identity; p.catalog = catalog; p.allowance = allowance; p.checked_at = now_s();
         if fact == Fact::Proven { p.proven_at = now_s() }
         p.state = after(if new_login { "unchecked" } else { &p.state }, fact).into();
@@ -1397,11 +1446,10 @@ impl Accounts {
         let prof = g.attempts[i].profile.clone();
         if g.jobs.get(&prof).map(String::as_str) != Some(format!("attempt:{aid}").as_str()) { return }
         g.jobs.remove(&prof);
-        let (store, prev) = (g.attempts[i].store.clone(), g.attempts[i].previous_state.clone());
+        let prev = g.attempts[i].previous_state.clone();
         { let a = &mut g.attempts[i]; a.state = state.into(); a.url.clear(); a.user_code.clear(); a.message = message; }
-        let active = g.profiles.iter().find(|p| p.id == prof).map(|p| p.store.clone()).unwrap_or_default();
         if let Some(slot) = g.profiles.iter_mut().find(|p| p.id == prof) { slot.state = prev }
-        g.revision += 1; g.cmds.remove(aid); let _ = (store, active);
+        g.revision += 1; g.cmds.remove(aid);
         // the candidate store is removed when the attempt's child is gone (`discard`): a CLI finishing a sign-in must not recreate credentials after the delete
     }
     /// The attempt ended and its provider child with it: its candidate store goes unless it became the profile's.
@@ -1795,6 +1843,7 @@ impl Accounts {
                 rpc.close().await; r
             }.await;
             let (read, limits) = match read { Ok((a, l)) => (Ok(a), l), Err(e) => (Err(e), None) };
+            let login = codex_default_login(read.clone());
             {
                 let windows = limits.as_ref().map(Self::codex_windows).unwrap_or_default(); let n = now_s();
                 let mut g = self.inner.lock().unwrap();
@@ -1807,9 +1856,11 @@ impl Accounts {
                     g.default_codex_allowance = Some(al);
                     g.revision += 1;
                 }
+                // somebody else signed in and their limits did not come: the last one's are not theirs
+                else if g.default_login.get("codex").is_some_and(|was| was["state"] == "known" && login["state"] == "known" && !same_login(was, &json!({"identity":login}))) { if g.default_codex_allowance.take().is_some() { g.revision += 1 } }
                 else if let Some(a) = g.default_codex_allowance.as_mut() { if a["state"] == "ok" { a["state"] = json!("stale"); g.revision += 1 } }
             }
-            say("codex", codex_default_login(read));
+            say("codex", login);
         }
     }
 }
@@ -2090,7 +2141,7 @@ for l in sys.stdin:
     fn dirs(tag: &str) -> (crate::plat::tmp::TempDir, PathBuf) {
         let h = crate::plat::tmp::dir(&format!("acc-{tag}"));
         let sd = h.join("bin"); std::fs::create_dir_all(&sd).unwrap();
-        for (n, t) in [("claude", CLAUDE), ("codex", CODEX)] { let p = sd.join(n); std::fs::write(&p, t).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        for (n, t) in [("claude", CLAUDE), ("codex", CODEX)] { let p = sd.join(n); crate::plat::tmp::exe(&p, t); }
         std::fs::write(sd.join("setup_token.json"), SETUP_TOKEN_REC).unwrap();
         (h, sd)
     }
@@ -2237,8 +2288,7 @@ for l in sys.stdin:
             )
             .replace(r#""a@example.com""#, r#""second@example.com""#);
         assert_ne!(split_claude, CLAUDE);
-        std::fs::write(sd.join("claude"), split_claude).unwrap();
-        std::fs::set_permissions(sd.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&sd.join("claude"), split_claude);
 
         let a = mgr(&h, &sd);
         let mem = Arc::new(MemTokens::default());
@@ -2566,8 +2616,7 @@ for l in sys.stdin:
     /// #1108: a CLI that answered and closed its output but never exits (or whose exit the hub misses) held `cli`, and so the account's job, for ever.
     #[tokio::test(flavor = "multi_thread")] async fn a_cli_that_answers_but_never_exits_is_killed_at_the_limit() {
         let (h, _sd) = dirs("hang"); let (prog, pidf) = (h.join("hang.sh"), h.join("hang.pid"));
-        std::fs::write(&prog, format!("#!/bin/sh\np=; {{ read -r p < /proc/$$/winpid; }} 2>/dev/null || true\n[ -n \"$p\" ] || p=$$\necho \"$p\" > '{}'\necho '{{\"loggedIn\":true}}'\nexec >&-\nexec sleep 30\n", pidf.display())).unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&prog, format!("#!/bin/sh\np=; {{ read -r p < /proc/$$/winpid; }} 2>/dev/null || true\n[ -n \"$p\" ] || p=$$\necho \"$p\" > '{}'\necho '{{\"loggedIn\":true}}'\nexec >&-\nexec sleep 30\n", pidf.display()));
         let p2 = prog.clone(); let a = Accounts::open(&h, Arc::new(move |_: &str| Ok(p2.clone())));
         let t0 = std::time::Instant::now();
         assert!(a.cli_within(Duration::from_millis(800), None, "claude", &["auth", "status"]).await.is_err(), "no exit within the limit is an error");
@@ -2577,7 +2626,7 @@ for l in sys.stdin:
         while crate::plat::proc::alive(pid) && std::time::Instant::now() < gone { tokio::time::sleep(Duration::from_millis(50)).await }
         assert!(!crate::plat::proc::alive(pid), "the child was killed (and reaped)");
         // one that exits in time still answers
-        std::fs::write(&prog, "#!/bin/sh\necho '{\"loggedIn\":true}'\n").unwrap();
+        crate::plat::tmp::exe(&prog, "#!/bin/sh\necho '{\"loggedIn\":true}'\n");
         let (code, data) = a.cli_within(Duration::from_secs(10), None, "claude", &["auth", "status"]).await.unwrap(); assert_eq!((code, data["loggedIn"].clone()), (0, json!(true)));
         let _ = std::fs::remove_dir_all(&h);
     }
@@ -2593,8 +2642,7 @@ for l in sys.stdin:
             pidf.to_string_lossy().as_ref(),
             marker.to_string_lossy().as_ref(),
         );
-        std::fs::write(sd.join("claude"), script).unwrap();
-        std::fs::set_permissions(sd.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&sd.join("claude"), script);
         let a = mgr(&h, &sd);
         std::env::remove_var("STANDIN_MODE");
         let res = a.claude_read_with(None, "models", Duration::from_secs(10), Duration::from_secs(5)).await.unwrap();
@@ -2641,8 +2689,7 @@ for l in sys.stdin:
             calls.display()
         );
         let prog = sd.join("claude");
-        std::fs::write(&prog, script).unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::plat::tmp::exe(&prog, script);
         let p2 = prog.clone();
         let a = Arc::new(Accounts::open(&h, Arc::new(move |_: &str| Ok(p2.clone()))));
         let id = add(&a, "claude", "Work").await;
@@ -2662,6 +2709,33 @@ for l in sys.stdin:
         assert_eq!(prof(&a.snapshot(), &id)["state"], "connected");
         let n_calls = std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
         assert_eq!(n_calls, 1, "single-flight must spawn CLI once despite 3 concurrent bg requests");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test] fn managed_account_stores_keep_at_least_one_year_of_history() {
+        let (h, sd) = dirs("store-retention");
+        let a = mgr(&h, &sd);
+        let claude = Profile { id: new_id(), provider: "claude".into(), label: "C".into(), epoch: 1, store: new_id(), state: "connected".into(), ..Profile::default() };
+        let cdir = a.directory(&claude).unwrap();
+        std::fs::write(cdir.join("settings.json"), r#"{"theme":"dark","cleanupPeriodDays":30}"#).unwrap();
+        let _ = a.environment(Some(&claude)).unwrap();
+        let got: Value = serde_json::from_str(&std::fs::read_to_string(cdir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(got["theme"], "dark");
+        assert_eq!(got["cleanupPeriodDays"], MIN_HISTORY_RETENTION_DAYS);
+
+        // Higher user-chosen retention is never lowered.
+        std::fs::write(cdir.join("settings.json"), r#"{"cleanupPeriodDays":3650}"#).unwrap();
+        let _ = a.environment(Some(&claude)).unwrap();
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(cdir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(kept["cleanupPeriodDays"], 3650);
+
+        let codex = Profile { id: new_id(), provider: "codex".into(), label: "X".into(), epoch: 1, store: new_id(), state: "connected".into(), ..Profile::default() };
+        let xdir = a.directory(&codex).unwrap();
+        let _ = a.environment(Some(&codex)).unwrap();
+        let toml = std::fs::read_to_string(xdir.join("config.toml")).unwrap();
+        assert!(toml.contains("persistence = \"save-all\""));
+        assert!(toml.contains(&format!("max_rollout_age_days = {MIN_HISTORY_RETENTION_DAYS}")));
+        assert!(toml.contains(&format!("max_unused_days = {MIN_HISTORY_RETENTION_DAYS}")));
         let _ = std::fs::remove_dir_all(&h);
     }
 

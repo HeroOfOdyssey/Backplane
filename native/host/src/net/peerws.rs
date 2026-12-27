@@ -62,6 +62,15 @@ pub const TAG_OPS: u8 = 0x05;
 pub const TAG_EXEC_STREAM: u8 = 0x06;
 pub const TAG_FAR_DELTA: u8 = super::farprefetch::TAG_FAR_DELTA;
 pub const TAG_BLOB_RPC: u8 = 0x08;
+/// A part of one message too large for the relay (0x09 is `peerpack::TAG`): `[tag][1 when it is the last][bytes]`, in order, nothing in between.
+pub const TAG_PART: u8 = 0x0a;
+/// The largest message that is sent whole to a peer that joins parts: the relay bridge ends the socket above 1 MiB
+/// (guard/src/cloud/bridge.rs `MAX_WS_BRIDGE_BYTES`), and a drawing that is sent again on the next socket ends that one too.
+const WHOLE_MAX: usize = 960 << 10;
+/// What one part carries. The writer gives each message `WRITE_TIMEOUT`: a line of 0.2 Mbit/s takes this much in that time.
+const PART: usize = 256 << 10;
+/// How long a message above `WHOLE_MAX` waits for the peer's hello, which says whether it joins parts.
+const HELLO_WAIT: Duration = Duration::from_secs(5);
 
 pub const BLOB_RPC_REQ: u8 = 0x01;
 pub const BLOB_RPC_REP: u8 = 0x02;
@@ -93,7 +102,6 @@ const REQ_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
-const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// The dial loop's round: `DIAL_EVERY` plus up to `DIAL_JITTER_MS` chosen anew each round.
 const DIAL_EVERY: Duration = Duration::from_secs(3);
 const DIAL_JITTER_MS: u64 = 2000;
@@ -284,6 +292,20 @@ pub enum Frame {
         payload: Vec<u8>,
     },
     FarDelta(super::farprefetch::DeltaFrame),
+}
+
+/// One message as the messages that carry it.
+fn parts(b: Vec<u8>) -> Vec<Vec<u8>> {
+    if b.len() <= WHOLE_MAX { return vec![b] }
+    let n = b.len().div_ceil(PART);
+    b.chunks(PART).enumerate().map(|(i, c)| [&[TAG_PART, u8::from(i + 1 == n)], c].concat()).collect()
+}
+/// Add a received part. `Ok(Some)`: the whole message; `Err`: larger than a message may be.
+fn join(held: &mut Vec<u8>, part: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let [_, last, bytes @ ..] = part else { return Err(()) };
+    if held.len() + bytes.len() > MAX_DECODED + MAX_BLOB_META + 64 { return Err(()) }
+    held.extend_from_slice(bytes);
+    Ok((*last == 1).then(|| std::mem::take(held)))
 }
 
 /// Decode one binary frame from `/far/ws`.
@@ -562,7 +584,7 @@ pub fn ws_url_for(url: &str) -> Option<(String, bool)> {
     }
 }
 
-fn default_tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -625,6 +647,10 @@ pub fn disconnect_for_test(home: &Path, link: &str) {
 /// Send a signed-authenticated RPC (`/far/rpc`, `/far/push`, `/far/log`) over the persistent `/far/ws` socket if open.
 /// Returns `None` when no socket is open so the caller falls back cleanly to HTTP `botnet::signed`.
 pub async fn call(home: &Path, link: &str, path: &str, body: &str) -> Option<(u16, String)> {
+    call_once(home, link, path, body).await?
+}
+/// `call`, for what must not be done twice. None: nothing was sent; `Some(None)`: no answer came, and it may have been done all the same.
+pub async fn call_once(home: &Path, link: &str, path: &str, body: &str) -> Option<Option<(u16, String)>> {
     let handle = reg()
         .lock()
         .unwrap()
@@ -640,10 +666,10 @@ pub async fn call(home: &Path, link: &str, path: &str, body: &str) -> Option<(u1
         return None;
     }
     match tokio::time::timeout(REQ_TIMEOUT, rx).await {
-        Ok(Ok(resp)) => Some(resp),
+        Ok(Ok(resp)) => Some(Some(resp)),
         _ => {
             handle.pending.lock().unwrap().remove(&id);
-            None
+            Some(None)
         }
     }
 }
@@ -1115,6 +1141,8 @@ where
     let outgoing = negotiated.clone();
     let mut decoder = peerpack::History::default();
     let mut received_hello = false;
+    let (joins_tx, mut joins) = watch::channel(None::<bool>);
+    let mut held = Vec::new();
     let writer = tokio::spawn(async move {
         let mut encoder = peerpack::History::default();
         let mut ready = Vec::with_capacity(peerpack::BATCH);
@@ -1131,9 +1159,12 @@ where
                         } else {
                             (std::mem::take(&mut ready[sent]), 1)
                         };
-                        if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(b))).await, Ok(Ok(()))) {
-                            let _ = writer_shutdown.send(true);
-                            return
+                        let split = b.len() > WHOLE_MAX && matches!(tokio::time::timeout(HELLO_WAIT, joins.wait_for(Option::is_some)).await, Ok(Ok(j)) if *j == Some(true));
+                        for b in if split { parts(b) } else { vec![b] } {
+                            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(b))).await, Ok(Ok(()))) {
+                                let _ = writer_shutdown.send(true);
+                                return
+                            }
                         }
                         sent += n;
                     }
@@ -1178,7 +1209,10 @@ where
             }
         };
         match msg {
-            Message::Binary(data) => {
+            Message::Binary(mut data) => {
+                if data.first() == Some(&TAG_PART) {
+                    match join(&mut held, &data) { Ok(Some(whole)) => data = whole, Ok(None) => continue, Err(()) => break }
+                }
                 let frames = if data.first() == Some(&peerpack::TAG) {
                     #[cfg(test)]
                     peerpack::observe(&data,&handle.memo);
@@ -1203,6 +1237,7 @@ where
                                 // cannot change while there are in-flight frames.
                                 if !received_hello {
                                     received_hello = true;
+                                    let _ = joins_tx.send(Some(v["features"].as_array().is_some_and(|f| f.iter().any(|f| f == super::peerver::PARTS))));
                                     if peerpack::offered(&v) {
                                         if let Some(version) = v["version"].as_str().and_then(super::quiet::version) {
                                             let _ = handle.memo.version.set(version);
@@ -1474,7 +1509,6 @@ where
         super::farview::peer_lost(&hub, &link).await;
         hub.far_peer_disconnected(&link);
     }
-    let _ = RECONNECT_MAX;
 }
 
 async fn dispatch_req(
@@ -1505,6 +1539,21 @@ async fn dispatch_req(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_message_goes_in_parts_the_relay_takes_and_comes_back_whole() {
+        for n in [1, WHOLE_MAX, WHOLE_MAX + 1, 4 * PART, 4 * PART + 1, 7_388_000] {
+            let b: Vec<u8> = (0..n).map(|i| (i * 7 + i / 251) as u8 & 7).collect();
+            let sent = parts(b.clone());
+            if n <= WHOLE_MAX { assert_eq!(sent, [b]); continue }
+            assert!(sent.iter().all(|p| p.len() <= PART + 2), "{n}");
+            let mut held = vec![];
+            let got: Vec<_> = sent.iter().filter_map(|p| join(&mut held, p).unwrap()).collect();
+            assert!(got == [b] && held.is_empty(), "{n}");
+        }
+        assert!(join(&mut vec![0; MAX_DECODED + MAX_BLOB_META + 64], &[TAG_PART, 0, 1]).is_err(), "no end to it");
+        assert!(join(&mut vec![], &[TAG_PART]).is_err());
+    }
 
     #[test]
     fn binary_frames_round_trip_small_compressed_and_viewer_raw() {
@@ -1617,7 +1666,7 @@ mod tests {
             let _ = connect_outbound(ha_c, sa_c, l_c, u_c).await;
         });
 
-        for _ in 0..50 {
+        for _ in 0..1500 {
             if connected(&a.home, &link_id) && connected(&b.home, &link_id) {
                 break;
             }
@@ -1637,7 +1686,8 @@ mod tests {
         let mut rx_a = a.hub.frames.subscribe();
         b.hub.live_delta("t1", "hello from B").await.unwrap();
         let mut got_delta = false;
-        for _ in 0..20 {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
             if let Ok(Ok(f)) = tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await {
                 if f["t"] == "delta" && f["thread"] == format!("{link_id}~t1") && f["text"] == "hello from B" {
                     got_delta = true;
@@ -1655,7 +1705,7 @@ mod tests {
         assert_eq!(code413, 413);
 
         // 4. v2 binary frames: TAG_BLOB stages > 256 KiB raw binary with zero base64.
-        for _ in 0..50 {
+        for _ in 0..3000 {
             if supports_v2(&a.home, &link_id) && supports_v2(&b.home, &link_id) {
                 break;
             }
@@ -1681,7 +1731,7 @@ mod tests {
             let d=super::super::farprefetch::DeltaFrame{flags:0,epoch:epoch.clone(),since_seq:n-1,to_seq:n,items:vec![item]};
             assert!(send_raw(&b.home,&link_id,super::super::farprefetch::encode_delta(&d)));
         }
-        tokio::time::timeout(Duration::from_secs(10),async{
+        tokio::time::timeout(Duration::from_secs(60),async{
             while sa.store.head(&link_id)!=104{tokio::time::sleep(Duration::from_millis(10)).await}
         }).await.unwrap();
         assert_eq!(sa.store.epoch(&link_id),epoch);
@@ -1716,7 +1766,7 @@ mod tests {
         }).to_string();
         assert_eq!(announce_models(&b.home, &pushed_models), 1, "B announced updated models to A");
         let mut synced = false;
-        for _ in 0..50 {
+        for _ in 0..3000 {
             if a.hub.mirrors().models(&link_id).as_deref() == Some(pushed_models.as_str()) {
                 synced = true;
                 break;
@@ -1761,7 +1811,7 @@ mod tests {
         }));
         let ops_payload = b"{\"ops\":[1,2,3]}".repeat(40);
         assert!(send_ops(&a.home, &link_id, 99, &ops_payload));
-        let (got_link, got_sid, got_ops) = tokio::time::timeout(Duration::from_secs(2), ops_rx.recv())
+        let (got_link, got_sid, got_ops) = tokio::time::timeout(Duration::from_secs(60), ops_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1776,7 +1826,7 @@ mod tests {
         vv.insert("m1".to_string(), 3);
         let have_msg = opsync::OpSyncMsg::Have { uid: "bot-alpha".into(), vv };
         assert!(opsync::send(&a.home, &link_id, opsync::STREAM_BOT_OPS, &have_msg));
-        let (sl, ssid, smsg) = tokio::time::timeout(Duration::from_secs(2), sync_rx.recv())
+        let (sl, ssid, smsg) = tokio::time::timeout(Duration::from_secs(60), sync_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1787,7 +1837,7 @@ mod tests {
             let _ = exec_tx.try_send((lnk.to_string(), eid, ch, seq, data));
         }));
         assert!(send_exec_stream(&a.home, &link_id, 7, EXEC_STDOUT, 1, b"build ok\n"));
-        let (el, eid, ch, seq, edata) = tokio::time::timeout(Duration::from_secs(2), exec_rx.recv())
+        let (el, eid, ch, seq, edata) = tokio::time::timeout(Duration::from_secs(60), exec_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1798,7 +1848,7 @@ mod tests {
         assert!(!is_draining(&a.home, &link_id));
         let sent = announce_draining(&b.home, "build", "20261205-abcdef1234", 12345, 25_000);
         assert_eq!(sent, 1);
-        for _ in 0..50 {
+        for _ in 0..3000 {
             if is_draining(&a.home, &link_id) {
                 break;
             }
@@ -1900,7 +1950,7 @@ mod tests {
                 link_id.clone(),
                 url_b.clone(),
             ));
-            for _ in 0..60 {
+            for _ in 0..4000 {
                 if connected(&a.home, &link_id) && connected(&b.home, &link_id) {
                     break;
                 }

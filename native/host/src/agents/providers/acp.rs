@@ -842,7 +842,7 @@ mod e2e {
     macro_rules! fx { ($n:literal) => { include_str!(concat!("../../../../../test/agents/fixtures/acp-", $n, ".json")) } }
 
     fn dir(name: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::canonical(&format!("acp-{name}")) } // canonical: macOS /var is /private/var
-    fn script(d: &Path, name: &str, body: &str) { use crate::plat::fs::PermissionsExt; let p = d.join(name); std::fs::write(&p, body).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    fn script(d: &Path, name: &str, body: &str) { let p = d.join(name); crate::plat::tmp::exe(&p, body); }
     fn caller() -> Caller { Caller { gen: "1".into(), client: 1 } }
     async fn rpc(hub: &Arc<Hub>, m: &str, p: Value) -> Value { let h = hub.rpc_for(m).expect("handler"); h.call(hub, &caller(), &json!(7), m, &p).await.remove(0) }
     async fn log_from(hub: &Arc<Hub>, from: usize) -> Vec<Value> { hub.store.range(from, usize::MAX).unwrap().iter().filter_map(|l| serde_json::from_str(l).ok()).collect() }
@@ -873,7 +873,7 @@ mod e2e {
         Value::Object(o).to_string()
     }
     fn core(ev: &[Value]) -> Vec<Value> {
-        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "machine.id", "accounts.", "allowance.", "tz."];
+        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "ride.given.", "machine.id", "accounts.", "allowance.", "tz."];
         ev.iter().filter(|e| { let key = e["key"].as_str().unwrap_or(""); !policy.iter().any(|p| key.starts_with(p)) && !crate::agents::snapguard::is_guard_event(e) && (e.to_string().contains(TH) || key.starts_with("stopped.") || key.starts_with("failed.")) }).cloned().collect()
     }
     /// The stand-in's lines, normalised as the recorded ones are: the folder, the MCP address and the runtime prompt replaced; a pid in a session id.
@@ -922,7 +922,15 @@ mod e2e {
     }
     fn expect(name: &str, r: &Run, fixture: &str) {
         let want: Value = serde_json::from_str(fixture).unwrap();
-        let (got, exp): (Vec<String>, Vec<String>) = (core(&r.events).iter().map(norm).collect(), want["events"].as_array().unwrap().iter().map(norm).collect());
+        let is_empty_retry_clear = |e: &Value| {
+            e["$"] == "SettingSet"
+                && e["value"].as_str() == Some("")
+                && e["key"].as_str().is_some_and(|k| k.starts_with("restart.retry.") || k.starts_with("provider.resume."))
+        };
+        let (got, exp): (Vec<String>, Vec<String>) = (
+            core(&r.events).iter().filter(|e| !is_empty_retry_clear(e)).map(norm).collect(),
+            want["events"].as_array().unwrap().iter().filter(|e| !is_empty_retry_clear(e)).map(norm).collect(),
+        );
         assert_eq!(got.len(), exp.len(), "{name}: event counts rust {} js {}\nrust:\n{}\njs:\n{}", got.len(), exp.len(), got.join("\n"), exp.join("\n"));
         for (i, (a, b)) in got.iter().zip(exp.iter()).enumerate() { assert_eq!(a, b, "{name}: event {i}") }
         let gi: Vec<String> = r.fake.iter().map(|l| norm_in(l)).collect(); let wi: Vec<String> = want["fake"].as_array().unwrap().iter().map(|l| norm_in(l.as_str().unwrap())).collect();

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::{handshake::server::ErrorResponse, protocol::WebSocketConfig, Message};
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 /// `/hello`: the version, the busy count and the commit; `"sideBySide": true` only on a copy that lets the person start a real agent
 /// (`copy::person_turn_allowed()`, docs/SIDE-BY-SIDE.md), absent otherwise.
@@ -55,7 +55,9 @@ pub fn decode(m: &Message) -> Option<std::result::Result<Value, Value>> {
 
 /// A handler's reply: a header it names in `extra` (Cache-Control, Content-Type...) replaces the default of
 /// the same name; Content-Length is always the body's.
-pub fn response_for(status: &str, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+pub fn response_for(status: &str, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> { reply(status, ctype, extra, body, false) }
+/// `response_for`, saying whether the connection stays (`keep`) for another request.
+pub fn reply(status: &str, ctype: &str, extra: &str, body: &[u8], keep: bool) -> Vec<u8> {
     let names: Vec<String> = extra.lines().filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase())).collect();
     let mut head = format!("HTTP/1.1 {status}\r\n");
     if !names.contains(&"content-type".to_string()) { head.push_str(&format!("Content-Type: {ctype}\r\n")); }
@@ -63,7 +65,7 @@ pub fn response_for(status: &str, ctype: &str, extra: &str, body: &[u8]) -> Vec<
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     if !names.contains(&"cache-control".to_string()) { head.push_str("Cache-Control: no-cache\r\n"); }
-    head.push_str("Connection: close\r\n");
+    head.push_str(if keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
     for l in extra.split("\r\n").filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("content-length")) { head.push_str(l); head.push_str("\r\n"); }
     head.push_str("\r\n");
     let mut v = head.into_bytes(); v.extend_from_slice(body); v
@@ -154,6 +156,9 @@ fn require_http_auth(hub: &Hub, req: &Req, mode: HttpAuth, style: AuthReject) ->
         ),
     })
 }
+
+/// The door of a registered media route for a request answered outside `http` (term/shots.rs): the same check, the same refusal.
+pub(crate) fn media_auth(hub: &Hub, req: &Req) -> std::result::Result<(), Vec<u8>> { require_http_auth(hub, req, HttpAuth::Standard, AuthReject::Media).map(|_| ()) }
 
 pub async fn http(hub: &Hub, mut s: TcpStream, mut req: Req) -> Result<()> {
     // health first: it asks nothing of the views, the presenter, the log or the credentials
@@ -326,13 +331,11 @@ pub fn pack(_c: &Conn, v: &Value) -> Message { Message::Binary(cbor::encode(v).i
 /// Coalescing window for `view.changed` notices after a log/view change: 50 ms when pictures are cheap,
 /// scaling up with the last picture's cost (capped at 500 ms) so heavy rooms/views do not starve clicks or GPU frames.
 pub fn change_gap(cost: Duration) -> Duration { cost.clamp(Duration::from_millis(50), Duration::from_millis(500)) }
-/// A view stream with no credential of its own (tests, no pairing registry installed). Fails closed once one is.
-pub async fn socket(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool) -> Result<()> {
-    socket_inner(hub, s, cbor_wanted, String::new(), false, None, false).await
-}
 /// `token` is the verified credential from `require_http_auth` (`AuthGrant.token`).
 /// `z`: the frame codec the request asked for and this hub has (wire/z.rs), None for frames as they are.
-pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token: String, local_view_socket: bool, z: Option<&'static str>, up: bool) -> Result<()> {
+/// `term_text`: the window reads terminal output as a string (`tb=1`, term/frame.rs); one that does not say so gets numbers.
+/// `late`: the window takes answers in another order than it asked (`late=1`, wire/beside.rs).
+pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token: String, local_view_socket: bool, z: Option<&'static str>, up: bool, term_text: bool, late: bool) -> Result<()> {
     let _ = s.set_nodelay(true);
     let mut cfg = WebSocketConfig::default(); cfg.max_message_size = Some(524288); cfg.max_frame_size = Some(524288);
     let (tx, mut rx) = tokio_tungstenite::accept_async_with_config(s, Some(cfg)).await?.split();
@@ -343,7 +346,7 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
     if up { greeting["up"] = json!(1); greeting["upv"] = json!(2); greeting["dict"]=json!(cbor::view_keys::version()); }
     conn.local_view_socket = local_view_socket;
     if local_view_socket { crate::settings::signin_remote::note_local(conn.client) }
-    let mut outbox = hub.attach(conn.client);
+    let mut outbox = hub.attach_as(conn.client, crate::term::frame::Form::Packed { view: up, text: term_text });
     struct Detach(Arc<Hub>, u64); impl Drop for Detach { fn drop(&mut self) { self.0.detach(self.1) } }
     let _detach = Detach(hub.clone(), conn.client);
     // attached first, then admitted: a revoke after this point finds the outbox and closes the stream; before it, the credential no longer holds
@@ -353,11 +356,15 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
     let pack=|c:&Conn,v:&Value| if up {Message::Binary(cbor::encode_view(v))} else {self::pack(c,v)};
     if let Some(info) = hub.view_info_frame() { tx.send(pack(&conn, &info)).await?; }
     let mut changes = hub.changed.subscribe();
+    let mut paras = hub.paras.grew.subscribe();
+    // a new paragraph in the thread this view shows moves no revision (nothing is logged): it is told once, until the view asks again
+    let (mut grew, mut grew_told) = (false, false);
     let mut beat = tokio::time::interval(Duration::from_millis(15000)); beat.tick().await;
     let mut due: Option<tokio::time::Instant> = None;
     let mut cost = Duration::ZERO;
     // the highest revision we already notified this connection about since its last `view.*` reply: avoids spamming duplicate `view.changed` frames while a client has not yet fetched `view.update`
     let mut notified_rev: u64 = 0;
+    let mut beside = beside::Beside::of(late);
     loop {
         tokio::select! {
             m = rx.next() => {
@@ -374,8 +381,9 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
                 let v = match decode(&m) { None => continue, Some(Err(reply)) => { tx.send(pack(&conn, &reply)).await?; continue } Some(Ok(v)) => v };
                 let view_request = v.get("m").and_then(Value::as_str).is_some_and(|m| m.starts_with("view."));
                 let asked = std::time::Instant::now();
-                for f in hub.request(&mut conn, &v).await { tx.send(pack(&conn, &f)).await?; }
-                if view_request { cost = asked.elapsed(); notified_rev = conn.lastrev; due = None; }
+                let out = match beside.as_mut() { Some(b) => b.request(&hub, &mut conn, &v).await, None => hub.request(&mut conn, &v).await };
+                for f in out { tx.send(pack(&conn, &f)).await?; }
+                if view_request { cost = asked.elapsed(); notified_rev = conn.lastrev; due = None; (grew, grew_told) = (false, false); }
                 else if !conn.view_id.is_empty() {
                     // A client's own mutating RPC (turn.start, bots.say, bots.post...) already committed: tell its open view right away instead of waiting `change_gap(cost)`.
                     let rev = hub.revision().await;
@@ -389,11 +397,19 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
             n = changes.recv() => { match n { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if due.is_none() && !conn.view_id.is_empty() { due = Some(tokio::time::Instant::now() + change_gap(cost)) }, Err(_) => return Ok(()) } }
             _ = async { match due { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                 due = None; let rev = hub.revision().await;
-                if rev != conn.lastrev && notified_rev <= conn.lastrev {
+                if (rev != conn.lastrev || grew) && notified_rev <= conn.lastrev && !grew_told {
                     tx.send(pack(&conn, &hub.notice(&conn, rev))).await?;
-                    notified_rev = rev;
+                    notified_rev = rev; grew_told = grew;
                 }
             }
+            p = paras.recv() => {
+                // (a receiver that fell behind may have missed this thread's)
+                if !matches!(&p, Ok(t) if !hub.paras.watched_by(conn.client, t)) && !conn.view_id.is_empty() {
+                    grew = true;
+                    if due.is_none() { due = Some(tokio::time::Instant::now() + change_gap(cost)) }
+                }
+            }
+            late = beside::late(&mut beside) => { for f in late { tx.send(pack(&conn, &f)).await?; } }
             f = outbox.recv() => { let Some(f) = f else { return Ok(()) }; tx.send(match f { hub::Out::Value(v) => pack(&conn, &v), hub::Out::Raw(b) => Message::Binary(b.into()), hub::Out::Close => return Ok(()) }).await?; }
             _ = beat.tick() => { tx.send(pack(&conn, &json!({"t":"hb"}))).await?; }
         }
@@ -491,20 +507,25 @@ pub async fn serve(hub: Arc<Hub>, s: TcpStream) -> Result<()> { serve_with(hub, 
 /// `trusted`: the listener decided this socket's peer is the owner's own device (the tailnet listener, after whois) or loopback
 /// (Accept.local). It reaches handlers as `Req.trusted`; it is never a credential.
 pub async fn serve_with(hub: Arc<Hub>, s: TcpStream, trusted: bool) -> Result<()> {
+    let mut s = s;
+    // a connection kept after a picture (term/shots.rs) comes back here: its next request is any request, through the same door
+    let mut seat: Option<crate::term::shots::Seat> = None;
+    let mut kept = false;
+    loop {
     let mut buf = vec![0u8; 16384];
     let mut tries = 0;
     let (head_len, req) = loop {
-        let n = s.peek(&mut buf).await?; if n == 0 { return Ok(()) }
+        let n = if kept && tries == 0 { match tokio::time::timeout(crate::term::shots::KEPT_IDLE, s.peek(&mut buf)).await { Ok(n) => n?, Err(_) => { s.shutdown().await.ok(); return Ok(()) } } } else { s.peek(&mut buf).await? };
+        if n == 0 { return Ok(()) }
         let mut hs = [httparse::EMPTY_HEADER; 64];
         let mut r = httparse::Request::new(&mut hs);
         match r.parse(&buf[..n]) {
             Ok(httparse::Status::Complete(len)) => break (len, { let mut q = Req::new(r.method.unwrap_or(""), r.path.unwrap_or("/"),
                 r.headers.iter().map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).into_owned())).collect()); q.peer = s.peer_addr().ok(); q.trusted = trusted; q }),
             Ok(httparse::Status::Partial) if n < buf.len() && tries < 200 => { tries += 1; tokio::time::sleep(Duration::from_millis(10)).await }
-            _ => { let mut s = s; s.write_all(&response("400 Bad Request", "text/plain; charset=utf-8", "", b"bad request")).await.ok(); return Ok(()) }
+            _ => { s.write_all(&response("400 Bad Request", "text/plain; charset=utf-8", "", b"bad request")).await.ok(); return Ok(()) }
         }
     };
-    let mut s = s;
     if req.route() == "/far/ws" && req.header("upgrade").eq_ignore_ascii_case("websocket") {
         return crate::net::peerws::accept(hub, s, req, head_len).await;
     }
@@ -528,19 +549,24 @@ pub async fn serve_with(hub: Arc<Hub>, s: TcpStream, trusted: bool) -> Result<()
             s.write_all(&response("400 Bad Request", "text/plain; charset=utf-8", "", b"this hub serves renderer mobile only")).await?; s.shutdown().await.ok(); return Ok(());
         }
         let local = local_view_socket(req.peer.is_some_and(|p| p.ip().is_loopback()), &req.headers);
-        return socket_inner(hub, s, req.param("enc") == "cbor", grant.token, local, z::choose(&req.param("z")), req.param("up") == "1" && req.param("upv") == "2" && req.param("dict")==cbor::view_keys::version()).await;
+        return socket_inner(hub, s, req.param("enc") == "cbor", grant.token, local, z::choose(&req.param("z")), req.param("up") == "1" && req.param("upv") == "2" && req.param("dict")==cbor::view_keys::version(), req.param("tb") == "1", req.param("late") == "1").await;
     }
     let mut sink = vec![0u8; head_len]; s.read_exact(&mut sink).await?;
-    http(&hub, s, req).await
+    match crate::term::shots::answer(&hub, &mut s, &req, &mut seat).await? {
+        crate::term::shots::Answered::Kept => { kept = true; continue }
+        crate::term::shots::Answered::Closed => { s.shutdown().await.ok(); return Ok(()) }
+        crate::term::shots::Answered::No => { drop(seat); return http(&hub, s, req).await }
+    }
+    }
 }
 
-pub fn rejected(e: &str) -> ErrorResponse { let mut r = ErrorResponse::new(Some(e.to_string())); *r.status_mut() = 401.try_into().unwrap(); r }
 
 
 #[cfg(test)]
 mod tests;
 pub(crate) mod json_patch;
 pub mod z;
+pub mod beside;
 #[path = "../../../view_uplink.rs"]
 mod uplink;
 fn uplink_value(b:&[u8])->Option<Value>{cbor::decode(b).ok()}

@@ -30,6 +30,23 @@ struct ShellSnapshot<Section: Codable & Equatable, GroupTo: Codable & Equatable,
     var chips: [DChip]?
 }
 
+/// The open thread and the places read to: the part of the shell snapshot the hub does not know and cannot send again. Kept beside it while the
+/// shell is held back (ShellHold), so that part is never older than a moment; writing the shell takes it away.
+struct SavedPlace: Codable, Equatable {
+    var hub: String
+    var activeThreadId: String?
+    var scrollAnchors: [String: ScrollAnchor]
+}
+
+/// When the shell snapshot may be written again: the first change after a start (or another hub) at once, then one write every `every` seconds.
+struct ShellHold {
+    static let every: TimeInterval = 10
+    private var last: TimeInterval?
+    /// Seconds until the next write; 0: now.
+    func wait(now: TimeInterval) -> TimeInterval { last.map { max(0, $0 + Self.every - now) } ?? 0 }
+    mutating func wrote(now: TimeInterval) { last = now }
+}
+
 /// Per-thread entry snapshot stored independently so cold launch only decodes the active thread (zero 20-thread JSON stall).
 struct ThreadSnapshot: Codable, Equatable {
     var version: Int = 2
@@ -79,6 +96,10 @@ final class SnapshotStore: @unchecked Sendable {
         hubDir(for: hubKey).appendingPathComponent("shell.json")
     }
 
+    func placeURL(for hubKey: String) -> URL {
+        hubDir(for: hubKey).appendingPathComponent("place.json")
+    }
+
     func threadsDir(for hubKey: String) -> URL {
         hubDir(for: hubKey).appendingPathComponent("threads", isDirectory: true)
     }
@@ -96,8 +117,11 @@ final class SnapshotStore: @unchecked Sendable {
         guard !hubKey.isEmpty else { return nil }
         let url = shellURL(for: hubKey)
         guard let data = try? Data(contentsOf: url),
-              let snap = try? JSONDecoder().decode(ShellSnapshot<S, G, W>.self, from: data),
+              var snap = try? JSONDecoder().decode(ShellSnapshot<S, G, W>.self, from: data),
               snap.hub == hubKey else { return nil }
+        if let d = try? Data(contentsOf: placeURL(for: hubKey)), let place = try? JSONDecoder().decode(SavedPlace.self, from: d), place.hub == hubKey {
+            snap.activeThreadId = place.activeThreadId; snap.scrollAnchors = place.scrollAnchors
+        }
         return snap
     }
 
@@ -118,12 +142,21 @@ final class SnapshotStore: @unchecked Sendable {
         onComplete: (@Sendable () -> Void)? = nil
     ) {
         let dir = hubDir(for: snapshot.hub)
-        let url = shellURL(for: snapshot.hub)
+        let url = shellURL(for: snapshot.hub), place = placeURL(for: snapshot.hub)
         ioQueue.async {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
+            if let data = try? JSONEncoder().encode(snapshot), (try? data.write(to: url, options: .atomic)) != nil {
+                try? FileManager.default.removeItem(at: place) // the shell has it, and newer
             }
+            onComplete?()
+        }
+    }
+
+    func savePlaceAsync(_ place: SavedPlace, onComplete: (@Sendable () -> Void)? = nil) {
+        let dir = hubDir(for: place.hub), url = placeURL(for: place.hub)
+        ioQueue.async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(place) { try? data.write(to: url, options: .atomic) }
             onComplete?()
         }
     }
@@ -335,9 +368,7 @@ enum SnapshotReconcile {
         }
 
         let committed = olderPrefix + fresh
-        let committedClientIds = Set(committed.compactMap(\.clientId))
-        let committedIds = Set(committed.map(\.id))
-        let pending = existing.filter { ($0.sending || $0.failed) && !($0.clientId.map(committedClientIds.contains) ?? false) && !committedIds.contains($0.id) }
+        let pending = unsent(existing, in: committed)
 
         let nextOlder: String?
         if preservedOlderCursor {
@@ -350,6 +381,37 @@ enum SnapshotReconcile {
 
         return ThreadMergeResult(entries: committed + pending, older: nextOlder, ids: targetIds)
     }
+
+    /// The rows of `held` still to be sent (or given up as "Not sent"), without those whose message stands in `page`: the hub's entry carries the
+    /// sender's clientId only while the hub remembers the send, but its id is that clientId always.
+    static func unsent(_ held: [DEntry], in page: [DEntry]) -> [DEntry] {
+        let there = Set(page.map(\.id)).union(page.compactMap(\.clientId))
+        return held.filter { ($0.sending || $0.failed) && !there.contains($0.id) && !($0.clientId.map(there.contains) ?? false) }
+    }
+
+    /// One pushed `entry` put into a thread's rows; nil when it changes nothing (an old partial of a finished entry).
+    static func pushed(_ held: [DEntry], _ e: DEntry) -> [DEntry]? {
+        var l = held
+        // my own message, also one already given up as "Not sent": the hub had it all the same
+        let mine = l.firstIndex { ($0.sending || $0.failed) && ($0.clientId == e.clientId && e.clientId != nil || $0.clientId == e.id) }
+        let same = l.firstIndex { $0.id == e.id }
+        if let i = mine {
+            if let s = same, s != i { l[s] = e; l.remove(at: i) } else { l[i] = e }
+        } else if let r = e.replaces, let i = l.firstIndex(where: { $0.id == r }) {
+            // the stream ended: the final message takes the live entry's place (and drops any other copy of itself)
+            l[i] = e
+            var seen = false
+            l = l.filter { x in if x.id == e.id { if seen { return false }; seen = true }; return true }
+        } else if let i = same {
+            // Guard against stale live partial overwriting a committed non-live entry.
+            if !l[i].live && e.live { return nil }
+            l[i] = e
+        } else { l.append(e) }
+        return l
+    }
+
+    /// Where the message of `clientId` still waits for its answer; nil when the hub's own entry took its place meanwhile (then no error is shown).
+    static func waiting(_ held: [DEntry], _ clientId: String) -> Int? { held.firstIndex { $0.sending && $0.clientId == clientId } }
 
     /// Advances the hub-scoped `(epoch, seq)` cursor monotonically.
     /// If `epoch` changes (hub restart), resets `seq` to the new epoch's value.

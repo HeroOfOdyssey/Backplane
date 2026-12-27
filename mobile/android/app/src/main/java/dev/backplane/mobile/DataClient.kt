@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import okhttp3.*
 import okio.source
 import org.json.JSONArray
@@ -14,6 +15,24 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+/** What asks for a picture. A hub with `blobs` serves the file at its own address: without `metaOnly` it also sends the whole file as text, ahead of everything else on the socket. */
+internal fun pictureAsk(p: JSONObject, features: Set<String>): JSONObject = if ("blobs" in features) p.put("metaOnly", true) else p
+
+/** A picture for a row: asked for once on each connection until it is there. When the connection goes, the ask under way is given up, so two never run at once. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <T : Any> untilThere(online: Flow<Boolean>, ask: suspend () -> T?): Flow<T?> =
+    online.distinctUntilChanged().transformLatest { if (it) emit(ask()) }.transformWhile { emit(it); it == null }
+
+/** The answer's bytes, null when it is not a good one. Cancelling (the row is gone, the connection changed) ends the download. */
+internal suspend fun Call.goodBytes(): ByteArray? = suspendCancellableCoroutine { k ->
+    k.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: java.io.IOException) = k.resume(null)
+        override fun onResponse(call: Call, response: Response) = k.resume(runCatching { response.use { if (it.isSuccessful) it.body?.bytes() else null } }.getOrNull())
+    })
+}
 
 // The phone's whole link to a hub, docs/PHONE-DATA.md (data/1): one WebSocket of plain JSON, typed values, a disk cache that paints at launch,
 // deltas for the lists and the open thread only. No engine, no bridge, no server-drawn views. (Same protocol as iOS's DataClient.swift.)
@@ -29,6 +48,11 @@ object DataClient {
     var projects by mutableStateOf<List<DProject>>(emptyList()); private set
     var threads by mutableStateOf<List<DThread>>(emptyList()); private set
     var entries by mutableStateOf<Map<String, List<DEntry>>>(emptyMap()); private set
+    // the open thread's reply as far as it is written (LiveParas.kt): never in `entries`, so never saved, found or read aloud
+    private val live = LiveParas()
+    private var paras by mutableStateOf<Pair<String, List<LivePara>>>("" to emptyList())
+    private fun showParas() { paras = live.thread to live.rows }
+    fun paras(id: String): List<LivePara> = paras.let { (thread, rows) -> if (thread == id) rows else emptyList() }
     /** Mailroom push cards marked read or unread on this phone (by entry id), shown at once; the hub keeps it (`push.ack`, `push.ack_all`) and says the same in the entries it sends next. */
     val pushAcks = mutableStateMapOf<String, Boolean>()
     fun pushAcked(e: DEntry): Boolean = pushAcks[e.id] ?: (e.push?.acked ?: false)
@@ -287,6 +311,7 @@ object DataClient {
         cacheFile(key).delete()
         if (this::snapCache.isInitialized) snapCache.deleteHub(key)
         save(HubList.forget(links, key) { Pairing.key(it) })
+        uploads.forget(key)
         if (key == homeKey) { setHome(""); if (onHome) { leaveHome(); close(); reset(); loadCache(); connect() } }
         if (!current) return
         close(); reset(); loadCache(); needsRepair = false; pairingError = ""
@@ -299,6 +324,7 @@ object DataClient {
         for (l in links) { Pairing.key(l)?.let { cacheFile(it).delete(); if (this::snapCache.isInitialized) snapCache.deleteHub(it) } }
         legacyCacheFile().delete()
         if (this::snapCache.isInitialized) snapCache.clearAll()
+        uploads.forget(null)
         setHome(""); leaveHome(); keepOutbox(Outbox()); links = emptyList(); adding = false; prefs().edit().remove("link").remove("links").apply(); keepHubNames(emptyMap()); reset(clearDisk = true); close(); conn = Conn.OFFLINE; needsRepair = false; pairingError = ""; askLink = null; pairEpoch++
     }
     private var sectionsJson: JSONArray? = null
@@ -370,10 +396,11 @@ object DataClient {
         olderRequests.values.toList().forEach { it.cancel() }
         olderRequests.clear()
         watchdog?.cancel(); reconnect?.cancel()
-        ws?.cancel(); ws = null
+        ws?.cancel(); ws = null; DataVoice.down()
         inflater?.end(); inflater = null
         calls.values.forEach { it.completeExceptionally(Exception(Msg.android_offline_cap)) }; calls.clear()
         listSub = 0; threadSub = 0
+        live.clear(); showParas()
     }
     private fun handleBinary(bytes: ByteArray, g: Int) {
         val inf = inflater
@@ -434,23 +461,24 @@ object DataClient {
         // Do not tear down a WebSocket that init() just opened, or start a second connect before frame-0 post-frame finishes.
         if (!postFrameDone && listsLoaded) return
         if (conn == Conn.CONNECTING && silentMs < 5_000L) return
-        if (link != null && (conn != Conn.ONLINE || silentMs > 15_000L)) {
+        if (link != null && (conn != Conn.ONLINE || silentMs > 15_000L && !DataVoice.dictating)) {
             connect()
         } else if (link != null) {
             sendDeskLook(force = false); startLookBeat()
             val g = gen
             scope.launch {
                 // Fast liveness probe: detect silently suspended NAT/Tailscale sockets within 2.5s instead of waiting 40s for watchdog.
-                val alive = runCatching {
-                    withTimeout(2_500L) {
+                val asked = async {
+                    runCatching {
                         when {
                             has("look") -> call("desk.look", JSONObject().put("thread", open ?: "").put("focused", true))
                             has("push") -> call("push.state")
                             else -> null
                         }
-                    }
-                    true
-                }.getOrDefault(false)
+                    }.isSuccess
+                }
+                val alive = ComeBack.answers({ ms -> withTimeoutOrNull(ms) { asked.join() } }, { asked.isCompleted }, { DataVoice.dictating }) && asked.await()
+                asked.cancel()
                 if (!alive && g == gen && conn == Conn.ONLINE) {
                     wakeLog("foreground_probe_timeout", "reconnecting")
                     connect()
@@ -508,7 +536,7 @@ object DataClient {
                 notice = HubRescue.notice(o.optJSONObject("notice"))
                 heardMigrating(o.optJSONObject("migrating"))
                 commands = o.optJSONArray("commands")?.let { a -> (0 until a.length()).map { val w = a.getJSONObject(it); Word(w.optString("word"), w.optString("label"), w.optString("desc")) } } ?: emptyList()
-                conn = Conn.ONLINE; olderFailed = emptySet(); failure = ""; backoff = 250; plots.reset(); DataVoice.connected()
+                conn = Conn.ONLINE; hubLine.back(); uploads.wake(); olderFailed = emptySet(); failure = ""; backoff = 250; plots.reset(); DataVoice.connected()
                 restarting = null; heardBack(o.optString("hubBack"))
                 if (!onHome) downSince = 0L
                 val wsMs = if (wakeStartMs > 0L) android.os.SystemClock.elapsedRealtime() - wakeStartMs else 0L
@@ -524,7 +552,7 @@ object DataClient {
             "reply" -> {
                 val d = calls.remove(o.optInt("id", -1)) ?: return
                 if (o.optBoolean("ok")) d.complete(o.optJSONObject("result") ?: JSONObject())
-                else { val e = o.opt("error"); d.completeExceptionally(Refused(if (e is JSONObject) e.optString("message", e.optString("code")) else e?.toString() ?: Msg.android_hub_refused)) }
+                else { val e = o.opt("error"); d.completeExceptionally(Refused(if (e is JSONObject) e.optString("message", e.optString("code")) else e?.toString() ?: Msg.android_hub_refused, o.optString("errorCode"))) }
             }
             "streamer" -> heardStreamer(o.opt("on") as? Boolean)
             "d" -> push(o)
@@ -539,6 +567,7 @@ object DataClient {
             "info" -> o.optJSONObject("info")?.let { info ->
                 browserPanes.forEach { it.receive(info) }
                 if (info.has("hub.offer")) heardOffer(info.optString("hub.offer"))
+                if (info.has("hub.notice")) heardNotice(HubRescue.noticeInfo(info.optString("hub.notice")))
                 if (info.has("hub.back")) heardBack(info.optString("hub.back"))
                 if (info.has("provider.notice")) noProvider = DNoProvider.of(info.opt("provider.notice"))
                 heardMgmt(info)
@@ -642,7 +671,7 @@ object DataClient {
     }
 
     /** the hub answered ok:false: it said no (any other failure of a call is the socket's) */
-    class Refused(message: String) : Exception(message)
+    class Refused(message: String, val code: String = "") : Exception(message)
     suspend fun call(m: String, p: JSONObject = JSONObject()): JSONObject {
         val w = ws
         if (conn == Conn.OFFLINE || w == null) throw Exception(Msg.android_offline_cap)
@@ -655,6 +684,7 @@ object DataClient {
     // ---- sync
     private fun handleDeletedActiveThread(id: String) {
         if (open == id) open = null
+        live.leave(id); showParas()
         val s = threadSub; threadSub = 0
         if (s != 0 && conn == Conn.ONLINE) scope.launch { runCatching { call("unsubscribe", JSONObject().put("sub", s)) } }
         forgetThread(id)
@@ -1179,21 +1209,27 @@ object DataClient {
         val tSeq = threadSeqs[id] ?: 0L
         val canSeq = !unknown && tSeq > 0L && hubEpoch.isNotEmpty() && (entries[id]?.isNotEmpty() == true)
         if (canSeq) params.put("sinceSeq", tSeq).put("epoch", hubEpoch)
+        val ask = if (has("paras")) live.ask(id).also { params.put("paras", 1); showParas() } else 0
         val r = try {
             call("thread.open", params)
         } catch (e: Refused) {
+            live.failed(ask)
             // Active thread deleted while offline (Reply Order B): only close/purge on explicit unknown/deleted refusal.
             if (g == gen && open == id && SnapshotCache.isUnknownThreadError(e.message)) handleDeletedActiveThread(id)
             return
         } catch (_: Exception) {
+            live.failed(ask)
             return
         }
         val sub = r.optInt("sub", 0)
         if (g != gen || open != id || id in deletedThreads) {
+            live.failed(ask)
             if (sub != 0) runCatching { call("unsubscribe", JSONObject().put("sub", sub)) }
             return
         }
         if (sub != 0) threadSub = sub
+        // with the entries below: no suspension between the two, so one frame shows both
+        if (ask != 0) { live.answer(ask, sub, r.optJSONArray("paras")); showParas() }
         val prevThreadSeq = threadSeqs[id] ?: 0L
         r.optLong("seq", 0L).takeIf { it > 0L }?.let { s ->
             if (s > prevThreadSeq) threadSeqs[id] = s
@@ -1263,7 +1299,7 @@ object DataClient {
                 val r = runCatching { call("thread.entries", JSONObject().put("thread", id).put("limit", 40)) }.getOrNull() ?: return@launch
                 if (g != gen || id == open || id in deletedThreads) return@launch
                 val fresh = parseEntries(r.optJSONArray("entries"))
-                val pending = (entries[id] ?: emptyList()).filter { (it.sending || it.failed) && fresh.none { f -> f.clientId != null && f.clientId == it.clientId } }
+                val pending = SnapshotCache.unsent(entries[id] ?: emptyList(), fresh)
                 entries = entries + (id to fresh + pending)
                 older = if (r.isNull("next")) older - id else older + (id to r.optString("next"))
                 olderUnknown.remove(id); pageStart(id, fresh.firstOrNull()?.id, older[id])
@@ -1274,6 +1310,7 @@ object DataClient {
         olderRequests.remove(id)?.cancel()
         olderFailed = olderFailed - id
         if (open == id) open = null
+        live.leave(id); showParas()
         saveThreadNow(id)
         sendDeskLook(force = false)
         val s = threadSub; threadSub = 0
@@ -1318,7 +1355,7 @@ object DataClient {
         val r = runCatching { call("thread.entries", JSONObject().put("thread", id).put("limit", 40)) }.getOrNull() ?: return
         if (g != gen || id in deletedThreads) return
         val fresh = parseEntries(r.optJSONArray("entries"))
-        val pending = (entries[id] ?: emptyList()).filter { (it.sending || it.failed) && fresh.none { f -> f.clientId != null && f.clientId == it.clientId } }
+        val pending = SnapshotCache.unsent(entries[id] ?: emptyList(), fresh)
         entries = entries + (id to fresh + pending)
         older = if (r.isNull("next")) older - id else older + (id to r.optString("next"))
         olderUnknown.remove(id); pageStart(id, fresh.firstOrNull()?.id, older[id])
@@ -1393,7 +1430,8 @@ object DataClient {
             }
             "project.removed" -> { val id = o.optString("id"); projects = projects.filter { it.id != id }; save() }
             "project" -> o.optJSONObject("project")?.let { val p = parseProject(it); projects = (projects.filter { x -> x.id != p.id } + p).sortedByDescending { x -> x.updatedAt }; save() }
-            "entry" -> { flushTextDeltas(); o.optJSONObject("entry")?.let { put(parseEntry(it), o.optString("thread")) } }
+            "entry" -> { flushTextDeltas(); o.optJSONObject("entry")?.let { put(parseEntry(it), o.optString("thread")) }; live.push(o); showParas() } // the message, and the rows it replaces gone: one change
+            "paras" -> { live.push(o); showParas() }
             // feature `delete`: the hub deleted a message of an open thread, or a room's post (the room's page reads its posts again)
             "entry.removed" -> { flushTextDeltas(); dropEntry(o.optString("thread"), o.optString("id")) }
             "room.post.removed" -> roomPostsMoved++
@@ -1457,7 +1495,8 @@ object DataClient {
         sendError = sendError - tid; replying = replying - tid
         // no socket (or older ones still waiting): into the outbox, in order behind them; a turn running is no reason to wait (the hub takes it at once)
         val hub = hubKey()
-        if (images.isEmpty() && hub != null && (conn != Conn.ONLINE || outbox.next(hub) != null)) {
+        // (behind a message whose pictures still go up too: that may take minutes, and on disk it outlives the app)
+        if (images.isEmpty() && hub != null && (conn != Conn.ONLINE || outbox.next(hub) != null || tid in lanes.busy)) {
             keepOutbox(outbox.push(hub, tid, t, cid, rp)); setDraft(tid, ""); fields[tid] = TextFieldValue("")
             if (conn == Conn.ONLINE) { val g = gen; scope.launch { flushOutbox(g) } }
             return cid
@@ -1467,7 +1506,11 @@ object DataClient {
             refs = pillRefs(tid).let { known -> SkillPills.pillTokens(words).mapNotNull { known[it.word] }.distinct() })
         entries = entries + (tid to (entries[tid] ?: emptyList()) + local)
         setDraft(tid, ""); fields[tid] = TextFieldValue("")
-        scope.launch { deliver(tid, t, cid, images, voice, rp) }
+        if (images.isEmpty()) scope.launch { deliver(tid, t, cid, images, voice, rp) }
+        else {
+            val older = outbox.items.filter { it.hub == hub && it.thread == tid }.map { it.clientId }
+            lanes.add(tid, { takeUploads(tid, images) }) { up -> if (hub != null) sendOlder(hub, older, up != null); deliver(tid, t, cid, images, voice, rp, up, hub) }
+        }
         return cid
     }
     /** Reply on a message (feature `reply`): per thread, the message the composer's strip answers, until the send or its ×; `replyFocus` moves when one is picked */
@@ -1487,35 +1530,89 @@ object DataClient {
     fun retry(tid: String, e: DEntry) {
         val cid = e.clientId ?: return
         entries = entries + (tid to (entries[tid] ?: emptyList()).map { if (it.id == e.id) it.copy(sending = true, failed = false) else it })
-        scope.launch { deliver(tid, e.text, cid, e.localImages, reply = e.replyParam) }
+        val hub = hubKey()
+        if (e.localImages.isEmpty()) scope.launch { deliver(tid, e.text, cid, e.localImages, reply = e.replyParam) }
+        else lanes.add(tid, { takeUploads(tid, e.localImages) }) { up -> deliver(tid, e.text, cid, e.localImages, reply = e.replyParam, up = up, hub = hub) }
     }
     /** Pictures as `message.send` and `thread.create` take them: name, mime and the bytes in base64. */
     private fun attachmentsJson(images: List<ByteArray>) = JSONArray(images.mapIndexed { i, b ->
-        val ext = when {
-            b.size >= 8 && b[0] == 0x89.toByte() && String(b, 1, 3, Charsets.US_ASCII) == "PNG" -> "png"
-            b.size >= 12 && String(b, 8, 4, Charsets.US_ASCII) == "WEBP" -> "webp"
-            else -> GifFormat.extOf(b)
+        val (ext, mime) = PictureUploads.kind(b)
+        JSONObject().put("name", PictureUploads.name(i, ext)).put("mime", mime).put("data", android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP)) })
+    // ---- pictures of a draft go up while it is written (feature `attachPictures`, PictureUploads.kt); an older hub gets them inside the message
+    private val hubLine = object : PictureUploads.Line {
+        private val client by lazy { http.newBuilder().callTimeout(60, TimeUnit.SECONDS).build() }
+        private var piece: okhttp3.Call? = null
+        /** a new socket: a piece still on the old line may hang there for long, it is asked for anew */
+        fun back() { piece?.cancel() }
+        override suspend fun post(u: PictureUpload, at: Int, piece: ByteArray, drop: Boolean): PictureUploads.Answer {
+            val l = link?.takeIf { hubKey() == u.hub } ?: throw java.io.IOException("another hub")
+            val e = { s: String -> android.net.Uri.encode(s) }
+            val q = "thread=${e(u.thread)}&key=${u.key}&name=${e(u.name)}&mime=${e(u.mime)}" + if (drop) "&drop=1" else "&of=${u.bytes.size}&at=$at"
+            val rb = Request.Builder().url(Pairing.http(l, "/attach", q, token = false) ?: throw java.io.IOException("no address"))
+                .post(okhttp3.RequestBody.run { piece.toRequestBody() })
+            Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
+            val c = client.newCall(rb.build()); if (!drop) this.piece = c
+            try {
+                return withContext(Dispatchers.IO) { runInterruptible { c.execute().use { r ->
+                    val j = runCatching { JSONObject(r.body?.string().orEmpty()) }.getOrNull()
+                    PictureUploads.Answer(r.code, if (j?.has("have") == true) j.optInt("have") else null)
+                } } }
+            } catch (x: CancellationException) { c.cancel(); throw x }
         }
-        val name = if (ext == "gif") "image-${i + 1}.gif" else "photo-${i + 1}.$ext"
-        val mime = if (ext == "jpg") "image/jpeg" else "image/$ext"
-        JSONObject().put("name", name).put("mime", mime).put("data", android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP)) })
-    private suspend fun deliver(tid: String, text: String, cid: String, images: List<ByteArray>, voice: JSONObject? = null, reply: Map<String, String>? = null) {
-        try {
+        override suspend fun pause(ms: Long) { val g = gen; val end = now() + ms; while (now() < end && !(gen != g && conn == Conn.ONLINE)) delay(250) }
+        override fun now() = android.os.SystemClock.elapsedRealtime()
+    }
+    private val uploads by lazy { PictureUploads(scope, hubLine, { hubKey().orEmpty() }) }
+    /** The composer's pictures changed: new ones start, those taken out end. */
+    fun picturesOfDraft(tid: String, images: List<ByteArray>) { if (has("attachPictures")) uploads.draft(tid, images) }
+    private fun takeUploads(tid: String, images: List<ByteArray>) = if (images.isNotEmpty() && has("attachPictures")) uploads.take(tid, images) else null
+    private val lanes by lazy { SendLanes(scope) { if (conn == Conn.ONLINE) { val g = gen; scope.launch { flushOutbox(g) } } } }
+    private fun at(hub: String?) = conn == Conn.ONLINE && hubKey() == hub
+    /** Texts written before a message with pictures, still in the outbox: they go first. `wait`: false when the pictures travel inside the message, which does not wait for a line either. */
+    private suspend fun sendOlder(hub: String, ids: List<String>, wait: Boolean) {
+        for (id in ids) { val again = SendAgain(); while (true) {
+            if (!at(hub)) { if (!wait) return; delay(1_000); if (links.none { Pairing.key(it) == hub }) return; continue }
+            val it = outbox.item(id) ?: break
+            if (sendKept(it)) break
+            if (at(hub)) delay(again.next() ?: break)
+        } }
+    }
+    /** `up`: the pictures by their keys; null: inside the message. Only a message without picture bytes is sent again by itself. */
+    private suspend fun deliver(tid: String, text: String, cid: String, images: List<ByteArray>, voice: JSONObject? = null, reply: Map<String, String>? = null, up: List<PictureUpload>? = null, hub: String? = hubKey()) {
+        var keys = up; var gone = false; val again = SendAgain()
+        try { while (true) { try {
+            keys?.forEach { it.settled() }
+            if (keys?.any { it.state == PictureUpload.State.GONE } == true) return // its hub is forgotten
+            if (keys?.any { it.state != PictureUpload.State.THERE } == true) keys = null
+            if (keys == null && hubKey() != hub) throw Exception(Msg.android_offline_cap) // never to another hub
+            deliverOnce(tid, text, cid, images, voice, reply, keys); return
+        } catch (e: Refused) {
+            if (e.code == "attachment.gone" && !gone && keys != null) { gone = true; keys.forEach(uploads::again) } else throw e
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            if (keys == null) throw e
+            if (at(hub)) delay(again.next() ?: throw e)
+            while (!at(hub) && keys.none { it.state == PictureUpload.State.GONE }) delay(1_000)
+        } } } catch (e: CancellationException) { throw e } catch (e: Exception) { notDelivered(tid, text, cid, images, reply, e) } finally { up?.let(uploads::release) }
+    }
+    private suspend fun deliverOnce(tid: String, text: String, cid: String, images: List<ByteArray>, voice: JSONObject?, reply: Map<String, String>?, keys: List<PictureUpload>?) {
             val p = JSONObject().put("thread", tid).put("text", text).put("clientId", cid)
             if (voice != null) p.put("voice", voice)
             if (reply != null) p.put("replyTo", JSONObject(reply))
-            if (images.isNotEmpty()) p.put("attachments", attachmentsJson(images))
+            if (keys != null) p.put("attachments", JSONArray(keys.map { JSONObject().put("key", it.key).put("name", it.name).put("mime", it.mime).put("bytes", it.bytes.size) }))
+            else if (images.isNotEmpty()) p.put("attachments", attachmentsJson(images))
             val r = call("message.send", p)
             val e = r.optJSONObject("entry")?.let(::parseEntry)
             // the pictures sent stay on this phone under the hub's ids: no fetch for what we just sent
             e?.attachments?.forEachIndexed { i, a -> if (i < images.size) pictures.put(a.id, images[i]) }
             e?.let { put(it, tid) }
             if (has("queue")) runCatching { loadQueue(tid) } // a far thread's message may be held (Sending/Unsent)
-        } catch (e: Refused) {
+    }
+    private fun notDelivered(tid: String, text: String, cid: String, images: List<ByteArray>, reply: Map<String, String>?, e: Exception) {
+        if (e is Refused) {
             // the hub said no: the words come back to the draft, with why
             entries = entries + (tid to (entries[tid] ?: emptyList()).filter { it.clientId != cid || !it.sending })
             refused(tid, text, e.message ?: Msg.android_hub_refused, reply)
-        } catch (e: Exception) {
+        } else {
             // the socket went: a text-only message waits in the outbox (sent again with the same clientId, so it posts once)
             val hub = hubKey()
             if (images.isEmpty() && hub != null) {
@@ -1553,23 +1650,27 @@ object DataClient {
         val t = if (d.isBlank()) text else d.trimEnd() + "\n\n" + text
         setField(tid, TextFieldValue(t, androidx.compose.ui.text.TextRange(t.length)), typed = false)
     }
+    /** One of the outbox to the hub. False: no answer, it stays. */
+    private suspend fun sendKept(it: OItem): Boolean {
+        try {
+            val p = JSONObject().put("thread", it.thread).put("text", it.text).put("clientId", it.clientId)
+            it.replyTo?.let { r -> p.put("replyTo", JSONObject(r)) }
+            val r = call("message.send", p)
+            keepOutbox(outbox.sent(it.clientId))
+            r.optJSONObject("entry")?.let(::parseEntry)?.let { e -> put(e, it.thread) }
+            if (has("queue")) runCatching { loadQueue(it.thread) }
+        } catch (e: Refused) {
+            keepOutbox(outbox.remove(it.clientId)); refused(it.thread, it.text, e.message ?: Msg.android_hub_refused, it.replyTo)
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { return false }
+        return true
+    }
     private suspend fun flushOutbox(g: Int) {
         if (flushing) return
         flushing = true
         try {
             while (g == gen && conn == Conn.ONLINE) {
                 val hub = hubKey() ?: break
-                val it = outbox.next(hub) ?: break
-                try {
-                    val p = JSONObject().put("thread", it.thread).put("text", it.text).put("clientId", it.clientId)
-                    it.replyTo?.let { r -> p.put("replyTo", JSONObject(r)) }
-                    val r = call("message.send", p)
-                    keepOutbox(outbox.sent(it.clientId))
-                    r.optJSONObject("entry")?.let(::parseEntry)?.let { e -> put(e, it.thread) }
-                    if (has("queue")) runCatching { loadQueue(it.thread) }
-                } catch (e: Refused) {
-                    keepOutbox(outbox.remove(it.clientId)); refused(it.thread, it.text, e.message ?: Msg.android_hub_refused, it.replyTo)
-                } catch (e: Exception) { break } // the socket went again: the rest waits for the next connect
+                if (!sendKept(outbox.next(hub, lanes.busy) ?: break)) break // the socket went again: the rest waits for the next connect
             }
         } finally { flushing = false }
     }
@@ -1981,7 +2082,6 @@ object DataClient {
     suspend fun botDelete(bot: String) { call("bot.delete", JSONObject().put("bot", bot)); loadBots() }
     /** Delete room (`room.delete`; the row asked first), and the list is read again. */
     suspend fun roomDelete(room: String) { call("room.delete", JSONObject().put("room", room)); loadBots() }
-    suspend fun botSay(bot: String, text: String) { call("bot.say", JSONObject().put("bot", bot).put("text", text).put("clientId", UUID.randomUUID().toString())) }
 
     // alerts: only what the hub's gate lets through reaches here (native/host/src/push): all transports share one renderer
     private val alertTag get() = PhonePush.tag(usingKey)
@@ -2083,7 +2183,6 @@ object DataClient {
     }
     suspend fun bomEdit(refs: List<String>, field: String, value: String): JSONObject =
         call("mgmt.bom.edit", JSONObject().put("project", mgmtProject).put("refs", org.json.JSONArray(refs)).put("field", field).put("value", value))
-    suspend fun lifePart(key: String): JSONObject = call("mgmt.life.part", JSONObject().put("project", mgmtProject).put("key", key))
     suspend fun checksFix(id: String): String = call("kicad.checks.fix", JSONObject().put("project", mgmtProject).put("id", id)).optString("text")
     suspend fun checksFocus(id: String) { call("kicad.checks.focus", JSONObject().put("project", mgmtProject).put("id", id)) }
     suspend fun planGet(pro: String, board: Boolean = true): JSONObject =
@@ -2136,12 +2235,42 @@ object DataClient {
         val r = call("limits.get", JSONObject().put("editors", true))
         return EditorsConfig(r.optString("edaBackend").ifEmpty { "auto" }, r.optString("tscircuitCli"))
     }
-    suspend fun labsConfig(): Pair<Boolean, Boolean> {
-        val r = call("limits.get", JSONObject())
-        return r.optBoolean("kicadCodeSupported") to r.optBoolean("kicadCode")
+    data class LabsConfig(val kicadCodeSupported: Boolean, val kicadCode: Boolean, val blood: BloodOffer?)
+    private fun parseBloodButtons(arr: org.json.JSONArray?): List<BloodButton> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            BloodButton(o.optString("label"), o.optString("action"), o.optString("value"))
+        }
+    }
+    private fun parseBloodOffer(o: JSONObject?): BloodOffer? {
+        if (o == null) return null
+        val conf = o.optJSONObject("confirmation")
+        val confBtns = parseBloodButtons(conf?.optJSONArray("buttons"))
+        val installBtn = confBtns.firstOrNull { it.action == "kicad-blood-install" }
+        return BloodOffer(
+            label = o.optString("label"),
+            note = o.optString("note"),
+            active = o.optBoolean("active", false),
+            running = o.optBoolean("running", false),
+            buttons = parseBloodButtons(o.optJSONArray("buttons")),
+            confirmNote = conf?.optString("note").orEmpty(),
+            confirmVersion = installBtn?.value.orEmpty(),
+            confirmLabel = installBtn?.label.orEmpty(),
+        )
+    }
+    suspend fun labsConfig(): LabsConfig {
+        val r = call("limits.get", JSONObject().put("labs", true))
+        return LabsConfig(r.optBoolean("kicadCodeSupported"), r.optBoolean("kicadCode"), parseBloodOffer(r.optJSONObject("blood")))
     }
     suspend fun setKicadCode(enabled: Boolean) {
         call("limits.set", JSONObject().put("key", "labs.kicad_code").put("value", if (enabled) "on" else "off"))
+    }
+    suspend fun setKicadEngine(value: String) {
+        call("limits.set", JSONObject().put("key", "kicad.engine").put("value", value))
+    }
+    suspend fun installBlood(version: String) {
+        call("kicad.blood.install", JSONObject().put("version", version).put("consent", true))
     }
     suspend fun setEdaBackend(value: String) {
         call("limits.set", JSONObject().put("key", "eda.backend").put("value", value))
@@ -2160,10 +2289,12 @@ object DataClient {
     suspend fun stopWatchAwait(tid: String) { runCatching { call("viewer.watch", JSONObject().put("thread", tid).put("kind", "")) } }
     /** A viewer (tab, file, thread) opens: the last one's plots go at once and late ones for it are dropped (PlotStore.begin/shown);
      *  a 3D view shows its own cached model once the hub names that model's file among the view's. A stop changes nothing here. */
-    /** One sheet of the schematic on show: its depth in the hierarchy, whether it has no sheets of its own, its name and its file. */
-    data class Sheet(val depth: Int, val leaf: Boolean, val name: String, val file: String)
+    /** One sheet of the schematic on show: its depth in the hierarchy, whether it has no sheets of its own, its name, file, and pre-order ordinal for multi-instance sheets. */
+    data class Sheet(val depth: Int, val leaf: Boolean, val name: String, val file: String, val ordinal: Int = 0) {
+        val id: String get() = "$file|$ordinal"
+    }
     /** The rows of a `sheets` message: `depth TAB leaf TAB name TAB file` a line (the desktop's plot.rs `sheet_rows`). */
-    fun parseSheets(rows: String): List<Sheet> = rows.lines().mapNotNull { l -> val f = l.split('\t'); if (f.size < 4) null else Sheet(f[0].toIntOrNull() ?: 0, f[1] == "1", f[2], f[3]) }
+    fun parseSheets(rows: String): List<Sheet> = parseSheetRows(rows)
     var sheets by mutableStateOf<List<Sheet>>(emptyList())
     private var sheetsGen = 0L
     suspend fun watch(tid: String, kind: String, path: String = "", board: String = "", tree: String = "") {
@@ -2174,7 +2305,7 @@ object DataClient {
         val keptChunks = if (sendKeptChunks) {
             withContext(Dispatchers.Main) { plots.keptChunkHashes() }
         } else emptyList()
-        val r = try { call("viewer.watch", JSONObject().put("thread", tid).put("kind", kind).apply { if (path.isNotEmpty()) put("path", path); if (kept.isNotEmpty()) put("kept", kept); if (sendKeptChunks) put("keptChunks", JSONArray(keptChunks)); if (board.isNotEmpty()) put("board", board); if (tree.isNotEmpty()) put("tree", tree) }) }
+        val r = try { call("viewer.watch", JSONObject().put("thread", tid).put("kind", kind).apply { if (kind == "schematic") put("sheets", true); if (path.isNotEmpty()) put("path", path); if (kept.isNotEmpty()) put("kept", kept); if (sendKeptChunks) put("keptChunks", JSONArray(keptChunks)); if (board.isNotEmpty()) put("board", board); if (tree.isNotEmpty()) put("tree", tree) }) }
             catch (e: Exception) { if (kind.isNotEmpty()) withContext(Dispatchers.Main) { plots.failed(serial) }; throw e }
         if (kind.isEmpty()) return
         val keys = r.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
@@ -2200,8 +2331,7 @@ object DataClient {
     data class Entry(val dir: Boolean, val size: Long, val name: String)
     suspend fun entries(tid: String, path: String): List<Entry> = call("files.entries", JSONObject().put("thread", tid).put("path", path)).optJSONArray("entries")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Entry(it.optBoolean("dir"), it.optLong("size"), it.optString("name")) } } ?: emptyList()
     data class Mech(val parts: List<String>, val renders: List<String>)
-    private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
-    suspend fun mech(tid: String): Mech { val r = call("mech.list", JSONObject().put("thread", tid)); return Mech(strings(r.optJSONArray("parts")), strings(r.optJSONArray("renders"))) }
+    suspend fun mech(tid: String): Mech { val r = call("mech.list", JSONObject().put("thread", tid)); return Mech(r.optJSONArray("parts").strictStrings(), r.optJSONArray("renders").strictStrings()) }
     data class SolidCraftWebStatus(val installed: Boolean, val version: String, val size: Long, val installing: Boolean, val copy: Boolean, val state: String, val note: String, val done: Long, val total: Long)
     private fun parseSolidCraftWeb(r: JSONObject): SolidCraftWebStatus {
         val inst = r.optJSONObject("install")
@@ -2228,12 +2358,15 @@ object DataClient {
         return Triple(url, origin, tok)
     }
     suspend fun browser(tid: String, op: String, extra: JSONObject.() -> Unit = {}) { call("browser", JSONObject().put("thread", tid).put("op", op).apply(extra)) }
-    private fun httpGet(path: String, query: String, owner: String? = link, expectedSize: Long? = null): ByteArray? = runCatching {
+    private fun httpCall(path: String, query: String, owner: String?): Call? {
         val l = owner ?: return null
         val u = Pairing.http(l, path, query, token = false) ?: return null
         val rb = Request.Builder().url(u)
         Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
-        http.newCall(rb.build()).execute().use { r ->
+        return http.newCall(rb.build())
+    }
+    private fun httpGet(path: String, query: String, owner: String? = link, expectedSize: Long? = null): ByteArray? = runCatching {
+        (httpCall(path, query, owner) ?: return null).execute().use { r ->
             if (!r.isSuccessful) return@use null
             val body = r.body ?: return@use null
             if (expectedSize == null) return@use body.bytes()
@@ -2365,12 +2498,16 @@ object DataClient {
     private val pictures = object : android.util.LruCache<String, ByteArray>(16 shl 20) { override fun sizeOf(k: String, v: ByteArray) = v.size }
     internal fun httpGetBlob(path: String, owner: String? = link): ByteArray? =
         if (path.startsWith("/blob/")) httpGet(path, "", owner) else null
+    private suspend fun blob(path: String, owner: String? = link): ByteArray? =
+        if (path.startsWith("/blob/")) runCatching { httpCall(path, "", owner) }.getOrNull()?.goodBytes() else null
+    /** A picture the person sent, when it is still in memory (also without a connection). */
+    fun pictureKept(id: String): ByteArray? = pictures.get(id)
     suspend fun picture(id: String): ByteArray? {
         pictures.get(id)?.let { return it }
-        val params = JSONObject().put("id", id).apply { if (has("blobs")) put("metaOnly", true) }
+        val params = pictureAsk(JSONObject().put("id", id), features)
         val r = runCatching { call("attachment.get", params) }.getOrNull() ?: return null
         val blob = r.optString("blob")
-        val b = (if (blob.startsWith("/blob/")) withContext(Dispatchers.IO) { httpGetBlob(blob) } else null)
+        val b = blob(blob)
             ?: r.optString("data").takeIf { it.isNotEmpty() }?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
             ?: return null
         pictures.put(id, b); return b
@@ -2394,7 +2531,7 @@ object DataClient {
         val owner = link ?: return null
         val key = "mi:${hubKey()}\n$entry\n$path"
         pictures.get(key)?.let { return ReplyPicture(it) }
-        val params = JSONObject().put("entry", entry).put("path", path).apply { if (has("blobs")) put("metaOnly", true) }
+        val params = pictureAsk(JSONObject().put("entry", entry).put("path", path), features)
         val r = try {
             call("message.image", params)
         } catch (e: Refused) {
@@ -2408,7 +2545,7 @@ object DataClient {
         }
         if (link != owner) return null
         val blob = r.optString("blob")
-        val b = (if (blob.startsWith("/blob/")) withContext(Dispatchers.IO) { httpGetBlob(blob, owner) } else null)
+        val b = blob(blob, owner)
             ?: r.optString("data").takeIf { it.isNotEmpty() }?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
             ?: return null
         if (link != owner) return null

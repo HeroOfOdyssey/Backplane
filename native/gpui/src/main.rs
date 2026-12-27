@@ -5,13 +5,19 @@
 #[macro_use] mod devprof_macros; #[cfg(feature = "dev-profile")] mod devprof;
 #[path = "../../build_version.rs"] mod build_version;
 mod art;
+mod closing;
 mod delta;
 #[path = "../../json_budget.rs"]
 mod json_budget;
 mod hub;
+mod reconnect;
 mod i18n;
 #[cfg(test)]
 mod i18n_scan;
+#[cfg(all(test, target_os = "linux"))]
+mod shape_plans;
+#[cfg(all(test, target_os = "linux"))]
+mod paragraphs;
 #[cfg(test)]
 mod tmp;
 mod input;
@@ -64,23 +70,11 @@ use script::{Pending,Step};
 use hub::{Command,Event};
 actions!(backplane,[Send,ClosePopup,CopySelection,SelectAllKey,ToggleSidebarKey,FocusSearchKey,OpenPaletteKey,FindInThreadKey]);
 pub struct Backplane { pub pair:Option<screens::pair::Ui>, pub paired:bool, /** the hubs this device knows (the first is in use) */ pub hubs:Vec<hubs::Hub>, /** the sidebar picker's menu is open */ pub hub_menu:bool, /** this window has a hub to go back to from the pairing form */ pub has_hub:bool,
-    pub input:Entity<screens::composer::Composer>, data:Value, status:String, error:String, note:String,
+    pub input:Entity<screens::composer::Composer>, data:Value, status:String, /** when a connection that was up was lost, until it is back: drawn once it lasts (reconnect.rs `quiet`) */ lost:Option<Instant>, error:String, note:String,
     tx:tokio::sync::mpsc::Sender<Command>, selected:String,
     drafts:HashMap<String,String>, started:Instant, usable:bool,
     /** a message sent via `Command::Send` and not yet answered by the hub: `(thread, text, echo_id)` */ sent_wait:Option<(String,String,Option<String>)>,
     first_frame:bool, script_done:bool, pub timeline:ListState, pub cats:art::Cats, pub links_sent:bool, pub links_last:String, pub sidebar_open:bool, pub models_pending:bool, pub local:local::Local, pub project_page:Option<String>, pub arm_new:Option<(Instant,std::collections::HashSet<String>)>, pub echo_seq:u64, thread_cache:ThreadCache, pub thread_source:&'static str, pub confirm:Option<(String,Instant)>, pub ack_pending:Option<(String,Instant)>, pub recording:Option<(String,Vec<f64>)>, pub ui_epoch:u64, pub controls:Vec<script::CtlEntry>, pub ctl_last:String, pub probes_last:String, pub last_layout:String, /** a script step that needs the window: "model" opens the model menu, "escape" closes the top popup (script.rs frame_marks) */ pub win_op:Option<&'static str>, pub wake_at:Option<Instant>, pub reconnected:bool, pub had_hello:bool, pub hub_update_timer:bool, pub app_update_timer:bool, pub hub_upd_ready:bool, pub click_info:Option<(String,String)>, pub timing:Option<hub::Timing>, pub applied_at:Option<Instant>, pub apply_ms:f64, pub render_us:u64, swatches:bool, gallery:bool, fonts:bool, theme_override:Option<bool>,  script_window:AnyWindowHandle, steps:VecDeque<Step>, pending:Option<Pending>, seq:u64, want_focus:bool, script_total:usize, screens:screens::Screens,
-}
-fn pager_row(cx:&mut Context<Backplane>,id:String,pager:&Value,light:bool)->Option<AnyElement> {let c=|name:&str|theme::color(light,name);
-    let mut row=div().flex().gap_2().px_3().py_1().text_size(crate::scale::tpx(11.));let mut any=false;
-    for (name,key) in [("Newer","previous"),("Older","next")] {
-        let control=&pager[key];
-        if let Some(value)=control["value"].as_str() {
-            any=true;let value=value.to_string();let label=format!("{} ({})",name,pager["total"]);
-            row=row.child(div().id(SharedString::from(format!("{id}-{key}"))).cursor_pointer().text_color(c("accent")).hover(|s|s.bg(c("raise"))).px_1().child(label)
-                .on_click(cx.listener(move|this,_,_,cx|{let _=this.tx.try_send(Command::Page(value.clone()));cx.notify();})));
-        }
-    }
-    if any {Some(row.into_any_element())} else {None}
 }
 pub fn string(v:&Value,key:&str)->String {v[key].as_str().unwrap_or("").to_string()}
 impl Backplane {
@@ -139,7 +133,7 @@ impl Backplane {
         cx.observe_window_activation(window,|this,window,cx|{
             // the window's active state as GPUI keeps it, for the KiCad tests (the Linux focus proxy must leave it right: embed_pointer_keys_e2e P4)
             if std::env::var_os("BACKPLANE_KICAD_DEBUG").is_some(){eprintln!("GPUI_LOG {}",serde_json::json!({"window_active":window.is_window_active()}));}
-            if window.is_window_active(){this.solidcraft_reclaim_if_popped(window,cx);
+            if window.is_window_active(){screens::blink::window_front();this.solidcraft_reclaim_if_popped(window,cx);
                 // back from a terminal or a browser while setup shows its agents: what was installed or signed in there is found now
                 crate::screens::onboard::window_active(this);}
             cx.notify()}).detach();
@@ -163,29 +157,34 @@ impl Backplane {
         // (the renderer's destroy before the window went, every entity's drop). The hub runs on; it sees the socket close.
         // Cmd+W (keys::CloseWindow, #1198) takes the same path: `close_window`.
         // an installed release: the guard moves CURRENT once an update's hub has run cleanly for a while, after this window reconnected, so it is looked at every 20 s
-        if std::env::current_exe().ok().and_then(|me|launch::guarded_install(&me)).is_some(){cx.spawn(async move|this,cx|loop{cx.background_executor().timer(Duration::from_secs(20)).await;if this.update(cx,|this,_|this.to_moved_build()).is_err(){break}}).detach();}
+        if std::env::current_exe().ok().and_then(|me|launch::guarded_install(&me)).is_some(){cx.spawn(async move|this,cx|loop{cx.background_executor().timer(Duration::from_secs(20)).await;if this.update(cx,|this,cx|this.to_moved_build(cx)).is_err(){break}}).detach();}
         // keep focused desk.look fresh without waking any UI repaint while an agent thinks silently past WINDOW_S
         {let tx_beat=tx.clone();let bg=cx.background_executor().clone();cx.background_executor().spawn(async move{loop{bg.timer(Duration::from_secs(screens::desk::BEAT_S)).await;if tx_beat.is_closed(){break}screens::desk::heartbeat(&tx_beat);}}).detach();}
-        {let weak=cx.entity().downgrade();window.on_window_should_close(cx,move|_,cx|{let _=weak.update(cx,|this,_|this.close_window());std::process::exit(0)});}
-        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),drafts:saved.clone(),sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::LIST_OVERDRAW)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:ThreadCache::default(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path,saved);s.elsewhere=elsewhere;s}}
+        {closing::asks_in(window);let weak=cx.entity().downgrade();window.on_window_should_close(cx,move|_,cx|{if weak.update(cx,|this,cx|this.close_window(cx)).is_err(){std::process::exit(0)}false});}
+        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),lost:None,note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),drafts:saved.clone(),sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::LIST_OVERDRAW)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:ThreadCache::default(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path,saved);s.elsewhere=elsewhere;s}}
     }
     /// What the window's close keeps before the process exits: the drafts written (bounded, normally a few ms) and a screen recording ended.
     /// (KiCad's holders first: out of every container before the process ends, kicad_pane::release_all)
     /// The window's close (its red button, the window manager's close, Cmd+W): `before_exit`, its time measured, then the process ends.
-    pub fn close_window(&mut self) {let t=Instant::now();self.before_exit();
+    /// Unsaved KiCad work is asked about first (closing.rs): the window then stays until the answer.
+    pub fn close_window(&mut self,cx:&mut Context<Self>) {
+        let me=cx.entity().downgrade();if !closing::free(cx,move|cx|{let _=me.update(cx,|this,cx|this.close_window(cx));}){return}
+        let t=Instant::now();self.before_exit();
         script::metric(self.started,"close",serde_json::json!({"put_away_ms":(t.elapsed().as_secs_f64()*1e6).round()/1e3}));std::process::exit(0)}
     /// The hub answered (at start, and after each restart): when an update moved the install to another build (launch::moved_build), this window is
     /// the old build's program, so it puts its drafts away and starts the new one with the same arguments, as closing and opening it would.
-    fn to_moved_build(&mut self)->bool{
+    /// It asks nothing and drops nothing: with unsaved KiCad work it waits for the next look.
+    fn to_moved_build(&mut self,cx:&mut Context<Self>)->bool{
         if selfupdate::on_trial(){return false} // a trial (selfupdate.rs) is not CURRENT until its window is up
         let Some(app)=std::env::current_exe().ok().and_then(|me|launch::moved_build(&me)) else {return false};
+        if closing::asking()||!closing::unsaved(cx).is_empty(){return false}
         /* i18n-ok: a log line */ eprintln!("GPUI_LOG {}",serde_json::json!({"moved_build":app.display().to_string()}));
         self.before_exit();
         let args:Vec<String>=std::env::args().skip(1).collect();
         /* i18n-ok: an env name */ let mut c=std::process::Command::new(&app);c.args(crate::hubs::relaunch_with(&args,&crate::hubs::load())).env_remove("BACKPLANE_GPUI_SCRIPT");
         match c.spawn(){Ok(_)=>std::process::exit(0),Err(e)=>{self.status=crate::i18n::tf("gpui.could.not.restart",&[("why",e.to_string().into())]);false}}
     }
-    fn before_exit(&mut self) {self.studio_close();prof_only!{let _=bp_prof::flush_now();}screens::desk::stop_instance_server();if self.screens.detach.window.is_some(){self.local.save();}crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();self.screens.drafts.flush();drop(self.screens.imp.take_recording());}
+    fn before_exit(&mut self) {self.studio_close();prof_only!{let _=bp_prof::flush_now();}screens::desk::stop_instance_server();if self.screens.detach.window.is_some(){self.local.save();}crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();self.screens.drafts.flush();/* after the drafts: it may wait for a slow desktop */#[cfg(target_os="linux")]screens::waiters::stop();drop(self.screens.imp.take_recording());}
     fn connection_status(&mut self, s: String) {
         if s!="Connected" {self.screens.projects.launching=None;}
         if s == "Hub is opening its log…" { self.screens.hubbar.snapshot = false; } // i18n-ok: protocol status
@@ -195,6 +194,8 @@ impl Backplane {
             self.screens.attacher.batches.clear();
             self.screens.attacher.removing.clear();
         }
+        // connected again, or a hub opening its log: said at once
+        if s != "Connecting…" { self.lost = None; } // i18n-ok: protocol status
         let back = s != self.status;
         if back {
             eprintln!("GPUI_LOG {}",serde_json::json!({"status":s}));
@@ -211,8 +212,23 @@ impl Backplane {
         }
     }
     fn receive(&mut self,event:Event,cx:&mut Context<Self>) {
+        // told to every window up to 30 times a second while any page moves: it only wakes the fetcher, and the picture that comes draws its own pane
+        let quiet=matches!(event,Event::BrowserShot(..));
         let timed=perf::hooked().then(||(event.name(),Instant::now()));
-        if let Some(s)=hub::status_for(&event){self.status=s.into();}
+        if matches!(&event,Event::Error(_))||matches!(&event,Event::Status(s) if s!="Connected"){self.voice_mic_down(cx);} // i18n-ok: protocol status
+        if let Some(s)=hub::status_for(&event){
+            if self.status=="Connected" { // i18n-ok: protocol status
+                self.lost=Some(Instant::now());
+                cx.spawn(async move |weak,cx|{cx.background_executor().timer(reconnect::QUIET).await;let _=weak.update(cx,|this,cx|if this.lost.is_some(){cx.notify();});}).detach();
+            }
+            self.status=s.into();
+        }
+        #[cfg(all(any(unix, windows), feature = "kicad-blood"))]
+        if matches!(&event, Event::Restarting(_) | Event::Error(_))
+            || matches!(&event, Event::Status(status) if status != "Connected")
+        {
+            viewers::kicad_blood_embed::set_hub(None, cx);
+        }
         match event {
             Event::NetWake=>{self.wake_at=Some(Instant::now());self.m("net",serde_json::json!({"event":"hub_reachable_again"}));},
             Event::Picture(r,timing)=>{
@@ -220,6 +236,12 @@ impl Backplane {
                 let t_apply=Instant::now();self.ui_epoch+=1;
                 if let Some(w)=self.wake_at.take(){self.reconnected=true;self.m("net",serde_json::json!({"event":"reconnected","ms":(w.elapsed().as_secs_f64()*1e6).round()/1e3}));}
                 let mut r=r;let prev=self.data["thread"].take();let prev_bot=self.data["bot"].take();self.data=r["shown"].take();self.room_picture(&prev_bot);screens::sound::on_data(&self.data);if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.screens.settings_ui.in_flight.reconcile(&self.data["settings"]);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
+                #[cfg(all(any(unix, windows), feature = "kicad-blood"))]
+                {
+                    let addr = self.screens.attacher.target.as_ref().map(|target| target.addr.as_str());
+                    let pid = viewers::kicad_blood_embed::local_hub(addr, &self.data["thread"]);
+                    viewers::kicad_blood_embed::set_hub(pid, cx);
+                }
                 self.timeline_picture(prev,&r["window"]);
                 if self.data["deleting"].is_object(){eprintln!("GPUI_LOG {{\"deleting\":{}}}",self.data["deleting"]["id"]);}let selected=string(&self.data["thread"],"id");
                 screens::accounts::thread_changed(self,&selected);if !selected.is_empty() {let selected=screens::attach::raw_id(&selected).to_string();self.picture_arrived(&selected,cx);self.selected=selected;}
@@ -228,6 +250,15 @@ impl Backplane {
                 self.apply_ms=t_apply.elapsed().as_secs_f64()*1000.0;self.timing=Some(timing);self.applied_at=Some(Instant::now());self.adopt_new(cx);self.edit_due(cx);self.edit_pending_due(cx);crate::viewers::boards::edit_due(self,cx);
                 // A shown view also acknowledges the connection. Handle both with one notification.
                 self.connection_status("Connected".into()); // i18n-ok: protocol status translated by trs when drawn
+            },
+            // A typed letter the hub now holds. The key itself was drawn when it was pressed; the sidebar, the messages and the viewer are as they were.
+            Event::DraftSeen(seen,timing)=>{
+                let drawn=self.draft_seen(seen,cx);
+                if let Some((label,t0))=self.confirm.take(){self.m("input",serde_json::json!({"step":label,"ok":true,"latency_ms":(t0.elapsed().as_secs_f64()*1e6).round()/1e3,"source":"hub"}));}
+                self.timing=Some(timing);self.applied_at=Some(Instant::now());
+                if let Some((name,t0))=timed {perf::event(name,t0);}
+                if drawn {cx.notify();}
+                return;
             },
             Event::Plot(b)=>self.plot_received(b,cx),
             Event::Answer(id,reply) if id>>48==0x6272=>{
@@ -350,13 +381,13 @@ impl Backplane {
             Event::Data("approval-cards", v) => { approval_cards_view::set_cards_data(&v); cx.notify(); }
             Event::Data("approval-decide", v) => { approval_cards_view::apply_decide_reply(&v); cx.notify(); }
             Event::Data("layout-refusal", v) => screens::tile_menu::refused(self, &v, cx),
-            Event::Data(tag,v)=>if tag=="enterprise-changed" {screens::enterprise::changed(self)} else if tag=="enterprise" {screens::enterprise::got(self,v,cx)} else if tag=="google-changed" {screens::google::changed(self)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else {screens::accounts::got(self,v,cx)},
+            Event::Data(tag,v)=>if tag=="enterprise-changed" {screens::enterprise::changed(self)} else if tag=="enterprise" {screens::enterprise::got(self,v,cx)} else if tag=="google-changed" {screens::google::changed(self)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else if tag==screens::usage_chart::TAG {screens::usage_chart::got(self,v,cx)} else {screens::accounts::got(self,v,cx)},
             Event::Voice(f)=>self.voice_frame(f,cx),
             Event::Rpc("voice",ok,why)=>{if !ok{self.error=why;}},
             // the first message of a thread a page's Send made: refused, the text comes back (never merged) and the error shows; taken, it is done
             Event::Rpc("first-message",ok,why)=>{ let text=self.screens.projects.sending.take(); if !ok { self.screens.projects.refused=why; if let Some(t)=text { let now=self.input.read(cx).content.to_string(); if let Some(t)=screens::projects::give_back(t,&now,&mut self.screens.projects.restore) { self.input.update(cx,|i,cx|i.set(t,cx)); } } } cx.notify(); },
             Event::Term(key,pid,b,reset,state)=>self.term_frame(&key,pid,&b,reset,state,cx),
-            Event::Hello=>{if self.to_moved_build(){return}self.editor_stream_probe(cx);screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();},
+            Event::Hello=>{if self.to_moved_build(cx){return}self.editor_stream_probe(cx);screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();},
             Event::Star(v)=>self.star_offer(&v,cx),
             Event::TmNotice(v)=>self.tm_notice(&v,cx),
             Event::GpNotice(v)=>self.gp_notice(&v,cx),
@@ -417,7 +448,12 @@ impl Backplane {
             },
             Event::TrayQuit=>{
                 eprintln!("GPUI_LOG {}",serde_json::json!({"tray_quit":true}));
-                self.close_window();
+                // The hub stops all of Backplane after this, so it is told to wait before anything here takes time: until this window has gone, or the person stays.
+                let tx=self.tx.clone();
+                let say=move|asking:bool|{let _=tx.try_send(Command::Rpc("tray.quit".into(),screens::settings::Secret(serde_json::json!({"asking":asking})),"desk"));};
+                say(true);
+                self.close_window(cx);
+                closing::if_they_stay(move||say(false));
             },
             Event::ViewShow(thread,kind,path,frame,token)=>{self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
             Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let still_picked={ let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); true } else { false } }; if still_picked { if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
@@ -439,7 +475,7 @@ impl Backplane {
             Event::Compose(th,text)=>{if th==self.selected {self.input.update(cx,|input,cx|input.set(text.clone(),cx));}if text.is_empty(){self.drafts.remove(&th);}else{self.drafts.insert(th.clone(),text.clone());}self.screens.drafts.set(&th,&text);},
         }
         if let Some((name,t0))=timed {if name=="picture" {if let Some(t)=&self.timing {perf::picture(t,self.apply_ms);}prof_only!{devprof::set_scale(&self.data);}}perf::event(name,t0);}
-        cx.notify();
+        if !quiet {cx.notify();}
     }
     /// The header's search: show the sidebar and give its search box the keys.
     /// The sidebar folded or unfolded (a click, a key or a script step): this device remembers it.
@@ -455,6 +491,7 @@ impl Backplane {
                 cx.notify();
                 return;
             }
+            let me=cx.entity().downgrade();if !closing::free(cx,move|cx|{let _=me.update(cx,|this,cx|this.local_press("app-restart","",cx));}){return}
             self.before_exit();
             match selfupdate::restart(){
                 Ok(())=>std::process::exit(0),
@@ -467,11 +504,9 @@ impl Backplane {
         if !self.local.set(name,value){return;}
         if name=="theme"{theme::choose(&self.local.theme);}
         if matches!(name,"theme"|"font"){cx.refresh_windows();}
-        if name=="app-channel"{self.local.save();self.app_check(cx);}
         if name=="sidebar-open"{self.sidebar_open=self.local.sidebar_open;}
         if name=="notifications"{screens::desk::set_enabled(self.local.notifications);}
         if name=="lang"{crate::i18n::set_choice(&self.local.lang);cx.defer(keys::install_menus);}
-        if name.starts_with("streamer"){self.local.save();self.streamer_apply(cx);}
         if name.starts_with("shortcut"){
             let id=value.split('\u{1f}').next().unwrap_or("");
             let edit=match name{
@@ -480,9 +515,14 @@ impl Backplane {
                 _=>serde_json::json!({"id":id,"key":self.local.key(id)}),
             };
             screens::settings::keybinds::save(self,edit);
-            let l=self.local.clone();cx.defer(move|cx|bind_all(cx,&l));
+            let l=self.local.clone();cx.defer(move|cx|keys::bind_all(cx,&l));
         }
-        self.local.save();self.ui_epoch+=1;cx.notify();
+        if name=="app-channel" || name.starts_with("streamer"){
+            local::save_before_effect(self, |app| app.local.try_save(), |app| {
+                if name=="app-channel"{app.app_check(cx);}else{app.streamer_apply(cx);}
+            });
+        }else{self.local.save();}
+        self.ui_epoch+=1;cx.notify();
     }
     /// Ensure remote-hub update checks and periodic timer are active once this app switches to or opens on a remote hub.
     pub fn ensure_app_updates(&mut self,cx:&mut Context<Self>){
@@ -875,10 +915,9 @@ impl Backplane {
     /// Ctrl/Cmd-C with no text field focused (a click in the timeline leaves none): copy what is selected there.
     fn copy_selection(&mut self,_:&CopySelection,_:&mut Window,cx:&mut Context<Self>){self.timeline_copy(cx);}
     fn select_all_keyed(&mut self,_:&SelectAllKey,window:&mut Window,cx:&mut Context<Self>){self.select_all_key(Some(window),cx);}
-    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::proposal_modal::visible(self){return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{screens::accounts::toggle(self,window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.screens.ctx_open || !self.selection_escape(cx) {self.escape_rest(window,cx);}cx.notify();}
+    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::proposal_modal::visible(self){return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{self.combo_account(window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.screens.ctx_open || !self.selection_escape(cx) {if !self.escape_rest(window,cx)&&keys::escape_is_the_pages(window){cx.propagate();return;}}cx.notify();}
 }
 /// Every key binding, from the defaults and this device's shortcut choices (called again when one changes).
-pub fn bind_all(cx:&mut App,l:&local::Local){keys::bind_all(cx,l);}
 static OPENED:std::sync::LazyLock<(async_channel::Sender<String>,async_channel::Receiver<String>)>=std::sync::LazyLock::new(||async_channel::bounded(8));
 /// Push a `backplane://` deep-link URL into the running window's activation channel
 /// (called by macOS `UNUserNotificationCenter`, Linux `notify-send --action`, and the single-instance IPC listener).
@@ -1251,6 +1290,7 @@ fn main()->anyhow::Result<()> {
     if std::env::args().nth(1).is_some_and(|arg| pairing::is_link(&arg)) && std::env::args_os().len() != 2 {
         return Ok(());
     }
+    #[cfg(target_os="linux")] if let Some(code)=screens::notify_bus::connecting(){std::process::exit(code);} // a short-lived run that connects one notification
     init_memory_hygiene();
     #[cfg(target_os="macos")] plat::adopt_app_bundle(); // Backplane.app's launcher named the app as this process's bundle (deploy/mac/launcher.c)
     #[cfg(feature="cef")]
@@ -1299,8 +1339,8 @@ fn main()->anyhow::Result<()> {
     // macOS hands a backplane:// link to the app itself, at launch and while it runs
     app.on_open_urls(|urls|for u in urls {if pairing::is_link(&u) {let _=OPENED.0.try_send(u);}});
     app.run(move|cx:&mut App|{
-        art::load_fonts(cx);bind_all(cx,&local::Local::load());prof_only!{devprof::start();}
-        cx.on_action(|_:&keys::Quit,cx|{#[cfg(target_os="macos")] crate::viewers::native_child::cancel_yield(); quit_later(cx)}); // Cmd+Q and Backplane → Quit Backplane: this client only, the hub runs on
+        art::load_fonts(cx);keys::bind_all(cx,&local::Local::load());prof_only!{devprof::start();}
+        cx.on_action(|_:&keys::Quit,cx|{#[cfg(target_os="macos")] crate::viewers::native_child::cancel_yield(); if closing::free(cx,quit_later){quit_later(cx)}}); // Cmd+Q and Backplane → Quit Backplane: this client only, the hub runs on
         // Cmd+H, Alt+Cmd+H and Backplane → Hide Backplane / Hide Others / Show All (#1198): KiCad's embedded editor, another app's window, leaves
         // the screen with ours through the pane's watch (kicad_pane mac_watch: our window is no longer visible) and comes back with it
         cx.on_action(|_:&keys::HideApp,cx|{#[cfg(target_os="macos")] crate::viewers::native_child::cancel_yield(); cx.hide()});cx.on_action(|_:&keys::HideOthers,cx|cx.hide_other_apps());cx.on_action(|_:&keys::ShowAll,cx|cx.unhide_other_apps());
@@ -1336,6 +1376,7 @@ fn main()->anyhow::Result<()> {
         }
         cx.activate(true);
         // Return startup/font/shader-compile heap spikes to the OS once the window settles, and periodically while idle.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             trim_allocator();
@@ -1355,6 +1396,8 @@ fn main()->anyhow::Result<()> {
 fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
     for ev in events {
+        // a newer picture holds the newer draft too; a draft seen after a picture still has to be told
+        while matches!(ev, Event::Picture(..) | Event::DraftSeen(..)) && matches!(out.last(), Some(Event::DraftSeen(..))) { out.pop(); }
         if matches!(ev, Event::Picture(..)) && matches!(out.last(), Some(Event::Picture(..))) {
             *out.last_mut().unwrap() = ev;
         } else {
@@ -1733,6 +1776,11 @@ mod tests {
         assert!(matches!(&out[2], Event::Picture(v, _) if v["n"] == 5));
         assert!(matches!(&out[3], Event::Note(s) if s == "hi"));
         assert!(matches!(&out[4], Event::Picture(v, _) if v["n"] == 6));
+        let seen = |d: &str| Event::DraftSeen(crate::delta::DraftSeen { draft: serde_json::json!(d), ..Default::default() }, Timing::default());
+        let out = crate::coalesce_events(vec![pic(1), seen("a"), seen("ab"), pic(2), seen("abc"), seen("abcd")]);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], Event::Picture(v, _) if v["n"] == 2));
+        assert!(matches!(&out[1], Event::DraftSeen(s, _) if s.draft == "abcd"));
     }
 }
 

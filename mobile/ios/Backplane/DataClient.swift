@@ -100,6 +100,10 @@ final class DataClient {
     private(set) var projects: [DProject] = []
     private(set) var threads: [DThread] = []
     private(set) var entries: [String: [DEntry]] = [:]
+    // the open thread's reply as far as it is written (LiveParas.swift): never in `entries`, so never saved or found; the voice reads its own (HandsFree)
+    private var paraRows: (thread: String, rows: [LivePara]) = ("", [])
+    @ObservationIgnored private var live = LiveParas() { didSet { if live.thread != paraRows.thread || live.rows != paraRows.rows { paraRows = (live.thread, live.rows) } } }
+    func paras(_ id: String) -> [LivePara] { paraRows.thread == id ? paraRows.rows : [] }
     private(set) var older: [String: String] = [:]
     /// Threads whose last older page could not be read: Retry shows until it is pressed or the hub is back.
     private(set) var olderFailed: Set<String> = []
@@ -208,7 +212,7 @@ final class DataClient {
     private(set) var replying: [String: DReplyRef] = [:]
     struct ReplyFocus: Equatable { var thread = ""; var rev = 0 }
     private(set) var replyFocus = ReplyFocus()
-    var pendingImages: [String: [Data]] = [:]
+    var pendingImages: [String: [Data]] = [:] { didSet { for t in Set(oldValue.keys).union(pendingImages.keys) where oldValue[t] != pendingImages[t] { picturesOfDraft(t) } } }
     var pendingFiles: [String: [DAttachedFile]] = [:]
     @ObservationIgnored private var uploadTasks: [String: [(UUID, Task<Void, Never>)]] = [:]
     // Project management panels (BOM, Checks, Lifecycle, Plan, Fab) watched via mgmt.watch & info pushes
@@ -288,6 +292,8 @@ final class DataClient {
     @ObservationIgnored private var subEntriesById: [String: DEntry] = [:]
     @ObservationIgnored private var subEntryIds: [String] = []
     @ObservationIgnored private var gen = 0
+    /// Counts the connections: a picture that failed is asked for again when it grows (DPictureTries)
+    private(set) var connection = 0
     @ObservationIgnored private var nextId = 1
     @ObservationIgnored private var calls: [Int: CheckedContinuation<Data, Error>] = [:]
     @ObservationIgnored private var backoff = 0.25
@@ -299,7 +305,10 @@ final class DataClient {
     @ObservationIgnored private var open: String?
     @ObservationIgnored private var openBot: DBot?   // the bot whose chat is open, as last listed (a home move follows it)
     @ObservationIgnored private var saveTask: Task<Void, Never>?
-    @ObservationIgnored private var listNext: String?
+    @ObservationIgnored private var shellTask: Task<Void, Never>?
+    @ObservationIgnored private var shellOwed: String? // the hub whose list has changes that are not on disk
+    @ObservationIgnored private var shellHold = ShellHold()
+    @ObservationIgnored private var placeSaved: SavedPlace? // as last written, alone or in the list
     @ObservationIgnored private var pushToken: String?
     @ObservationIgnored private var islandObservers = Set<String>()
     @ObservationIgnored private var downSince: Date?
@@ -524,8 +533,10 @@ final class DataClient {
     /// Forget one hub; when it was the one in use, the next paired hub is used (none left: the pairing screen).
     func forgetHub(_ key: String) {
         let current = Pairing.key(link ?? "") == key
+        uploads.forget(key)
         try? FileManager.default.removeItem(at: Self.outboxURL(key))
         try? FileManager.default.removeItem(at: Self.cacheURL(for: key))
+        if shellOwed == key { shellOwed = nil } // or leaving it, below, would write it back
         snapshotStore.removeHub(key)
         links = HubList.forget(links, key, key: Pairing.key); PairingStore.save(links)
         if key == homeKey { setHome(""); if onHome { leaveHome(); close(); reset(); loadCache(); loadOutbox(); connect() } }
@@ -533,21 +544,10 @@ final class DataClient {
         close(); reset(); loadCache(); loadOutbox(); needsRepair = false; pairingError = ""
         if link != nil { connect() } else { conn = .offline }
     }
-    /// Forget every hub.
-    func unpair() {
-        for l in links {
-            if let k = Pairing.key(l) {
-                try? FileManager.default.removeItem(at: Self.outboxURL(k))
-                try? FileManager.default.removeItem(at: Self.cacheURL(for: k))
-                snapshotStore.removeHub(k)
-            }
-        }
-        try? FileManager.default.removeItem(at: Self.legacyCacheURL)
-        explicitlyUnpaired = true
-        links = []; adding = false; PairingStore.save(links); setHome(""); leaveHome(); reset(clearDisk: true); close(); conn = .offline; outbox = Outbox()
-    }
-    private func reset(clearDisk: Bool = false) {
-        saveTask?.cancel()
+    private func reset() {
+        saveTask?.cancel(); shellTask?.cancel(); shellTask = nil
+        if let hub = shellOwed { snapshotStore.saveShellAsync(shellSnapshot(hub)) } // another hub is next: what was held of this one goes to disk now
+        shellOwed = nil; shellHold = ShellHold(); placeSaved = nil
         hubEpoch = ""; shellSeq = 0; threadSeqs = [:]; dirtyThreads = []; deletedThreadsThisSync = []
         activeThreadId = nil; restoredThreadId = nil; deletedOpenThread = ""; scrollAnchors = [:]
         shellHashes = [:]; threadHashes = [:]; threadIds = [:]; subEntriesById = [:]; subEntryIds = []
@@ -561,10 +561,6 @@ final class DataClient {
         needsSoundTracker.reset()
         hierarchy = DesignHierarchy()
         mgmt = [:]; mgmtDigest = ""; mgmtProject = ""; mgmtAsked = ""; mgmtRev += 1
-        if clearDisk, let k = link.flatMap({ Pairing.key($0) }) {
-            try? FileManager.default.removeItem(at: Self.cacheURL(for: k))
-            snapshotStore.removeHub(k)
-        }
     }
 
     // MARK: the Hub screen: plain HTTP from the pairing alone, whatever the socket is doing
@@ -590,7 +586,7 @@ final class DataClient {
         olderRequests.removeAll()
         gen += 1
         let g = gen
-        conn = .connecting
+        conn = .connecting; connection += 1
         let t = wsSession.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
         task = t
@@ -625,13 +621,14 @@ final class DataClient {
         olderRequests.removeAll()
         gen += 1
         watchdog?.cancel(); reconnectTask?.cancel()
-        task?.cancel(with: .goingAway, reason: nil); task = nil
+        task?.cancel(with: .goingAway, reason: nil); task = nil; voice.down()
         connectStartedAt = nil
         openingThread = nil
         inflater = nil
         for (_, k) in calls { k.resume(throwing: DError(code: "OFFLINE", message: "Offline")) }
         calls = [:]
         listSub = 0; threadSub = 0
+        live.clear()
         mgmtAsked = ""
         lastLookKey = ""
         lookBeat?.cancel(); lookBeat = nil
@@ -643,6 +640,7 @@ final class DataClient {
     @ObservationIgnored private var lookBeat: Task<Void, Never>?
     func setForeground(_ active: Bool) {
         isForeground = active
+        if active { awake.want(!lanes.busy.isEmpty) } // the time ran out while the app was away: the next time it is left it gets it again
         sendDeskLook(force: false)
         if active { startLookBeat() } else { lookBeat?.cancel(); lookBeat = nil }
     }
@@ -682,7 +680,8 @@ final class DataClient {
             hasTask: task != nil,
             hasSyncedLists: listSub != 0 && listsLoaded,
             secondsSinceConnectStart: connectStartedAt.map { now.timeIntervalSince($0) },
-            secondsSinceHeard: now.timeIntervalSince(heard)
+            secondsSinceHeard: now.timeIntervalSince(heard),
+            dictating: voice.dictating
         )
         switch action {
         case .reloadPairing:
@@ -696,11 +695,11 @@ final class DataClient {
             let g = gen
             Task { await self.synchronise(g) }
         case .ping:
-            verifyOnlineSocket()
+            verifyOnlineSocket(comingBack: true)
         }
     }
 
-    private func verifyOnlineSocket() {
+    private func verifyOnlineSocket(comingBack: Bool = false) {
         guard let t = task else { backoff = 0.25; connect(); return }
         let g = gen
         var settled = false
@@ -724,8 +723,9 @@ final class DataClient {
             }
         }
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard let self, !settled, g == self.gen else { return }
+            let ok = await ConnectLifecycle.answers(wait: { try? await Task.sleep(for: .seconds($0)) }, answered: { settled || self?.gen != g },
+                                                    dictating: { comingBack && self?.voice.dictating == true })
+            guard !ok, let self, !settled, g == self.gen else { return }
             settled = true
             self.backoff = 0.25
             self.connect()
@@ -906,7 +906,7 @@ final class DataClient {
             commands = ((o["commands"] as? [[String: Any]]) ?? []).map { Word(word: $0["word"] as? String ?? "", label: $0["label"] as? String ?? "", desc: $0["desc"] as? String ?? "") }
             restarting = nil
             if let b = HubRestart.back(o["hubBack"]), b.at != backShown { backShown = b.at; hubBack = HubRestart.Note(text: b.text, heard: Date()) } else { hubBack = nil }
-            needsRepair = false; conn = .online; failure = ""; backoff = 0.25; plots.reset(); voice.connected()
+            needsRepair = false; conn = .online; pieceTask?.cancel(); uploads.wake(); failure = ""; backoff = 0.25; plots.reset(); voice.connected()
             heardStreamer(o["streamer"] as? Bool)
             if !onHome { downSince = nil }
             Task { await self.synchronise(g) }
@@ -920,7 +920,7 @@ final class DataClient {
                 k.resume(returning: o["result"].flatMap { $0 is NSNull ? nil : WireJSON.data($0) } ?? Data("{}".utf8))
             } else if let e = o["error"] as? [String: Any] {
                 k.resume(throwing: DError(code: e["code"] as? String ?? "ERROR", message: e["message"] as? String ?? ""))
-            } else { k.resume(throwing: DError(code: "ERROR", message: o["error"] as? String ?? "The hub refused")) }
+            } else { k.resume(throwing: DError(code: o["errorCode"] as? String ?? "ERROR", message: o["error"] as? String ?? "The hub refused")) }
         case "streamer": heardStreamer(o["on"] as? Bool)
         case "d": push(o)
         case "voice": voice.frame(o)
@@ -933,6 +933,7 @@ final class DataClient {
         case "info":
             if let info = o["info"] as? [String: Any] {
                 if let v = info["hub.offer"] as? String { heardOffer(v) }
+                if let v = info["hub.notice"] as? String { heardNotice(HubRescue.noticeInfo(v)) }
                 // back after a crash, said while this app stayed joined (Android: heardBack): once per note, as at hello
                 if let b = HubRestart.back(info["hub.back"]), b.at != backShown { backShown = b.at; hubBack = HubRestart.Note(text: b.text, heard: Date()); restartStrip() }
                 if info.keys.contains("provider.notice") { noProvider = DNoProvider.of(info["provider.notice"]) }
@@ -1100,6 +1101,7 @@ final class DataClient {
         if activeThreadId == id { activeThreadId = nil }
         if open == id {
             open = nil
+            live.leave(id)
             deletedOpenThread = id
         }
     }
@@ -1351,7 +1353,7 @@ final class DataClient {
         let r: DThreadsPage = try await call("threads.list", machineQ(q)); guard g == gen else { return }; takeChips(r.machines)
         flushLists()
         threads = r.threads.sorted { $0.updatedAt > $1.updatedAt } + (split ? threads.filter { old in old.settled && !r.threads.contains(where: { $0.id == old.id }) } : [])
-        listNext = r.next; listsLoaded = true; scheduleSave()
+        listsLoaded = true; scheduleSave()
         if split { for p in settledOpen { await loadSettled(p, g: g) } }
         await parentsOf(g)
     }
@@ -1402,6 +1404,7 @@ final class DataClient {
     func openThread(_ id: String) {
         let switched = open != nil && open != id
         if switched {
+            live.clear()
             let oldSub = threadSub; threadSub = 0
             if oldSub != 0, conn == .online { Task { _ = try? await call("unsubscribe", ["sub": oldSub], as: DEmpty.self) } }
         }
@@ -1454,10 +1457,13 @@ final class DataClient {
             params["sinceSeq"] = seq
             params["epoch"] = hubEpoch
         }
+        let ask = has("paras") ? live.ask(id) : 0
+        if ask != 0 { params["paras"] = 1 }
         let r: DThreadOpenReply
         do {
             r = try await call("thread.open", params)
         } catch {
+            live.failed(ask)
             if g == gen, let de = error as? DError, de.message.lowercased().contains("unknown thread") {
                 markThreadDeleted(id)
             } else if g == gen, open == id, conn == .online {
@@ -1473,6 +1479,7 @@ final class DataClient {
             return
         }
         if g != gen || open != id || deletedThreadsThisSync.contains(id) {
+            live.failed(ask)
             if r.sub != 0 { _ = try? await call("unsubscribe", ["sub": r.sub], as: DEmpty.self) }
             return
         }
@@ -1483,6 +1490,8 @@ final class DataClient {
                 Task { _ = try? await call("unsubscribe", ["sub": prev], as: DEmpty.self) }
             }
         }
+        // with the entries below: nothing is awaited between the two, so one frame shows both
+        live.answer(ask, sub: r.sub, rows: r.paras.map { LivePara(id: $0.id, pieces: [$0.text]) })
         let prevSeq = threadSeqs[id] ?? 0
         let cur = SnapshotReconcile.advanceCursor(currentEpoch: hubEpoch, currentSeq: prevSeq, incomingEpoch: r.epoch, incomingSeq: r.seq)
         if cur.epochChanged { hubEpoch = cur.epoch; shellSeq = 0; threadSeqs = [:] }
@@ -1557,8 +1566,7 @@ final class DataClient {
         Task {
             defer { prefetchBusy -= 1 }
             guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, id != open, !deletedThreadsThisSync.contains(id) else { return }
-            let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
-            entries[id] = r.entries + pending
+            entries[id] = r.entries + SnapshotReconcile.unsent(entries[id] ?? [], in: r.entries)
             older[id] = r.next
             olderUnknown.remove(id)
             recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
@@ -1597,6 +1605,7 @@ final class DataClient {
         olderRequests[id] = nil
         olderFailed.remove(id)
         open = nil
+        live.leave(id)
         if activeThreadId == id { activeThreadId = nil; scheduleSave() }
         sendDeskLook(force: false)
         let sub = threadSub; threadSub = 0
@@ -1615,8 +1624,7 @@ final class DataClient {
         let g = gen
         guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen, !deletedThreadsThisSync.contains(id) else { return }
         // keep what is still being sent
-        let pending = (entries[id] ?? []).filter { $0.sending || $0.failed }
-        entries[id] = r.entries + pending.filter { p in !r.entries.contains { $0.clientId != nil && $0.clientId == p.clientId } }
+        entries[id] = r.entries + SnapshotReconcile.unsent(entries[id] ?? [], in: r.entries)
         older[id] = r.next
         olderUnknown.remove(id)
         recordPageBoundary(id, firstEntryId: r.entries.first?.id, cursorBefore: r.next)
@@ -1658,7 +1666,12 @@ final class DataClient {
             var have = Set((entries[id] ?? []).map(\.id))
             let fresh = r.entries.filter { have.insert($0.id).inserted }
             if !fresh.isEmpty { beforePrepend?() }
-            entries[id] = fresh + (entries[id] ?? [])
+            var held = entries[id] ?? []
+            #if DEBUG
+            // KeyboardGapUITests: this message goes away in the layout that brings the page, which no timing from outside can hit
+            if let gone = ProcessInfo.processInfo.environment["BACKPLANE_PAGE_DROPS"] { held.removeAll { $0.id == gone } }
+            #endif
+            entries[id] = fresh + held
             older[id] = r.next == cursor ? nil : r.next
             recordPageBoundary(id, firstEntryId: fresh.first?.id ?? r.entries.first?.id, cursorBefore: older[id])
             dirtyThreads.insert(id)
@@ -1701,6 +1714,9 @@ final class DataClient {
         case "entry":
             flushText()
             if let tid = o["thread"] as? String, let e = decode("entry", DEntry.self) { put(e, in: tid); if e.kind == "user", queues[tid] != nil { Task { await self.loadQueue(tid) } } }
+            live.push(o) // the message, and the rows it replaces gone: one change
+        case "paras":
+            live.push(o)
         // feature `delete`: the hub deleted a message of an open thread, or a room's post (the room's page reads its posts again)
         case "entry.removed":
             flushText()
@@ -1837,22 +1853,7 @@ final class DataClient {
         scheduleSave()
     }
     private func put(_ e: DEntry, in tid: String) {
-        var l = entries[tid] ?? []
-        // my own message: the hub's entry carries my clientId, or an id equal to it
-        let mine = l.firstIndex(where: { $0.sending && ($0.clientId == e.clientId && e.clientId != nil || $0.clientId == e.id) })
-        if let i = mine { l[i] = e }
-        else if let r = e.replaces, let i = l.firstIndex(where: { $0.id == r }) {
-            // the stream ended: the final message takes the live entry's place (and drops any other copy of itself)
-            l[i] = e
-            var seen = false
-            l = l.filter { x in if x.id == e.id { if seen { return false }; seen = true }; return true }
-        }
-        else if let i = l.firstIndex(where: { $0.id == e.id }) {
-            // Guard against stale live partial overwriting a committed non-live entry.
-            if !l[i].live && e.live { return }
-            l[i] = e
-        }
-        else { l.append(e) }
+        guard let l = SnapshotReconcile.pushed(entries[tid] ?? [], e) else { return }
         entries[tid] = l
         dirtyThreads.insert(tid)
         scheduleSave()
@@ -1869,11 +1870,12 @@ final class DataClient {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = DAttachedFile.join(words, files)
         guard !text.isEmpty || !images.isEmpty else { return "" }
-        markLocalAction("send")
+        markLocalAction("send"); SurfaceCenter.shared.voice.cut(usingKey, thread: tid)
         let cid = UUID().uuidString
         let rp = reply.flatMap { has("reply") && !text.isEmpty ? ReplyDraft.param($0) : nil }
         queueError[tid] = nil; replying[tid] = nil
-        if images.isEmpty && (conn != .online || !outbox.isEmpty) {
+        // (behind a message whose pictures still go up too: that may take minutes, and on disk it outlives the app)
+        if images.isEmpty && (conn != .online || !outbox.isEmpty || lanes.busy.contains(tid)) {
             outbox.push(thread: tid, text: text, clientId: cid, replyTo: rp); saveOutbox()
             setDraft(tid, "")
             if conn == .online { let g = gen; Task { await flushOutbox(g) } }
@@ -1884,7 +1886,15 @@ final class DataClient {
         if let r = reply, rp != nil { let c = ReplyDraft.chip(r); local.replyTo = DReplyTo(id: c.id, quote: c.quote) }
         entries[tid, default: []].append(local)
         setDraft(tid, "")
-        Task { await deliver(tid, text, cid, images, voice: voice, reply: rp) }
+        let hub = hubKey
+        if images.isEmpty { Task { await deliver(tid, text, cid, images, voice: voice, reply: rp, hub: hub) } }
+        else {
+            let older = outbox.items.filter { $0.thread == tid }.map(\.clientId)
+            lanes.add(tid, take: { takeUploads(tid, images) }) { [unowned self] up in
+                await sendOlder(hub, older, wait: up != nil); await deliver(tid, text, cid, images, voice: voice, reply: rp, up: up, hub: hub)
+            }
+            awake.want(true)
+        }
         return cid
     }
     /// Reply on a message (feature `reply`): the composer's strip shows it until the send or its ×.
@@ -1911,7 +1921,8 @@ final class DataClient {
         }
     }
     func takePendingAttachments(_ tid: String) -> ([Data], [DAttachedFile]) {
-        let imgs = pendingImages.removeValue(forKey: tid) ?? []
+        let imgs = pendingImages[tid] ?? [], up = takeUploads(tid, imgs) // emptying the draft does not end them: the message is about to take them
+        pendingImages[tid] = nil; uploads.giveBack(up ?? [])
         let files = pendingFiles.removeValue(forKey: tid) ?? []
         return (imgs, files)
     }
@@ -1928,39 +1939,103 @@ final class DataClient {
     func retry(_ tid: String, _ entry: DEntry) {
         guard let cid = entry.clientId, var l = entries[tid], let i = l.firstIndex(where: { $0.id == entry.id }) else { return }
         l[i].failed = false; l[i].sending = true; entries[tid] = l
-        Task { await deliver(tid, entry.text, cid, entry.localImages, reply: entry.replyParam) }
+        let hub = hubKey
+        if entry.localImages.isEmpty { Task { await deliver(tid, entry.text, cid, [], reply: entry.replyParam, hub: hub) } }
+        else { lanes.add(tid, take: { takeUploads(tid, entry.localImages) }) { [unowned self] up in await deliver(tid, entry.text, cid, entry.localImages, reply: entry.replyParam, up: up, hub: hub) }; awake.want(true) }
     }
     /// Pictures as `message.send` and `thread.create` take them: name, mime and the bytes in base64.
     static func attachmentsParam(_ images: [Data]) -> [[String: String]] {
         images.enumerated().map {
-            let data = $0.element
-            let ext = Self.imageExtension(data)
-            let name = ext == "gif" ? "image-\($0.offset + 1).gif" : "photo-\($0.offset + 1).\(ext)"
-            return ["name": name, "mime": ext == "jpg" ? "image/jpeg" : "image/\(ext)", "data": data.base64EncodedString()]
+            let (ext, mime) = PictureUploads.kind($0.element)
+            return ["name": PictureUploads.name($0.offset, ext), "mime": mime, "data": $0.element.base64EncodedString()]
         }
     }
-    private func deliver(_ tid: String, _ text: String, _ cid: String, _ images: [Data], voice: [String: Any]? = nil, reply: [String: String]? = nil) async {
+    // MARK: pictures of a draft go up while it is written (feature `attachPictures`, PictureUploads.swift); an older hub gets them inside the message
+    /// The piece on its way: a new socket ends it, on the old line it may hang there for long, and it is asked for anew.
+    @ObservationIgnored private var pieceTask: Task<(Data, URLResponse), Error>?
+    @ObservationIgnored private lazy var uploads = PictureUploads(line: .init(
+        post: { [unowned self] u, at, piece, drop in
+            guard let link, hubKey == u.hub, let url = Pairing.http(link, path: "/attach", query: [("thread", u.thread), ("key", u.key), ("name", u.name), ("mime", u.mime)].map { URLQueryItem(name: $0.0, value: $0.1) }
+                + (drop ? [URLQueryItem(name: "drop", value: "1")] : [URLQueryItem(name: "of", value: String(u.bytes.count)), URLQueryItem(name: "at", value: String(at))])) else { throw DError(code: "OFFLINE", message: "Offline") }
+            var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 60; req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            let t = Task { [req] in try await URLSession.shared.upload(for: req, from: piece) }
+            if !drop { pieceTask = t }
+            let (d, r) = try await withTaskCancellationHandler { try await t.value } onCancel: { t.cancel() }
+            return .init(status: (r as? HTTPURLResponse)?.statusCode ?? 0, have: ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["have"] as? Int)
+        },
+        pause: { [unowned self] seconds in
+            let g = gen, end = Date().addingTimeInterval(seconds)
+            while Date() < end, !(g != gen && conn == .online) { try? await Task.sleep(for: .milliseconds(250)); if Task.isCancelled { return } }
+        },
+        now: { ProcessInfo.processInfo.systemUptime }), hub: { [unowned self] in hubKey })
+    private var hubKey: String { link.flatMap { Pairing.key($0) } ?? "" }
+    /// The composer's pictures changed (or its thread came up): new ones start, those taken out end.
+    func picturesOfDraft(_ tid: String) { if has("attachPictures") { uploads.draft(tid, pendingImages[tid] ?? []) } }
+    private func takeUploads(_ tid: String, _ images: [Data]) -> [PictureUpload]? { images.isEmpty || !has("attachPictures") ? nil : uploads.take(tid, images) }
+    @ObservationIgnored private lazy var lanes: SendLanes = SendLanes { [unowned self] in
+        let g = gen; Task { if conn == .online { await flushOutbox(g) }; awake.want(!lanes.busy.isEmpty) } // a text behind the photo goes too
+    }
+    @ObservationIgnored private let awake = AwakeTime { gone in
+        let id = UIApplication.shared.beginBackgroundTask(withName: "photo.send", expirationHandler: gone)
+        return { if id != .invalid { UIApplication.shared.endBackgroundTask(id) } }
+    }
+    private func at(_ hub: String) -> Bool { conn == .online && hubKey == hub }
+    /// Texts written before a message with pictures, still in the outbox: they go first. `wait`: false when the pictures travel inside the message, which
+    /// does not wait for a line either.
+    private func sendOlder(_ hub: String, _ ids: [String], wait: Bool) async {
+        for id in ids {
+            var again = SendAgain()
+            while true {
+                guard at(hub) else { if !wait || !links.contains(where: { Pairing.key($0) == hub }) { return }; try? await Task.sleep(for: .seconds(1)); continue }
+                guard let it = outbox.items.first(where: { $0.clientId == id }) else { break }
+                if await sendKept(it, hub) { break }
+                if at(hub) { guard let s = again.next() else { break }; try? await Task.sleep(for: .seconds(s)) }
+            }
+        }
+    }
+    /// `up`: the pictures by their keys; nil: inside the message. Only a message without picture bytes is sent again by itself.
+    private func deliver(_ tid: String, _ text: String, _ cid: String, _ images: [Data], voice: [String: Any]? = nil, reply: [String: String]? = nil, up: [PictureUpload]? = nil, hub: String) async {
+        var keys = up, gone = false, again = SendAgain()
+        defer { if let up { uploads.release(up) } }
+        while true {
+            for u in keys ?? [] { await u.settled() }
+            if keys?.contains(where: { $0.state == .gone }) == true { return } // its hub is forgotten
+            if keys?.contains(where: { $0.state != .there }) == true { keys = nil }
+            // never to another hub
+            if keys == nil, hubKey != hub { return notDelivered(tid, text, cid, images, reply, DError(code: "OFFLINE", message: "Offline")) }
+            guard let error = await deliverOnce(tid, text, cid, images, voice: voice, reply: reply, keys: keys) else { return }
+            guard let ks = keys else { return notDelivered(tid, text, cid, images, reply, error) }
+            if Self.socketGone(error) {
+                if at(hub) { guard let s = again.next() else { return notDelivered(tid, text, cid, images, reply, error) }; try? await Task.sleep(for: .seconds(s)) }
+                while !at(hub), !ks.contains(where: { $0.state == .gone }) { try? await Task.sleep(for: .seconds(1)) }
+            } else if !gone, (error as? DError)?.code == "attachment.gone" { gone = true; ks.forEach(uploads.again) } else { return notDelivered(tid, text, cid, images, reply, error) }
+        }
+    }
+    private func deliverOnce(_ tid: String, _ text: String, _ cid: String, _ images: [Data], voice: [String: Any]?, reply: [String: String]?, keys: [PictureUpload]?) async -> Error? {
         do {
             var p: [String: Any] = ["thread": tid, "text": text, "clientId": cid]
             if let voice { p["voice"] = voice }
             if let reply { p["replyTo"] = reply }
-            if !images.isEmpty { p["attachments"] = Self.attachmentsParam(images) }
+            if let keys { p["attachments"] = keys.map { ["key": $0.key, "name": $0.name, "mime": $0.mime, "bytes": $0.bytes.count] as [String: Any] } }
+            else if !images.isEmpty { p["attachments"] = Self.attachmentsParam(images) }
             let r: DEntryReply = try await call("message.send", p)
             // the pictures sent stay on this phone under the hub's ids: no fetch for what we just sent
             for (i, a) in r.entry.attachments.enumerated() where i < images.count { Self.attachmentCache.setObject(images[i] as NSData, forKey: a.id as NSString) }
             put(r.entry, in: tid)
             await loadQueue(tid)
-        } catch {
-            if images.isEmpty, var l = entries[tid], let i = l.firstIndex(where: { $0.clientId == cid }) {
-                l.remove(at: i); entries[tid] = l
-                // the socket went: into the outbox, sent again (same clientId, posted once) when connected
-                if Self.socketGone(error) { outbox.push(thread: tid, text: text, clientId: cid, replyTo: reply); saveOutbox() }
-                // the hub said no: its words, and the text back into the draft (and what it answered back over it)
-                else { refused(tid, text, error, reply: reply) }
-                return
-            }
-            if var l = entries[tid], let i = l.firstIndex(where: { $0.clientId == cid }) { l[i].sending = false; l[i].failed = true; entries[tid] = l }
+            return nil
+        } catch { return error }
+    }
+    private func notDelivered(_ tid: String, _ text: String, _ cid: String, _ images: [Data], _ reply: [String: String]?, _ error: Error) {
+        if images.isEmpty, var l = entries[tid], let i = SnapshotReconcile.waiting(l, cid) {
+            l.remove(at: i); entries[tid] = l
+            // the socket went: into the outbox, sent again (same clientId, posted once) when connected
+            if Self.socketGone(error) { outbox.push(thread: tid, text: text, clientId: cid, replyTo: reply); saveOutbox() }
+            // the hub said no: its words, and the text back into the draft (and what it answered back over it)
+            else { refused(tid, text, error, reply: reply) }
+            return
         }
+        if var l = entries[tid], let i = SnapshotReconcile.waiting(l, cid) { l[i].sending = false; l[i].failed = true; entries[tid] = l }
     }
     /// The call never got the hub's answer (no socket, cut, or no reply): not a refusal, so the message is kept and sent again.
     nonisolated static func socketGone(_ e: Error) -> Bool { guard let d = e as? DError else { return true }; return d.code == "OFFLINE" || d.code == "TIMEOUT" }
@@ -2005,20 +2080,24 @@ final class DataClient {
     private func flushOutbox(_ g: Int) async {
         guard !flushing else { return }
         flushing = true; defer { flushing = false }
-        while g == gen, conn == .online, let it = outbox.next {
-            do {
-                var p: [String: Any] = ["thread": it.thread, "text": it.text, "clientId": it.clientId]
-                if let r = it.replyTo { p["replyTo"] = r }
-                let r: DEntryReply = try await call("message.send", p)
-                outbox.sent(it.clientId); saveOutbox()
-                put(r.entry, in: it.thread)
-                await loadQueue(it.thread)
-            } catch {
-                if Self.socketGone(error) { return }
-                outbox.sent(it.clientId); saveOutbox()
-                refused(it.thread, it.text, error, reply: it.replyTo)
-            }
+        while g == gen, conn == .online, let it = outbox.next(behind: lanes.busy) { if await !sendKept(it, hubKey) { return } }
+    }
+    /// One of the outbox to the hub. False: no answer, it stays.
+    private func sendKept(_ it: Outbox.Item, _ hub: String) async -> Bool {
+        do {
+            var p: [String: Any] = ["thread": it.thread, "text": it.text, "clientId": it.clientId]
+            if let r = it.replyTo { p["replyTo"] = r }
+            let r: DEntryReply = try await call("message.send", p)
+            guard hubKey == hub else { return false } // another hub's outbox is open now: sent again there, it posts once
+            outbox.sent(it.clientId); saveOutbox()
+            put(r.entry, in: it.thread)
+            await loadQueue(it.thread)
+        } catch {
+            if Self.socketGone(error) || hubKey != hub { return false }
+            outbox.sent(it.clientId); saveOutbox()
+            refused(it.thread, it.text, error, reply: it.replyTo)
         }
+        return true
     }
     nonisolated static func outboxURL(_ hub: String) -> URL {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -2055,9 +2134,7 @@ final class DataClient {
     func blobBytes(_ path: String) async -> Data? {
         guard path.hasPrefix("/blob/"), let link, let u = Pairing.http(link, path: path, token: false) else { return nil }
         var req = URLRequest(url: u)
-        if let w = Pairing.socket(link),
-           let tok = URLComponents(url: w, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "token" })?.value,
-           !tok.isEmpty {
+        if let tok = Pairing.token(link), !tok.isEmpty {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
         guard let (d, r) = try? await URLSession.shared.data(for: req), (r as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -2154,7 +2231,7 @@ final class DataClient {
     func restore(_ tid: String, _ r: DRestore) async {
         do { _ = try await call("thread.restore", ["thread": tid, "turn": r.turn, "commit": r.commit], as: DEmpty.self) } catch { failure = error.localizedDescription }
     }
-    func interrupt(_ tid: String) async { _ = try? await call("turn.interrupt", ["thread": tid], as: DEmpty.self) }
+    func interrupt(_ tid: String) async { SurfaceCenter.shared.voice.cut(usingKey, thread: tid); _ = try? await call("turn.interrupt", ["thread": tid], as: DEmpty.self) }
     func addProject(path: String, title: String = "") async throws -> DProject {
         var p: [String: Any] = ["path": path]; if !title.isEmpty { p["title"] = title }
         let r: DProjectReply = try await call("project.add", p)
@@ -2707,19 +2784,27 @@ final class DataClient {
         NSLog("BPWake cache_load v2=false threads=%d sections=%d ms=%.1f", threads.count, sections.count, ms)
         #endif
     }
+    /// Something kept on disk changed. Open threads are saved in a moment; the list is one file, rewritten whole whatever changed in it, so it is
+    /// held back (ShellHold): what waits is written when the app leaves the front or another hub is used. What the hub cannot send again (the open
+    /// thread and the places read to) does not wait: SavedPlace.
     private func scheduleSave() {
+        shellOwed = link.flatMap { Pairing.key($0) }
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled, let self else { return }
-            self.flushCacheNow()
+            let wait = self.shellHold.wait(now: ProcessInfo.processInfo.systemUptime)
+            self.save(shell: wait == 0)
+            guard wait > 0, self.shellTask == nil else { return }
+            self.shellTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let self else { return }
+                self.save(shell: true)
+            }
         }
     }
-    /// Captures immutable snapshots on MainActor and writes them atomically on SnapshotStore's background queue.
-    func flushCacheNow() {
-        saveTask?.cancel(); saveTask = nil
-        guard let hub = link.flatMap({ Pairing.key($0) }) else { return }
-        let shell = ShellSnapshot(
+    private func shellSnapshot(_ hub: String) -> ShellSnapshot<DSection, DGroupTo, DSwarmRow> {
+        ShellSnapshot(
             hub: hub,
             epoch: hubEpoch,
             seq: shellSeq,
@@ -2738,6 +2823,13 @@ final class DataClient {
             scrollAnchors: scrollAnchors,
             chips: chips
         )
+    }
+    func flushCacheNow() { save(shell: true) }
+    /// Captures immutable snapshots on MainActor and writes them atomically on SnapshotStore's background queue.
+    private func save(shell: Bool) {
+        saveTask?.cancel(); saveTask = nil
+        guard let hub = link.flatMap({ Pairing.key($0) }) else { return }
+        if shell { shellTask?.cancel(); shellTask = nil; shellOwed = nil; shellHold.wrote(now: ProcessInfo.processInfo.systemUptime) }
         let keepIds = SnapshotReconcile.pinnedThreadIds(
             activeThreadId: activeThreadId,
             botThreadIds: bots.map(\.thread),
@@ -2781,6 +2873,9 @@ final class DataClient {
             ))
         }
         let snapsToWrite = threadSnaps
+        let place = SavedPlace(hub: hub, activeThreadId: activeThreadId, scrollAnchors: scrollAnchors), moved = place != placeSaved
+        placeSaved = place
+        guard shell || moved || !snapsToWrite.isEmpty else { return }
         let pinnedIds: Set<String> = Set([activeThreadId].compactMap { $0 })
         var bgTaskId = UIBackgroundTaskIdentifier.invalid
         bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "BackplaneSnapshotSave") {
@@ -2797,13 +2892,10 @@ final class DataClient {
                 }
             }
         }
-        snapshotStore.saveShellAsync(shell) { [snapshotStore] in
-            if snapsToWrite.isEmpty {
-                endBg()
-            } else {
-                snapshotStore.saveThreadsAsync(hubKey: hub, snapshots: snapsToWrite, keepIds: keepIds, pinnedIds: pinnedIds, onComplete: endBg)
-            }
-        }
+        // (one queue: the list or the place first, then the threads)
+        if shell { snapshotStore.saveShellAsync(shellSnapshot(hub), onComplete: snapsToWrite.isEmpty ? endBg : nil) }
+        else if moved { snapshotStore.savePlaceAsync(place, onComplete: snapsToWrite.isEmpty ? endBg : nil) }
+        if !snapsToWrite.isEmpty { snapshotStore.saveThreadsAsync(hubKey: hub, snapshots: snapsToWrite, keepIds: keepIds, pinnedIds: pinnedIds, onComplete: endBg) }
     }
 }
 

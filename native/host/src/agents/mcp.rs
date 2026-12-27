@@ -1,13 +1,11 @@
 //! The Backplane MCP server an agent is started with (`--mcp-config`): JSON-RPC over HTTP POST on a loopback port,
 //! one URL per thread and process generation (`/mcp/<thread>.<gen>?k=<HMAC>`), as src/core/mcp and server's
-//! Mcp.* do. Ported tools: permission_prompt (with its parked answer), thread_list, thread_read, thread_send,
-//! thread_interrupt, thread_wait, thread_update (title), viewer_show, orchestrator_capabilities, kicad_ipc and kicad_ipc_status (the files stream's crate::files::kicad::ipc). Every other tool the JS hub
-//! lists (delegation and tasks, work/wake/lock, secrets, terminals, browser, kicad_ipc, deploy, review, told, task board,
-//! settings) is not listed here and answers "unknown tool": it belongs to the stream that owns that area.
+//! Mcp.* do.
 //! tools/list is the JS hub's own definitions (fixtures/mcp-tools.json) for the tools implemented, plus the order tools, which depend on the thread (settings/order.rs).
 mod gate;
+pub(crate) mod page;
 mod human;
-pub(crate) use human::{dismissed, publishing, waiting_for_person, PendingResult, Prompt};
+pub(crate) use human::{answer_unread, dismissed, publishing, waiting_for_person, PendingResult, Prompt};
 #[cfg(test)]
 pub(crate) mod registry;
 #[cfg(test)]
@@ -16,7 +14,7 @@ pub use registry::Registered;
 pub use ToolSet as Registered;
 pub(crate) mod kicad_code;
 pub(crate) mod pilot;
-use super::{lines::hub_id, now_s, Agents};
+use super::{lines::{hub_id, s as sv}, now_s, Agents};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{sync::{Arc, Weak}, time::Duration};
@@ -109,7 +107,7 @@ pub fn shaped(ok: bool, body: &Value) -> Value {
         _ => content(ok, body),
     }
 }
-fn fail(msg: &str) -> (bool, Value) { (false, json!({"error":msg})) }
+pub(super) fn fail(msg: &str) -> (bool, Value) { (false, json!({"error":msg})) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AltiumTools { None, WriteOnly, All }
@@ -132,7 +130,6 @@ pub fn perm_text(v: &Value) -> Value { json!({"content":[{"type":"text","text":v
 pub fn perm_allow(input: &Value) -> Value { json!({"behavior":"allow","updatedInput":input}) }
 pub fn perm_deny(msg: &str) -> Value { json!({"behavior":"deny","message":msg}) }
 pub const PLAN_NOTE: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request.";
-fn sv<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 pub fn perm_detail(input: &Value) -> String {
     for k in ["command", "file_path", "url", "pattern"] { let x = sv(input, k); if !x.is_empty() { return x.to_string() } }
     input.to_string().chars().take(400).collect()
@@ -268,7 +265,7 @@ pub(super) enum Permission {
 
 pub struct Parked { pub thread: String, pub tool: String, pub input: Value, pub id: Value, pub tx: oneshot::Sender<String> }
 
-pub struct Mcp { pub port: u16, pub(crate) secret: String, ag: Weak<Agents>, tools: Vec<Value>, sem: Arc<Semaphore> }
+pub struct Mcp { pub port: u16, pub(crate) secret: String, ag: Weak<Agents>, tools: Vec<Value>, sem: Arc<Semaphore>, /** the parts server at our own address (mcpx/parts.rs) */ pub parts: Arc<crate::mcpx::parts::Parts> }
 
 impl Mcp {
     pub async fn start(ag: &Arc<Agents>) -> anyhow::Result<Arc<Mcp>> {
@@ -299,7 +296,8 @@ impl Mcp {
         let port = l.local_addr()?.port();
         let all: Value = serde_json::from_str(TOOLS_JSON)?;
         let tools: Vec<Value> = all["result"]["tools"].as_array().cloned().unwrap_or_default().into_iter().filter(|t| IMPLEMENTED.contains(&sv(t, "name"))).collect();
-        let m = Arc::new(Mcp { port, secret, ag: Arc::downgrade(ag), tools, sem: Arc::new(Semaphore::new(MAX_CONNS)) });
+        let parts = Arc::new({ let h = home.clone(); tokio::task::spawn_blocking(move || crate::mcpx::parts::Parts::load(&h)).await? });
+        let m = Arc::new(Mcp { port, secret, ag: Arc::downgrade(ag), tools, sem: Arc::new(Semaphore::new(MAX_CONNS)), parts });
         if m.port != want_port || saved["secret"].as_str() != Some(m.secret.as_str()) {
             let (file, body) = (home.join("mcp").join("endpoint.json"), json!({"port": m.port, "secret": m.secret}).to_string());
             let _ = tokio::task::spawn_blocking(move || { let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new("."))); let _ = std::fs::write(&file, body); }).await;
@@ -406,6 +404,7 @@ impl Mcp {
             trace(port, cid, &format!("head {method} {} clen={clen} chunked={chunked} close={close} got={}", target.split('?').next().unwrap_or(""), buf.len() - head_len));
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));
             let seg = path.strip_prefix("/mcp/").unwrap_or("");
+            let (seg, parts) = match seg.strip_suffix("/parts") { Some(s) => (s, true), None => (seg, false) }; // the parts server, by the same key
             // the key rides in `Authorization: Bearer` (Codex: its argv never carries it, F-009) or, for a client that can only hold a URL, in `?k=`
             let k = if bearer.is_empty() { query.split('&').find_map(|p| p.strip_prefix("k=")).unwrap_or("") } else { bearer.as_str() };
             if seg.is_empty() || !same(k, &mcp_key(&self.secret, seg)) {
@@ -470,6 +469,11 @@ impl Mcp {
                 if close { finish_close(&mut s).await; return Ok(()) }
                 continue;
             }
+            if parts {
+                self.parts.serve(self.ag.upgrade(), seg, &body, &mut s, close).await?;
+                if close { finish_close(&mut s).await; return Ok(()) }
+                continue;
+            }
             let (thread, gen) = seg.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((seg.to_string(), String::new()));
             if tracing() { let o: Value = serde_json::from_str(&body).unwrap_or(Value::Null); trace(port, cid, &format!("dispatch {seg} {} {}", sv(&o, "method"), o.pointer("/params/name").and_then(Value::as_str).unwrap_or(""))); }
             let t0 = std::time::Instant::now();
@@ -499,7 +503,7 @@ impl Mcp {
         }
         tools.extend(crate::settings::order::listed(ag, thread).await);
         for s in ag.tool_sets() { tools.extend(s.list(thread)) }
-        let (cwd, tier, is_bot, th_hw, th_title, compact) = {
+        let (cwd, tier, is_bot, th_hw, th_title, compact, claude) = {
             let w = ag.world().await;
             let cwd = w.cwd(thread);
             let t = w.threads.get(thread);
@@ -509,7 +513,7 @@ impl Mcp {
             let model = crate::settings::models::sanitize_model_now(&prov, &raw_model);
             let tier = super::tier::ModelTier::classify(&prov, &model, &w.setting(super::tier::SETTING_TIER), &w.setting(super::tier::SETTING_FRONTIER_MODELS));
             let is_bot = !w.bot(thread).is_empty();
-            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov))
+            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov), prov == "claude")
         };
         let (alt_tools, has_design, has_ki, has_alt, has_mech, alt_inst, greenfield, hw_intent) = if cwd.is_empty() {
             (AltiumTools::None, false, false, false, false, false, false, th_hw || super::prompt::has_hardware_intent(&th_title))
@@ -572,6 +576,7 @@ impl Mcp {
         tools.extend(super::sexcrandr::tools());
         // Frontier tier: progressive disclosure (`harness_guide`), omit dead CAD tools on pure software projects, keep full hardware tools on CAD/greenfield/hardware-intent threads
         if tier.is_frontier() { super::harness_guide::compact_tools_for_frontier(&mut tools, kicad_active, has_alt, has_mech || hardware_active, alt_inst); }
+        if claude && kicad_active { super::harness_guide::brief_for_claude(&mut tools); }
         if pilot::enabled(ag).await { tools.push(pilot::definition()); }
         if kicad_code::enabled(ag).await && tools.iter().any(|t| t["name"] == "kicad_edit") {
             tools.push(kicad_code::definition());
@@ -661,15 +666,14 @@ impl Mcp {
         }
         if name == super::ask::TOOL {
             let (agent, th, request) = (ag.clone(), thread.to_owned(), id.clone());
-            let call = async move { Self::ask_user(&agent, &th, &request, &a).await };
             let (ok, body) = if gen.is_empty() {
                 tokio::select! {
-                    r = call => r,
+                    r = Self::ask_user(&agent, &th, &request, &a) => r,
                     _ = disconnected(sock) => return None,
                 }
-            } else { human::interactive(ag, thread, gen, name, call).await };
+            } else { Self::ask_card(ag, thread, &a).await };
             let mut res = result(id, shaped(ok, &body));
-            if let Some(block) = ag.ride_take(thread).await {
+            if let Some(block) = ag.ride_take_gen(thread, gen).await {
                 if let Some(arr) = res.pointer_mut("/result/content").and_then(Value::as_array_mut) {
                     arr.push(json!({"type":"text","text":block}));
                 }
@@ -703,7 +707,7 @@ impl Mcp {
             "lock_acquire" => ag.tool_lock_acquire(thread, &a).await,
             "lock_release" => ag.tool_lock_release(thread, &a).await,
             "lock_cancel" => ag.tool_lock_cancel(thread, &a).await,
-            "lock_list" => ag.tool_lock_list().await,
+            "lock_list" => ag.tool_lock_list(&a).await,
             "thread_launch" => ag.tool_launch(thread, &a).await,
             "delegate_task" => ag.tool_delegate(thread, &a).await,
             "task_status" => ag.tool_task_status(thread, &a).await,
@@ -783,6 +787,13 @@ impl Mcp {
                     crate::term::tools::call(&hub, &th, "task_pause", &a).await.unwrap_or_else(|| fail("unknown tool"))
                 }).await
             }
+            // it only waits (up to 2 minutes): a message that came in ends the wait, and the answer is the terminal as it is now
+            "terminal_read" => {
+                let read = |a: Value| async move { crate::term::tools::call(&ag.hub, thread, name, &a).await.unwrap_or_else(|| fail("unknown tool")) };
+                let mail = async { while !ag.mail_waits(thread) { tokio::time::sleep(std::time::Duration::from_millis(250)).await } };
+                let r = tokio::select! { biased; r = read(a.clone()) => Some(r), _ = mail => None };
+                match r { Some(r) => r, None => read(json!({"id": a["id"], "waitMs": 0})).await }
+            }
             n if crate::term::tools::NAMES.contains(&n) => crate::term::tools::call(&ag.hub, thread, n, &a).await.unwrap_or_else(|| fail("unknown tool")),
             "viewer_show" => if a.get("render").and_then(Value::as_bool) == Some(true) { ag.viewer_show_and_render(thread, &a).await } else { ag.viewer_show(thread, sv(&a, "path"), sv(&a, "kind"), true, true).await },
             "tscircuit_export" => {
@@ -803,7 +814,8 @@ impl Mcp {
                     Err(error) => (false, json!({"error":error})),
                 }
             }
-            "viewer_render" => ag.viewer_render(thread, &a).await,
+            // (a large model's pictures take minutes and gigabytes: when the agent hangs up, the programs that draw them end with the call)
+            "viewer_render" => tokio::select! { r = ag.viewer_render(thread, &a) => r, _ = disconnected(sock) => return None },
             n if ag.tool_sets().iter().any(|s| s.owns(n)) => {
                 // a board or schematic written/renamed/deleted directly holds its document's lock and refuses over unsaved KiCad edits
                 let gate = if matches!(n, "files_write" | "files_rename" | "files_delete") {
@@ -829,7 +841,7 @@ impl Mcp {
             _ => fail("unknown tool"),
         };
         let mut res = result(id, shaped(ok, &body));
-        if let Some(block) = ag.ride_take(thread).await { if let Some(a) = res.pointer_mut("/result/content").and_then(Value::as_array_mut) { a.push(json!({"type":"text","text":block})) } }
+        if let Some(block) = ag.ride_take_gen(thread, gen).await { if let Some(a) = res.pointer_mut("/result/content").and_then(Value::as_array_mut) { a.push(json!({"type":"text","text":block})) } }
         Some(res)
     }
 
@@ -895,14 +907,19 @@ impl Mcp {
         Permission::Ask(ev)
     }
 
-    async fn ask_user(ag: &Arc<Agents>, thread: &str, id: &Value, a: &Value) -> (bool, Value) {
-        let (detail, spec) = match super::ask::parse_input(a) {
-            Ok(x) => x,
-            Err(why) => return fail(&why),
-        };
+    fn ask_opened(ag: &Arc<Agents>, thread: &str, a: &Value) -> Result<(super::ask::QuestionSpec, Value), String> {
+        let (detail, spec) = super::ask::parse_input(a)?;
         let now = now_s();
-        let ask = hub_id("q", now, ag.seq_n());
-        let ev = json!({"$":"AskOpened","id":ask,"thread":thread,"kind":"input","tool":super::ask::TOOL,"detail":detail,"options":spec.encode(),"at":now});
+        let ev = json!({"$":"AskOpened","id":hub_id("q", now, ag.seq_n()),"thread":thread,"kind":"input","tool":super::ask::TOOL,"detail":detail,"options":spec.encode(),"at":now});
+        Ok((spec, ev))
+    }
+    /// An agent's `ask_user`: the card is opened and the call answered at once; the person's answer wakes the thread (human.rs `open_card`).
+    async fn ask_card(ag: &Arc<Agents>, thread: &str, a: &Value) -> (bool, Value) {
+        match Self::ask_opened(ag, thread, a) { Ok((_, ev)) => ag.open_card(ev).await, Err(why) => fail(&why) }
+    }
+    /// A caller that is no agent of a thread: it cannot be woken, so it waits on its connection.
+    async fn ask_user(ag: &Arc<Agents>, thread: &str, id: &Value, a: &Value) -> (bool, Value) {
+        let (spec, ev) = match Self::ask_opened(ag, thread, a) { Ok(x) => x, Err(why) => return fail(&why) };
         match ag.wait_for_answer(ev, a.clone(), id.clone()).await {
             Ok(answer) => (true, super::ask::tool_result(&spec, &answer)),
             Err(e) => fail(&e),
@@ -910,7 +927,7 @@ impl Mcp {
     }
 }
 
-async fn disconnected(sock: &mut TcpStream) {
+pub(crate) async fn disconnected(sock: &mut TcpStream) {
     let mut probe = [0u8; 1];
     while matches!(sock.read(&mut probe).await, Ok(1)) {}
 }

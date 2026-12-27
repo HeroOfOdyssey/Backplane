@@ -88,7 +88,7 @@ async fn order(s: &S, how: &str, bot: &str) { s.hub.commit(&json!({"$":"PushOrde
     fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) { for e in std::fs::read_dir(d).unwrap().flatten() { let p = e.path(); if p.is_dir() { walk(&p, out) } else if p.extension().map_or(false, |x| x == "rs") { out.push(p) } } }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"); let mut files = vec![]; walk(&root, &mut files);
     // import014: the hub's own one notice that a 0.14 import ended (Source::import_done, admitted only as how "import" with no bot)
-    let allowed = ["push/mod.rs", "bots/tools.rs", "bots/routines.rs", "bots/mail/escalate.rs", "state/mod.rs", "bots/tests/push.rs", "import014/mod.rs", "import014/tests.rs", "net/alwayson/mod.rs"];
+    let allowed = ["push/mod.rs", "bots/tools.rs", "bots/routines.rs", "bots/mail/escalate.rs", "state/mod.rs", "bots/tests/push.rs", "import014/mod.rs", "import014/tests.rs", "net/alwayson/mod.rs", "fold_golden.rs" /* tests only: a generated log */];
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
         if allowed.contains(&rel.as_str()) { continue }
@@ -128,6 +128,23 @@ fn quiet_window_around(m: u64) -> String {
     let a = s.fake.wait(1).await; assert_eq!(a[0]["aps"]["alert"]["body"], "This one passes");
     set(&s.hub, push::QUIET, "off").await;
     assert_eq!(s.fake.wait(2).await.len(), 2, "quiet off lets the held one go");
+}
+
+#[tokio::test] async fn urgent_bypass_keeps_done_quiet_and_delivers_it_without_through() {
+    let s = setup("quiet-done").await;
+    person(&s, 0).await;
+    set(&s.hub, push::QUIET, &quiet_around_now(&s).await).await;
+    set(&s.hub, push::QUIET_URGENT, "on").await;
+    settle(&s).await;
+    let r = notify(&s, "done", "Build finished", now_s()).await;
+    assert!(r.0, "{r:?}");
+    until(&s.hub, |l| l.iter().any(|e| e["key"] == push::BOOK && e["value"].as_str()
+        .and_then(|v| serde_json::from_str::<Book>(v).ok())
+        .is_some_and(|b| b.held.len() == 1 && b.held[0].reason == "done"))).await;
+    assert!(s.fake.alerts().is_empty());
+    set(&s.hub, push::QUIET, "off").await;
+    until(&s.hub, |l| l.iter().any(|e| e["$"] == "PushSent" && e["kind"] == "done" && e["through"] == false)).await;
+    assert_eq!(s.fake.alerts().len(), 1);
 }
 
 #[tokio::test] async fn a_dead_token_is_retired() {
@@ -345,6 +362,36 @@ async fn asked(s: &S, id: &str, tool: &str, detail: &str) {
     let t = glance(&s.hub).await.to_string();
     for hidden in ["Worker", "cargo test", "secret-plans"] { assert!(!t.contains(hidden), "{hidden} in {t}") }
     assert!(t.contains("\"a1\""), "the request is still counted and opens in the app");
+}
+/// An account of `n` threads put straight into the model: ties in activity, archived, deleted, never active and running ones, and the newest ones private.
+async fn account(s: &S, n: usize, private: usize) {
+    let mut m = s.hub.model.write().await;
+    for i in 0..n {
+        let id = if i < private { format!("mailcoord-x-{i}") } else { format!("g{i}") };
+        m.threads.insert(id, crate::model::ThreadMeta { project: format!("p{}", i % 7), title: format!("## **Thread** [{i}](https://example.com/{i}) `x`"), turn: if i % 997 == 500 { "running" } else { "completed" }.into(),
+            activity: if i % 53 == 52 { 0 } else { 5_000_000_000 - (i / 3) as u64 }, archived: i % 11 == 10, deleted: i % 13 == 12, ..Default::default() });
+    }
+}
+#[tokio::test] async fn a_glance_cleans_only_the_titles_it_shows_and_a_hidden_thread_gives_its_place_to_the_next() {
+    let s = setup("glance-titles").await;
+    for (n, private) in [(1_000, 0), (1_000, 20), (14_000, 20)] {
+        { let mut m = s.hub.model.write().await; m.threads.retain(|id, _| !id.starts_with('g') && !id.starts_with("mailcoord-x-")); }
+        account(&s, n, private).await;
+        push::CLEANED.with(|c| c.set(0));
+        let g = glance(&s.hub).await;
+        let cleaned = push::CLEANED.with(|c| c.get());
+        assert!(cleaned < 60, "{n} threads: {cleaned} titles cleaned to show {} running and {} recent", g["threads"].as_array().unwrap().len(), g["recent"].as_array().unwrap().len());
+        // what is shown, worked out the plain way: every thread, newest first, then by id
+        let mut want: Vec<(u64, String, String)> = s.hub.model.read().await.threads.iter()
+            .filter(|(id, t)| !t.deleted && !t.archived && t.turn != "running" && t.activity > 0 && !id.starts_with("mailcoord-"))
+            .map(|(id, t)| (t.activity, id.clone(), t.title.clone())).collect();
+        want.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let want: Vec<Value> = want.iter().take(8).map(|(at, id, title)| json!([id, push::plain(title, 72), at])).collect();
+        let got: Vec<Value> = g["recent"].as_array().unwrap().iter().map(|r| json!([r["thread"], r["title"], r["at"]])).collect();
+        assert_eq!(got, want, "{n} threads, the newest {private} private");
+        assert!(got.iter().all(|r| r[1].as_str().unwrap().starts_with("Thread ")), "cleaned: {got:?}");
+        assert!(g["threads"].as_array().unwrap().iter().all(|r| r["title"].as_str().unwrap().starts_with("Thread ")), "{}", g["threads"]);
+    }
 }
 #[tokio::test] async fn a_focus_that_hides_names_redacts_that_phone_and_no_other() {
     let s = setup("focus").await; device(&s.hub, "tok2").await;

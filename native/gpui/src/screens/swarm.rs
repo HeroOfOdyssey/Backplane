@@ -7,7 +7,7 @@ use super::{md::{self, Block, Inline, Span}, settings::{flush_fields, Field, Fie
 use crate::{art, hub::Command, i18n::{tf, trs}, script::{Ctl, CtlEntry}, string, theme, Backplane};
 use gpui::{prelude::*, *};
 use serde_json::Value;
-use std::{collections::HashMap, rc::Rc, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+use std::{collections::HashMap, rc::Rc};
 
 const SEP: char = '\u{1f}';
 fn arr<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> { v[k].as_array().into_iter().flatten() }
@@ -269,8 +269,7 @@ fn inert(light: bool, label: String) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     div().px_2().py_1().text_size(crate::scale::tpx(12.)).border_1().border_color(c("line")).bg(c("raise")).text_color(c("faint")).opacity(0.6).child(label).into_any_element()
 }
-fn field_box(light: bool, fields: &HashMap<String, FieldSlot>, name: &str, min_h: f32) -> Option<AnyElement> { field_box_w(light, fields, name, min_h, Some(560.)) }
-/// `field_box` that spans its parent (`max` None): the New swarm form's boxes all end on the column's right edge.
+/// A field's box, at most `max` wide or spanning its parent (None): the New swarm form's boxes all end on the column's right edge.
 fn field_box_w(light: bool, fields: &HashMap<String, FieldSlot>, name: &str, min_h: f32, max: Option<f32>) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     fields.get(name).map(|s| div().w_full().when_some(max, |d, m| d.max_w(px(m))).min_h(px(min_h)).px_2().py_1().border_1().border_color(c("line")).bg(c("view")).child(s.input.clone()).into_any_element())
@@ -445,13 +444,6 @@ pub struct BoardMeta {
     pub machines: HashMap<String, (String, bool)>,
 }
 
-static SWARM_FAR: AtomicBool = AtomicBool::new(false);
-fn note_swarm_far(list: &ListState) -> bool {
-    let (max, y) = (f32::from(list.max_offset_for_scrollbar().height), -f32::from(list.scroll_px_offset_for_scrollbar().y));
-    let far = super::glue::far_from(max, y);
-    SWARM_FAR.swap(far, Relaxed) != far
-}
-
 impl Backplane {
     pub(crate) fn swarm_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let light = self.light();
@@ -488,7 +480,6 @@ impl Backplane {
         if self.screens.swarm_list_key != room_id {
             self.screens.swarm_list.reset(posts_slice.len());
             self.screens.swarm_list_key = room_id.clone();
-            SWARM_FAR.store(false, Relaxed);
         } else if let Some((range, count)) = diff_range(&self.screens.swarm_post_sigs, &sigs) {
             super::glue::splice_keeping(&self.screens.swarm_list, range, count);
         }
@@ -564,7 +555,7 @@ impl Backplane {
             div().flex().flex_col().gap_2().px_3().py_2().border_b_1().border_color(c("line")).bg(c("panel"))
                 .child(picks(cx, light, "swarm-add", add, &self.screens.fields, "safind", "swarm-add-provider", "swarm-add-model", ""))
                 .children(machine_picks(cx, light, "swarm-add", add, "swarm-add-machine", ""))
-                .child(div().flex().gap_2().items_center().children(field_box(light, &self.screens.fields, "sarole", 0.))
+                .child(div().flex().gap_2().items_center().children(field_box_w(light, &self.screens.fields, "sarole", 0., Some(560.)))
                     .child(div().id("swarm-add-cancel").px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("raise")).border_color(c("line")).child(trs("Cancel")).on_click(cx.listener(|this, _, _, cx| send(this, "form-close", "@sadd", cx))))
                     .child(div().id("swarm-add-go").px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")).child(trs("Add")).on_click(cx.listener(move |this, _, _, cx| {
                         let role = this.screens.fields.get("sarole").map(|s| s.input.read(cx).content.to_string()).unwrap_or_default();
@@ -596,31 +587,11 @@ impl Backplane {
                     let Some(this) = me.upgrade() else { return };
                     let rows = this.read(cx).active_rows();
                     reg.borrow_mut().resolve_by(|id| rows.iter().position(|e| e["id"].as_str() == Some(id)));
-                    let needs_poll = { let r = this.read(cx); !r.screens.img_poll && r.screens.images.loading() };
-                    if needs_poll { window.refresh(); }
+                    super::timeline::poll_after_frame(&this, window, cx);
                 }
             }, |_, _, _, _| {}).absolute().size_0())
-            .child(canvas({
-                let me = cx.entity().downgrade();
-                move |_, _, cx| {
-                    let Some(this) = me.upgrade() else { return };
-                    if note_swarm_far(&this.read(cx).screens.swarm_list) {
-                        cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
-                    }
-                }
-            }, |_, _, _, _| {}).absolute().size_0())
-            .when(!no_posts && SWARM_FAR.load(Relaxed), |d| {
-                d.child(div().absolute().bottom_3().left_0().right_0().flex().justify_center()
-                    .child(div().id("swarm-to-latest").flex().items_center().gap_1().px_3().py_1().border_1().border_color(c("line")).bg(c("raise")).cursor_pointer().hover(|s| s.bg(c("panel")))
-                        .text_size(crate::scale::tpx(12.)).text_color(c("text")).tooltip(crate::keys::tip("Go to the newest post", "", light))
-                        .child(art::icon("chevron-down", 14., c("dim"))).child(trs("Latest"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let n = this.screens.swarm_list.item_count();
-                            this.screens.swarm_list.scroll_to(ListOffset { item_ix: n, offset_in_item: px(0.) });
-                            SWARM_FAR.store(false, Relaxed);
-                            cx.notify();
-                        }))))
-            })
+            .child(self.screens.swarm_feed.footer(cx, light, "swarm-to-latest", room_id.clone(),
+        posts_slice, Some(self.screens.swarm_list.clone())))
             .when(!hover_text.is_empty(), |d| {
                 d.child(crate::ui::link_address(light, &hover_text, self.screens.swarm_list.viewport_bounds().size.width))
             });

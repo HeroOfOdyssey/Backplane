@@ -29,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -44,7 +43,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
@@ -62,6 +62,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 // Screens for the data/1 app, in the desktop client's language (native/gpui): flat panels on the same tokens, a state dot per thread; on a phone the controls are rounded (dShape, dShapeCard) and interface text is the system face (DText), mono stays for code, paths and small labels (DMono).
@@ -73,7 +75,6 @@ internal val dfaint @Composable get() = Color(if (dlight) 0xFF72777F else 0xFF5C
 internal val dview @Composable get() = Color(if (dlight) 0xFFF5F4EF else 0xFF08090B)
 internal val dinput @Composable get() = Color(if (dlight) 0xFF7446D0 else 0xFFB48CFF)
 // a thread's activity, one colour each (native/gpui/src/ui.rs `side_thread`): green working; red wanting the person or failed; grey otherwise
-@Composable internal fun dStateColor(s: String) = when (s) { "working" -> dok; "asking", "failed" -> dcs.error; else -> dfaint }
 /** A row's dot as the desktop's sidebar draws it (gpui siderow.rs `dot_of`): the hub's word for the thread (`status`) picks the colour and the shape; finished is the
  *  green dot (a turn done, not yet settled: ready for you to look at). An older hub sends no word: the turn's state decides. */
 internal data class DotLook(val color: Color, val round: Boolean, val hollow: Boolean)
@@ -1494,6 +1495,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
     val rows = remember(list, running, splitRuns) { DataFold.rows(list, running, splitRuns) }
     val shownFolds = remember(id) { HashSet<String>() }
     val rowKeys = remember(rows) { DataFold.keys(rows, shownFolds) }
+    val paras = DataClient.paras(id) // the reply being written, as far as it is
     val initialAnchor = remember(id) { DataClient.scrollAnchor(id) }
     val initialPos = remember(id) {
         SnapshotCache.resolveScrollAnchorIndex(initialAnchor, rows)
@@ -1507,7 +1509,8 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
         SideEffect { DataClient.markFirstCachedPaint("thread:$id", rows.size) }
     }
     // the reader's place: the list follows the newest row only while they are at the end of it
-    var stick by remember(id) { mutableStateOf(initialAnchor?.stick ?: true) }
+    val follow = remember(id) { mutableStateOf(initialAnchor?.stick ?: true) }
+    var stick by follow
     var anchoredEntryId by remember(id) { mutableStateOf(initialAnchor?.entryId ?: "") }
     var anchoredOffsetPx by remember(id) { mutableStateOf(initialAnchor?.offsetPx ?: 0) }
     val latestRows by rememberUpdatedState(rows)
@@ -1516,7 +1519,6 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
         // offset here on every tick used to write two Compose states per frame.
         snapshotFlow { state.isScrollInProgress to state.canScrollForward }
             .collect { (moving, more) ->
-                stick = ThreadScroll.shouldFollow(stick, moving, more)
                 if (moving) {
                     DataClient.markFirstLocalAction("thread_scroll")
                 } else {
@@ -1525,7 +1527,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                         anchoredEntryId = entryId
                         anchoredOffsetPx = state.firstVisibleItemScrollOffset
                         DataClient.updateScrollAnchor(id, entryId, anchoredOffsetPx, stick)
-                    }
+                    } else anchoredEntryId = "" // reading the unfinished reply: its message takes its place in the list, nothing to go back to
                 }
             }
     }
@@ -1543,7 +1545,7 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
         // TalkBack and a keyboard scroll with no finger down; the app's own moves (scrollToItem) are jumps, not scrolls back
         snapshotFlow { state.isScrollInProgress && state.lastScrolledBackward }.collect { if (it && !held) drags++ }
     }
-    val placed by rememberUpdatedState(OlderPlaced(rowKeys, (if (list.isEmpty() && DataClient.listsLoaded) 1 else 0) + (if (thread?.state == "working") 1 else 0), DataClient.older[id]))
+    val placed by rememberUpdatedState(OlderPlaced(rowKeys, paras.size + (if (list.isEmpty() && paras.isEmpty() && DataClient.listsLoaded) 1 else 0) + (if (thread?.state == "working") 1 else 0), DataClient.older[id]))
     LaunchedEffect(state, id) {
         val gate = OlderGate(); val fill = OlderGate(maxChain = 5)
         fun look(): OlderRunway {
@@ -1576,24 +1578,8 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
             }
         }
     }
-    suspend fun toEnd() { if (!state.isScrollInProgress && state.layoutInfo.totalItemsCount > 0) state.scrollToItem(state.layoutInfo.totalItemsCount - 1, Int.MAX_VALUE) }
-    // A final delta can land during a fling. Re-evaluate on idle even if
-    // no further text arrives, but leave a detached reader where they are.
-    LaunchedEffect(rows.size, list.lastOrNull()?.text?.length, thread?.state, state.isScrollInProgress, state.canScrollForward, stick) {
-        if (ThreadScroll.canFollowTail(stick, state.isScrollInProgress) && state.canScrollForward) toEnd()
-    }
-    // the keyboard opening: a reader at the end (or within ~80 dp of it) keeps the newest row above the composer while the list shrinks; one who
-    // had scrolled up stays where they are
     @OptIn(ExperimentalLayoutApi::class)
     val imeUp = WindowInsets.isImeVisible
-    val nearPx = with(androidx.compose.ui.platform.LocalDensity.current) { 80.dp.roundToPx() }
-    LaunchedEffect(imeUp) {
-        if (!imeUp) return@LaunchedEffect
-        val li = state.layoutInfo; val last = li.visibleItemsInfo.lastOrNull()
-        if (!stick && (last == null || last.index != li.totalItemsCount - 1 || last.offset + last.size - li.viewportEndOffset > nearPx)) return@LaunchedEffect
-        stick = true
-        snapshotFlow { state.layoutInfo.viewportSize }.collect { if (stick) toEnd() }
-    }
     val field = DataClient.field(id); val draft = field.text
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val pending = remember(id) { DataClient.pendingImages(id) }
@@ -1648,6 +1634,8 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
         }
         DataClient.trackUpload(id, job)
     }
+    val early = DataClient.has("attachPictures")
+    LaunchedEffect(id, early, pending.toList()) { DataClient.picturesOfDraft(id, pending.toList()) }
     LaunchedEffect(id, DataClient.incomingImages.size) {
         if (DataClient.incomingImages.isNotEmpty()) {
             val imgs = DataClient.incomingImages.toList()
@@ -1838,11 +1826,13 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                 }
                 }
             }
-            if (list.isEmpty() && DataClient.listsLoaded) item("empty") { DMono(Msg.android_thread_empty, dcs.onSurfaceVariant, 13, Modifier.padding(14.dp)) }
+            items(paras.size, key = { "para:" + paras[it].id }, contentType = { "para" }) { ParaRow(id, paras[it]) }
+            if (list.isEmpty() && paras.isEmpty() && DataClient.listsLoaded) item("empty") { DMono(Msg.android_thread_empty, dcs.onSurfaceVariant, 13, Modifier.padding(14.dp)) }
             if (thread?.state == "working") item("working") { WorkingRow() }
         }
         OlderNotice(id, Modifier.align(Alignment.TopCenter))
         }
+        ChatFooter(id, state, list, "thread", follow) { it.id }
         DLine()
         if (!id.contains('~')) NoProviderBanner { DataClient.openAccounts = true }
         review?.let { r -> ReviewBar(r, !reviewing) { if (!reviewing) { reviewing = true; scope.launch { try { review = DataClient.reviewSet(id, r.value) } catch (e: Exception) { notice = e.message ?: "" } finally { reviewing = false } } } } }
@@ -2082,13 +2072,41 @@ private fun ToolRow(e: DEntry, reveal: () -> Unit) {
     }
 }
 
-/** The working square: breathes while the turn runs (the one animation on screen, and only while this row is). */
+/** A reply still being written: a message's Markdown (streamer mode included) in the message's place, with no footer. One list item for the
+ *  whole row, so when the message takes over at the same index the reader's place in it stays. */
+@Composable
+private fun ParaRow(tid: String, p: LivePara) {
+    val hubCopy = DataClient.has("copy")
+    val copy = remember(hubCopy) { CopyLookup.of(null, hubCopy, true) } // one object: a new one each time would draw every piece again
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp).testTag("thread.para"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        p.pieces.forEachIndexed { i, text ->
+            key(i) { MdText(text, thread = tid, copy = copy, allowRelativePaths = threadAllowsRelativePaths(tid)) }
+        }
+    }
+}
+
+/** The working square beside its word, while the turn runs. Its pose is read only where it is drawn: a step draws one frame and composes nothing. */
 @Composable
 private fun WorkingRow() {
-    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "working")
-    val a by t.animateFloat(0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(550), androidx.compose.animation.core.RepeatMode.Reverse), label = "breath")
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val pose = remember { mutableFloatStateOf(1f) }
+    // the steps stop with the app out of sight, and start again (or not, with animations turned off meanwhile) when it is back
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                val now = android.os.SystemClock.uptimeMillis()
+                pose.floatValue = WorkingSquare.pose(now)
+                delay(WorkingSquare.untilNext(now))
+            }
+            pose.floatValue = 1f
+        }
+    }
+    val color = dok
     Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp).testTag("thread.working"), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) { Box(Modifier.size((5 + 7 * a).dp).alpha(.45f + .55f * a).background(dok)) }
+        Box(Modifier.size(WorkingSquare.SIDE.dp).drawBehind {
+            val d = pose.floatValue; val side = WorkingSquare.size(d).dp.toPx()
+            drawRect(color, Offset((size.width - side) / 2, (size.height - side) / 2), Size(side, side), alpha = WorkingSquare.opacity(d))
+        })
         Spacer(Modifier.width(8.dp)); DText(Msg.phase_working, dcs.onSurfaceVariant, 14, lines = 1)
     }
 }
@@ -2245,17 +2263,18 @@ private fun EntryRow(tid: String, e: DEntry, reveal: (Int) -> Unit, goTo: (Strin
         else -> if (e.card == "review") ReviewSentCard(tid, e) else {
             // a hub note longer than two lines (the worktree, uncommitted design files) shows two lines and "…"; a tap opens it whole, a tap again
             // folds it. `long` is null until the folded text was measured; a short note is then drawn as before (links, selection).
-            var long by remember(e.id, e.text) { mutableStateOf<Boolean?>(null) }
+            val said = if (e.tone == "warn") Tr.t(e.text) else e.text // the hub's own words
+            var long by remember(e.id, said) { mutableStateOf<Boolean?>(null) }
             var open by remember(e.id) { mutableStateOf(false) }
-            val md = e.text.contains('`') || !e.copy.isNullOrEmpty()
+            val md = said.contains('`') || !e.copy.isNullOrEmpty()
             Row(Modifier.fillMaxWidth().then(if (long == true) Modifier.clickable { open = !open }.testTag("thread.note.fold") else Modifier).padding(horizontal = 14.dp, vertical = 4.dp)) {
                 val c = if (e.tone == "error") dcs.error else dcs.onSurfaceVariant
                 if (e.label.isNotEmpty()) { Text(streamed(Tr.t(e.label)), color = c, fontFamily = BpMono, fontSize = 12.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.width(8.dp)) }
                 Column(Modifier.weight(1f)) {
-                    if (long != false && !open) Text(streamed(if (md) e.text.replace("`", "") else e.text), color = c, fontFamily = BpMono, fontSize = 12.sp, lineHeight = if (md) 18.sp else androidx.compose.ui.unit.TextUnit.Unspecified,
+                    if (long != false && !open) Text(streamed(if (md) said.replace("`", "") else said), color = c, fontFamily = BpMono, fontSize = 12.sp, lineHeight = if (md) 18.sp else androidx.compose.ui.unit.TextUnit.Unspecified,
                         maxLines = 2, overflow = TextOverflow.Ellipsis, onTextLayout = { if (long == null) long = it.hasVisualOverflow })
-                    else if (md) MdText(e.text, thread = tid, copy = CopyLookup.of(e.copy, DataClient.has("copy")), color = c, fontSize = 12, mono = true, allowRelativePaths = threadAllowsRelativePaths(tid))
-                    else LinkText(e.text, tid, color = c, size = 12)
+                    else if (md) MdText(said, thread = tid, copy = CopyLookup.of(e.copy, DataClient.has("copy")), color = c, fontSize = 12, mono = true, allowRelativePaths = threadAllowsRelativePaths(tid))
+                    else LinkText(said, tid, color = c, size = 12)
                 }
             }
         }
@@ -2974,8 +2993,8 @@ private fun NewThreadScreen(project: String, back: () -> Unit, created: (String)
     if (full) ZoomPicDialog({ full = false }, { PictureCopy(bytes) }) { m, close -> ZoomPic(bytes, m, close) }
 }
 @Composable private fun PicById(id: String, size: Int, zoom: Boolean = false) {
-    var b by remember(id) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(id) { b = DataClient.picture(id) }
+    var b by remember(id) { mutableStateOf(DataClient.pictureKept(id)) }
+    LaunchedEffect(id) { if (b == null) untilThere(snapshotFlow { DataClient.conn == DataClient.Conn.ONLINE }) { DataClient.picture(id) }.collect { b = it } }
     val bytes = b
     if (bytes == null) { Box(Modifier.size(size.dp, (size / 2).dp).background(dcs.surfaceVariant)); return }
     PicZoomable(bytes, size, zoom)

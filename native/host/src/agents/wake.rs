@@ -1,9 +1,9 @@
 //! wake_on / wake_list / wake_cancel.
 //! A subscription is the log's `WakeSet`/`WakeDropped` (the state stream folds them as `wake.<id>`); what a firing has already
 //! told is `wake.seen.<id>.<event>`. This module keeps its own fold of those three, tails the log, and on a thread's turn end or
-//! opened ask tells the subscriber through `Agents::deliver_as`, like a launcher's report. Kinds served: `thread`. `work`, `pr` and `file`
-//! are refused by name until their pollers exist (work waits for work.rs's rows to settle; PARITY lists the rest).
-use super::{lines::hub_id, now_s, Agents};
+//! opened ask tells the subscriber through `Agents::deliver_as`, like a launcher's report. Kinds served: `thread`, the only one
+//! `wake_on` offers. `work`, `pr` and `file` are refused with the tool that does it (work_watch, work_run) until their pollers exist.
+use super::{lines::hub_id, mcp::fail, now_s, Agents};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 
@@ -11,6 +11,8 @@ use std::{collections::HashMap, sync::{Arc, Mutex}};
 pub const COPY_LINE: &str = "wake subscriptions are off on a copy of a log (BACKPLANE_COPY=1): nothing is subscribed, cancelled or woken here";
 const KINDS: [&str; 4] = ["thread", "work", "pr", "file"];
 const SERVED: [&str; 1] = ["thread"];
+/// Said to an agent that asks for another kind: what does the job instead.
+pub const UNSERVED: &str = "wake_on watches threads only (kind: thread). For a file or a process use work_watch, for a command that waits use work_run";
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Wake { pub id: String, pub by: String, pub kind: String, pub target: String, pub events: Vec<String>, pub once: bool, pub note: String, pub created: u64 }
@@ -25,7 +27,7 @@ pub fn allowed(kind: &str) -> &'static [&'static str] { match kind { "thread" =>
 
 /// Wake.error; "" when the request is fine.
 pub fn error(by: &str, kind: &str, target: &str, events: &[String]) -> String {
-    if !KINDS.contains(&kind) { return "kind must be thread, work, pr or file".into() }
+    if !KINDS.contains(&kind) { return UNSERVED.into() }
     if target.is_empty() || events.is_empty() || !events.iter().all(|e| allowed(kind).contains(&e.as_str())) { return "target and valid nonempty events are required".into() }
     if kind == "thread" && target.contains('~') { return "wake on a thread elsewhere is not supported yet".into() }
     if kind == "thread" && target == by { return "a subscriber cannot wake itself".into() }
@@ -67,7 +69,7 @@ impl Book {
     fn load(store: &crate::store::Store) -> Option<Book> { let b = crate::ckpt::load_json(&Self::path(store), store, crate::ckpt::stamps::WAKES, |b: &Book| b.at); if let Some(b) = &b { crate::ckpt::saved("wakes", b.at);
         if crate::ckpt::check_on() { let (s, n, a) = (store.clone(), b.at, serde_json::to_value(b).unwrap_or_default()); std::thread::spawn(move || { let mut f = Book::default(); while f.at < n { let e = (f.at + 4096).min(n); if let Ok(ls) = s.range(f.at, e) { for l in ls { f.apply(&l) } } f.at = e; } crate::ckpt::check("wakes book", a, serde_json::to_value(&f).unwrap_or_default()) }); } } b }
     fn save(&self, store: &crate::store::Store) { if crate::ckpt::due("wakes", self.at) { crate::ckpt::save_json(&Self::path(store), store, self.at, crate::ckpt::stamps::WAKES, self); crate::ckpt::saved("wakes", self.at) } }
-    fn apply(&mut self, line: &str) {
+    pub(crate) fn apply(&mut self, line: &str) {
         let Some(t) = crate::session::event_type(line) else { return };
         if !matches!(t, "WakeSet" | "WakeDropped" | "SettingSet") { return }
         if t == "SettingSet" && !line.contains("wake.seen.") { return }
@@ -167,7 +169,6 @@ impl Wakes {
 
 pub struct WakeTools(Arc<Wakes>);
 pub(super) const NAMES: [&str; 3] = ["wake_on", "wake_list", "wake_cancel"];
-fn fail(m: &str) -> (bool, Value) { (false, json!({"error":m})) }
 
 impl super::mcp::ToolSet for WakeTools {
     fn list(&self, _thread: &str) -> Vec<Value> { defs(&NAMES) }
@@ -196,7 +197,7 @@ impl Wakes {
         let (kind, target) = (a.get("kind").and_then(Value::as_str).unwrap_or(""), a.get("target").and_then(Value::as_str).unwrap_or(""));
         let events: Vec<String> = match a.get("events").and_then(Value::as_array) { Some(x) => x.iter().map(|e| e.as_str().unwrap_or("").to_string()).collect(), None => defaults(kind) };
         let e = error(by, kind, target, &events); if !e.is_empty() { return fail(&e) }
-        if !SERVED.contains(&kind) { return fail(&format!("wake on a {kind} is not served by the Rust hub yet")) }
+        if !SERVED.contains(&kind) { return fail(UNSERVED) }
         { let w = self.ag.world().await; if kind == "thread" && !w.threads.get(target).map_or(false, |t| !t.deleted) { return fail("no such local target thread") }
           if kind == "thread" && w.launched.get(target).map_or(false, |(l, on)| *on && l == by) { return (true, json!({"id":format!("launch:{target}"),"existing":true,"delivery":"existing launched-thread report pipeline; no extra subscription"})) } }
         if let Some(w) = self.book.lock().unwrap_or_else(|e| e.into_inner()).on(kind, target).into_iter().find(|w| w.by == by && w.events.join(",") == events.join(",")) { return (true, json!({"id":w.id,"existing":true})) }

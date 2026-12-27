@@ -748,6 +748,18 @@ profile, so logins last). The page's frames are JPEG files the hub serves at
 `GET /bots/<id>/screen.jpg`; a `{"t":"shot","bot":...,"n":...}` message says
 when a new one is ready, and only clients showing that tab fetch it.
 
+A desktop window that shows its own hub's frames asks for the next one instead:
+`screen.jpg?newer=N&c=<asker>` is held for up to 4 s until the page has a frame
+that is not number N and that this asker was not given yet (`X-Shot` names it,
+`X-Held` says how many ms the hub waited; `204` when there was none). It keeps
+one question open, and a second one on a far line while the person acts on the
+page (and 10 s after). While the person acts, a question follows when the frame
+before it is on the screen, so a slow window fetches only what it shows. Phones, the web client and pages on a linked machine
+fetch the plain address, as does any client of a hub that answers without
+`X-Shot`. When nobody had looked at the page for 2.5 s, an asker that already has
+a picture waits up to 150 ms for a new one before it gets the one left from then.
+(`native/host/src/term/shots.rs`, `native/gpui/src/viewers/browser_shots.rs`)
+
 ## Google
 
 Gmail and Calendar through Google's APIs, not the browser: OAuth 2.0 for
@@ -1224,6 +1236,14 @@ the way it works with its own project. `src/core/fmcp` is the whole of it.
   projects, ids as clients name them (`<link>~<id>`), each with its folder and `origin` (the normalized git origin remote,
   `github.com/o/r`; "" for none: one repository on two machines is one sidebar project). Every hub starts an agent's prompt with the
   machines linked then (`<machines>`), and the orchestration paragraph says how to address them.
+- `thread_list` orders visible threads by newest activity, breaking ties by ID.
+  Use `query` for a case-insensitive title or ID substring and `turn` for an exact
+  state such as `running`. Settled and archived threads that own no work are left
+  out and counted in `hidden`; `settled: true` lists them. Results include `total` after visibility and filters.
+  Pass `nextOffset` back as `offset` with the same filters until absent.
+  The list is live, so activity can reorder pages between calls. Each page
+  returns up to `limit` rows (default 40, maximum 100) within 12 KiB of JSON.
+  An oversized row is marked `truncated`. Use `thread_read` for its status.
 - `thread_list` and `thread_launch` take a `machine` (its name or link id; a project there by name or id,
   or its `<link>~<id>` as `project`). `thread_send` (auto, queue, steer), `thread_wait`,
   `thread_interrupt` and `thread_update` take a thread's `<link>~<id>`, which any answer carries in

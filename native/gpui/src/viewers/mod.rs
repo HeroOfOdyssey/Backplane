@@ -9,6 +9,8 @@ pub(crate) mod editor_stream;
 pub(crate) mod video;
 pub mod stream_policy;
 pub mod stream_controls;
+mod browser_shots;
+mod browser_sight;
 pub mod browser_tools;
 pub mod browser_menu;
 mod frame_menu;
@@ -25,6 +27,15 @@ pub mod native_child;
 pub mod studio;
 pub mod kicad_lifecycle;
 pub mod kicad_pane;
+#[cfg(feature = "kicad-blood")]
+pub mod kicad_blood_embed;
+#[cfg(feature = "kicad-blood")]
+mod kicad_blood_unsaved;
+/// What ends with this process in the built-in KiCad editor, and saving it (closing.rs).
+pub fn kicad_blood_unsaved(_cx: &mut gpui::App) -> Vec<std::path::PathBuf> { #[cfg(feature = "kicad-blood")] return kicad_blood_embed::unsaved(_cx); #[cfg(not(feature = "kicad-blood"))] vec![] }
+pub fn kicad_blood_all_saved(_cx: &mut gpui::App) -> Result<(), String> { #[cfg(feature = "kicad-blood")] return kicad_blood_embed::save_all(_cx); #[cfg(not(feature = "kicad-blood"))] Ok(()) }
+#[cfg(feature = "kicad-blood")]
+pub mod kicad_blood_package;
 pub mod solidcraft_pane;
 pub mod raster;
 pub mod solid;

@@ -25,8 +25,6 @@
 //! through (never for a turn's end or an ask by themselves: native/host/src/push), and `{"k":"clear","keys","badge"}` when one is dealt with.
 use super::*;
 
-pub const FEATURES: &[&str] = &["actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "layers", "onboard", "push", "commands", "work", "star", "accounts", "machines", "history", "devices", "find", "notifysettings", "ring", "threadContext", "chats", "codereview"];
-
 const THREAD_ACTS: &[&str] = &["pin", "unpin", "settle", "unsettle", "archive", "unarchive", "delete", "detach", "back"];
 
 /// The composer's chip as the desktop draws it: "claude / opus / high".
@@ -207,6 +205,9 @@ pub(super) fn known_any(hub: &Hub, m: &crate::model::Model, id: &str) -> bool { 
 
 fn contains(hay: &str, needle: &str) -> bool { hay.to_lowercase().contains(needle) }
 
+/// Whether an account method is of a Google account: only the two that name one. The page and the charts are nobody's, whatever else came with the request.
+fn googles(m: &str, p: &Value) -> bool { matches!(m, "account.view" | "account.act") && crate::google::phone::is(s(p, "profile")) || m == "account.act" && s(p, "provider") == "google" && s(p, "action") == "add" }
+
 /// Accounts on a phone (feature "accounts"; settings/accounts_phone.rs draws them): the hub's own `accounts` request, as this connection. A data/1 socket is admitted only with the
 /// hub's token or a paired device's (every pairing is full access; a linked machine never holds one), so it is granted the accounts the way a desktop view is by naming
 /// `accountProfiles`, and the grant ends with the connection. `account.act {profile?, provider?, action: signin|add|code|cancel|check|remove, label?, code?}` answers the account
@@ -216,18 +217,21 @@ async fn accounts(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Result<Va
     crate::settings::accounts_hub::grant_client(&c.gen, c.client);
     let (zone, now) = (hub.setting("tz.machine").await.unwrap_or_default(), crate::hub::now_ms() / 1000);
     let list = |r: Value| r["result"].clone();
+    // the charts are read, whatever else is asked with them: `profile`, `provider` and `action` belong to the account methods below
+    if m == "accounts.usage" { return Ok(list(rpc(hub, c, "accounts", json!({"op":"usage","frame":p["frame"]})).await?)) }
     let id = s(p, "profile").to_string();
     let one = |snap: &Value, id: &str| ph::view(snap, id, &zone, now).map(|a| json!({"account":a})).ok_or_else(|| err("that account is gone"));
     // Google (google/phone.rs): a third provider, `google:<id>` profiles
     let g = crate::google::get();
-    if let Some(g) = &g { if crate::google::phone::is(&id) || (m == "account.act" && s(p, "provider") == "google" && s(p, "action") == "add") {
+    if let Some(g) = &g { if googles(m, p) {
         return match m {
             "account.view" => g.phone_view(&id).await.map(|a| json!({"account":a})).ok_or_else(|| err("that account is gone")),
-            _ => match g.phone_act(p).await {
+            "account.act" => match g.phone_act(p).await {
                 Ok(Some(a)) => Ok(json!({"account":a})),
                 Ok(None) => { let r = rpc(hub, c, "accounts", json!({"op":"list"})).await?; let mut page = ph::page(&list(r), &zone, now); if let Some(a) = page["providers"].as_array_mut() { a.push(g.phone_provider().await) } Ok(page) }
                 Err(e) => Err(err(&e)),
             },
+            _ => Err(err("no such account method")),
         }
     } }
     match m {
@@ -358,7 +362,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             }
         }
         "badge.list" => Ok(crate::present::badge::list()),
-        "accounts.page" | "account.view" | "account.act" => Box::pin(accounts(hub, c, m, p)).await.map(|v| if is_browser { for_browser(v) } else { v }),
+        "accounts.page" | "accounts.usage" | "account.view" | "account.act" => Box::pin(accounts(hub, c, m, p)).await.map(|v| if is_browser { for_browser(v) } else { v }),
         "search" => Box::pin(search(hub, p)).await,
         // find in a thread (Ctrl+F on the desktop): every message with every word, oldest first, for next and previous
         "find" => { let th = s(p, "thread"); if !known_thread(&*hub.model().await, th) { return Some(Err(err("unknown thread"))) }
@@ -461,7 +465,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "files.act" => { let op = s(p, "op");
             if !matches!(op, "save" | "trash" | "duplicate" | "newfile" | "mkdir" | "rename") { return Some(Err(err("op: save, trash, duplicate, newfile, mkdir or rename"))) }
             rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":op,"path":s(p, "path"),"to":s(p, "to"),"text":s(p, "text"),"base":s(p, "base")})).await.map(result) }
-        "files.find" => rpc(hub, c, "files.list", json!({"thread":s(p, "thread")})).await.map(result),
+        "files.find" => rpc(hub, c, "files.list", json!({"thread":s(p, "thread"),"q":s(p, "q")})).await.map(result),
         "files.git" => rpc(hub, c, "files.git", json!({"thread":s(p, "thread"),"path":s(p, "path")})).await.map(result),
         "files.reveal" => rpc(hub, c, "files.reveal", json!({"thread":s(p, "thread"),"path":s(p, "path"),"how":s(p, "how"),"line":p["line"],"col":p["col"]})).await.map(result),
         "thread.context" | "thread.context.mcp" => rpc(hub, c, m, p.clone()).await.map(result),
@@ -481,7 +485,46 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 .unwrap_or_else(|| (Value::Null, Value::Null));
             Ok(json!({"thread": th, "usage": usage, "combo": combo}))
         }
+        "kicad.blood.install" => {
+            let version = s(p, "version");
+            if p["consent"] != true || !crate::files::kicad::install::blood_package().is_some_and(|bp| bp.version == version && crate::files::kicad::install::is_blood_package(bp)) {
+                Err(err("Choose a KiCad Blood version and confirm the installation."))
+            } else {
+                crate::files::kicad::install::install_version(hub, true, Some(version)).await.map(|_| json!({"started":true})).map_err(|e| err(e))
+            }
+        }
         "limits.get" => {
+            // Use the same confirmation, progress and rollback actions as native Settings.
+            let blood = if p["labs"] == true || p["editors"] == true {
+                use crate::files::kicad::install;
+                let home = hub.cfg.home.clone();
+                let info = hub.info_arc();
+                let (legacy, installed, package) = tokio::task::spawn_blocking(move ||
+                    (install::legacy_on_disk(&home), install::blood_on_disk(&home), install::blood_package())
+                ).await.unwrap_or_default();
+                let progress: Value = serde_json::from_str(s(&info, "kicad.install")).unwrap_or_default();
+                let running = progress["state"] == "running" && package.is_some_and(|bp| progress["version"] == bp.version);
+                let read = |st: &crate::state::State| {
+                    let row = |session: Value| crate::present::settings::blood_try_row(
+                        st, &session, &info, package, legacy.as_deref(), installed.as_deref(), install::OFFER_BLOOD);
+                    let mut view = row(json!({}))?;
+                    // Editors shows the active runtime and optional rollback only.
+                    let cli = std::path::Path::new(s(&info, "kicad.cli")).file_name().and_then(|n| n.to_str());
+                    // Regular KiCad chosen: Go back is taking effect, or it is gone from disk and the row offers KiCad Blood again.
+                    let active = (matches!(cli, Some("blood-kicad-cli" | "blood-kicad-cli.exe"))
+                        || install::is_blood_version(s(&info, "kicad.package_version")))
+                        && st.settings.get("kicad.engine").map(String::as_str) != Some("legacy");
+                    if p["labs"] != true && !active { return None }
+                    view["active"] = json!(active);
+                    view["running"] = json!(running);
+                    if view["buttons"][0]["action"] == "kicad-blood-ask" {
+                        view["confirmation"] = row(json!({"drafts":{"@kblood":"ask"}}))?;
+                    }
+                    Some(view)
+                };
+                crate::statehost::with_state_of(hub, read)
+                    .or_else(|| crate::statehost::policies().and_then(|p| p.with_state(read))).flatten()
+            } else { None };
             let cli = if p["editors"] == true {
                 let root = root_of(hub, s(p,"thread")).await.unwrap_or_default();
                 let configured = hub.setting("tscircuit.path").await.unwrap_or_default();
@@ -501,9 +544,10 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 if !d.is_empty() { d } else { setting_of("tz.machine") }
             };
             Ok(json!({
+                "blood": blood,
                 "kicadCodeSupported": crate::agents::mcp::pilot::SUPPORTED,
                 "kicadCode": setting_of(crate::agents::mcp::kicad_code::SETTING) == "on" && crate::agents::mcp::pilot::SUPPORTED,
-                "edaBackend": setting_of("eda.backend"), "tscircuitCli": cli,
+                "kicadEngine": setting_of("kicad.engine"), "edaBackend": setting_of("eda.backend"), "tscircuitCli": cli,
                 "budgetDefault": budget_default,
                 "quotaFiveHour": quota_five_hour,
                 "quotaWeekly": quota_weekly,
@@ -606,6 +650,10 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 Ok(q) => rpc(hub, c, m, q).await.map(|r| json!({"result": r["result"]})),
                 Err(e) => Err(e),
             }
+        }
+        // A large scene can carry a million polygon vertices. Move the result out of the RPC envelope.
+        "kicad.blood.scene" | "kicad.blood.edit" | "kicad.blood.takeover" | "kicad.blood.review_focus" => {
+            rpc(hub, c, m, p.clone()).await.map(|mut r| r["result"].take())
         }
         // feature "mgmt": the management panels (docs/MANAGEMENT.md) and the design checks, the same calls the desktop makes; a BOM edit from the
         // phone is the person's, as the desktop's (kicad/bomedit.rs)
@@ -1163,6 +1211,7 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if !s(p, "kept").is_empty() { q["kept"] = p["kept"].clone() }
                 if p.get("keptChunks").is_some_and(Value::is_array) { q["keptChunks"] = p["keptChunks"].clone() }
                 if p["force"] == true { q["force"] = json!(true) }
+                if p["places"] == true { q["places"] = json!(true) }
                 if leaving { q["leave"] = json!(true) }
                 // Split of a board picked in the viewer (`viewer.files` → `boards`, a row's `pcb`): its file and the schematic beside it are the panes' sources
                 let board = s(p, "board");
@@ -1331,7 +1380,7 @@ pub(crate) fn browser_requests(th: &str, p: &Value) -> Result<Vec<Value>, String
 pub fn wants_raw(b: &[u8]) -> bool { b.len() > 7 && (0xA0..=0xB7).contains(&b[0]) && b[1] == 1 && b[2..7] == [0x64, b'p', b'l', b'o', b't'] }
 pub fn wants_value(v: &Value, sheets: bool) -> bool {
     if s(v, "t") == "sheets" { return sheets }
-    matches!(s(v, "t"), "plot" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout") || (s(v, "t") == "d" && s(v, "k") == "btw")
+    matches!(s(v, "t"), "plot" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout") || (s(v, "t") == "d" && matches!(s(v, "k"), "btw" | "kicad.review.focus"))
 }
 
 /// `composer.run {thread, text}`: the draft is one of `hello.commands`, run the way the desktop runs it (session/composer.rs). The answer's `kind` says what became of it: `btw` (a side
@@ -1472,14 +1521,8 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
                 let mut q = p.clone(); if let Some(o) = q.as_object_mut() { o.insert("thread".into(), json!(th)); }
                 Box::pin(rpc(hub, c, "review.comment", q)).await.map(|_| json!({}))
             }
-            _ => { // review.list: this thread's review acts, in the log's tail, folded
-                use crate::files::kicad::review as rv;
-                let n = hub.store.len(); let from = n.saturating_sub(300_000);
-                let lines = hub.store.range(from, n).map_err(err)?;
-                let mark = format!("\"thread\":\"{th}\"");
-                let ops: Vec<rv::Op> = lines.iter().filter(|l| l.contains("\"tone\":\"review\"") && l.contains(&mark)).filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter(|e| s(e, "$") == "ActivityLogged" && s(e, "thread") == th).filter_map(|e| rv::of(s(&e, "tone"), s(&e, "kind"), s(&e, "summary"), ms(e["at"].as_u64().unwrap_or(0)) / 1000)).collect();
-                let cs = rv::fold(&ops);
+            _ => { // review.list: this thread's review acts, all of them, from the agents' world (agents/world.rs `reviews`)
+                let cs = crate::files::thread_comments(hub, th).await;
                 Ok(json!({"comments":cs.iter().map(|c| json!({"id":c.id,"text":c.text,"by":c.by,"at":ms(c.at),"parent":c.parent,"resolved":c.resolved,"file":c.anchor.file,"layer":c.anchor.layer,"x":c.anchor.x,"y":c.anchor.y,"item":c.anchor.item,
                     "kind":c.anchor.kind,"side":c.anchor.code.side,"l0":c.anchor.code.l0,"l1":c.anchor.code.l1,"held":c.held})).collect::<Vec<_>>()}))
             }
@@ -1601,6 +1644,7 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
     }
     let clean = match key {
         crate::agents::mcp::kicad_code::SETTING if matches!(val, "on" | "off") => val.to_owned(),
+        "kicad.engine" if matches!(val, "auto" | "blood" | "legacy") => val.to_owned(),
         "eda.backend" if matches!(val, "auto" | "kicad" | "tscircuit") => val.to_owned(),
         k if k == crate::agents::budget::DEFAULT_KEY => crate::agents::budget::validate_input(val)?,
         k if k == crate::agents::quota::FIVE_HOUR_KEY || k == crate::agents::quota::WEEKLY_KEY => {
@@ -1613,6 +1657,12 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
 
 #[cfg(test)]
 mod pick_tests {
+    #[test] fn only_an_account_method_is_a_google_accounts() {
+        let act = |a: &str| serde_json::json!({"profile":"google:1","provider":"google","action":a});
+        for a in ["remove", "add", "check", ""] { assert!(!super::googles("accounts.usage", &act(a)) && !super::googles("accounts.page", &act(a)), "{a}: a page a browser may read does nothing to an account"); }
+        assert!(super::googles("account.act", &act("remove")) && super::googles("account.view", &act(""))); assert!(super::googles("account.act", &serde_json::json!({"provider":"google","action":"add"})));
+        assert!(!super::googles("account.act", &serde_json::json!({"profile":"p1","action":"remove"})));
+    }
     use super::*;
 
     #[test] fn browser_plan_path_is_confined_to_authorized_projects() {

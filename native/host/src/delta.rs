@@ -63,55 +63,6 @@ pub(crate) fn value_eq_ordered(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Exact structural equality including object key order with fuel accounting matching `diff_plain`.
-/// Returns `Some(true)` if `a` and `b` are structurally equal within `*fuel` (updating `*fuel`),
-/// `Some(false)` if they differ (leaving `*fuel` untouched), or `None` if fuel would be exhausted.
-#[inline]
-fn value_eq_ordered_fuel(a: &Value, b: &Value, fuel: &mut usize) -> Option<bool> {
-    fn inner(a: &Value, b: &Value, rem: &mut usize) -> Option<bool> {
-        if *rem == 0 { return None; }
-        *rem -= 1;
-        if std::ptr::eq(a, b) { return Some(true); }
-        match (a, b) {
-            (Value::Null, Value::Null) => Some(true),
-            (Value::Bool(x), Value::Bool(y)) => Some(x == y),
-            (Value::Number(x), Value::Number(y)) => Some(x == y),
-            (Value::String(x), Value::String(y)) => Some(x == y),
-            (Value::Array(x), Value::Array(y)) => {
-                if x.len() != y.len() { return Some(false); }
-                for (u, v) in x.iter().zip(y.iter()) {
-                    match inner(u, v, rem) {
-                        Some(true) => {}
-                        other => return other,
-                    }
-                }
-                Some(true)
-            }
-            (Value::Object(x), Value::Object(y)) => {
-                if x.len() != y.len() { return Some(false); }
-                for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
-                    if ka != kb { return Some(false); }
-                    match inner(va, vb, rem) {
-                        Some(true) => {}
-                        other => return other,
-                    }
-                }
-                Some(true)
-            }
-            _ => Some(false),
-        }
-    }
-    let mut rem = *fuel;
-    match inner(a, b, &mut rem) {
-        Some(true) => {
-            *fuel = rem;
-            Some(true)
-        }
-        Some(false) => Some(false),
-        None => None,
-    }
-}
-
 /// Bounded variant of `value_eq_ordered`: visits at most `*budget` JSON nodes and returns `false`
 /// once exhausted so on-lock callers (e.g. `SidebarMap::from_reusing`) stay strictly O(1).
 pub(crate) fn value_eq_ordered_bounded(a: &Value, b: &Value, budget: &mut usize) -> bool {
@@ -544,64 +495,96 @@ fn diff_plain<'a>(
             true
         }
         (Value::Object(a), Value::Object(b)) => {
-            if a.len() == b.len() {
+            let len = a.len();
+            if len == b.len() {
                 let ops_mark = ops.len();
                 let fuel_mark = *fuel;
                 let mut matched = true;
-                for ((ka, x), (kb, y)) in a.iter().zip(b.iter()) {
-                    if ka != kb {
-                        matched = false;
-                        break;
-                    }
-                    if *fuel == 0 { return false }
-                    *fuel -= 1;
-                    if std::ptr::eq(x, y) {
-                        continue;
-                    }
-                    match (x, y) {
-                        (Value::Null, Value::Null) => continue,
-                        (Value::Bool(u), Value::Bool(v)) => {
-                            if u != v {
-                                at.push(StepRef::Key(ka.as_str()));
-                                ops.push(Op::Set(materialize_path(at), y.clone()));
-                                at.pop();
-                            }
-                            continue;
+                if *fuel >= len {
+                    *fuel -= len;
+                    for ((ka, x), (kb, y)) in a.iter().zip(b.iter()) {
+                        if ka != kb {
+                            matched = false;
+                            break;
                         }
-                        (Value::Number(u), Value::Number(v)) => {
-                            if u != v {
-                                at.push(StepRef::Key(ka.as_str()));
-                                ops.push(Op::Set(materialize_path(at), y.clone()));
-                                at.pop();
-                            }
-                            continue;
-                        }
-                        (Value::String(u), Value::String(v)) => {
-                            if u != v {
-                                at.push(StepRef::Key(ka.as_str()));
-                                ops.push(Op::Set(materialize_path(at), y.clone()));
-                                at.pop();
-                            }
-                            continue;
-                        }
-                        (Value::Array(u), Value::Array(v)) if u.is_empty() && v.is_empty() => continue,
-                        (Value::Object(u), Value::Object(v)) if u.is_empty() && v.is_empty() => continue,
-                        (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => {
-                            *fuel += 1;
-                            if value_eq_ordered_fuel(x, y, fuel) == Some(true) {
+                        match (x, y) {
+                            (Value::Null, Value::Null) => continue,
+                            (Value::Bool(u), Value::Bool(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
                                 continue;
                             }
-                            at.push(StepRef::Key(ka.as_str()));
-                            if !diff_plain(x, y, at, ops, fuel) { return false }
-                            at.pop();
-                            continue;
+                            (Value::Number(u), Value::Number(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
+                                continue;
+                            }
+                            (Value::String(u), Value::String(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
+                                continue;
+                            }
+                            (Value::Array(u), Value::Array(v)) if u.is_empty() && v.is_empty() => continue,
+                            (Value::Object(u), Value::Object(v)) if u.is_empty() && v.is_empty() => continue,
+                            _ => {}
                         }
-                        _ => {}
+                        *fuel += 1;
+                        at.push(StepRef::Key(ka.as_str()));
+                        if !diff_plain(x, y, at, ops, fuel) { return false }
+                        at.pop();
                     }
-                    *fuel += 1;
-                    at.push(StepRef::Key(ka.as_str()));
-                    if !diff_plain(x, y, at, ops, fuel) { return false }
-                    at.pop();
+                } else {
+                    for ((ka, x), (kb, y)) in a.iter().zip(b.iter()) {
+                        if ka != kb {
+                            matched = false;
+                            break;
+                        }
+                        if *fuel == 0 { return false }
+                        *fuel -= 1;
+                        match (x, y) {
+                            (Value::Null, Value::Null) => continue,
+                            (Value::Bool(u), Value::Bool(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
+                                continue;
+                            }
+                            (Value::Number(u), Value::Number(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
+                                continue;
+                            }
+                            (Value::String(u), Value::String(v)) => {
+                                if u != v {
+                                    at.push(StepRef::Key(ka.as_str()));
+                                    ops.push(Op::Set(materialize_path(at), y.clone()));
+                                    at.pop();
+                                }
+                                continue;
+                            }
+                            (Value::Array(u), Value::Array(v)) if u.is_empty() && v.is_empty() => continue,
+                            (Value::Object(u), Value::Object(v)) if u.is_empty() && v.is_empty() => continue,
+                            _ => {}
+                        }
+                        *fuel += 1;
+                        at.push(StepRef::Key(ka.as_str()));
+                        if !diff_plain(x, y, at, ops, fuel) { return false }
+                        at.pop();
+                    }
                 }
                 if !matched {
                     ops.truncate(ops_mark);
@@ -627,15 +610,6 @@ fn diff_plain<'a>(
                         *fuel -= 1;
                         continue;
                     }
-                    if matches!((x, y), (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)))
-                        && value_eq_ordered_fuel(x, y, fuel) == Some(true)
-                    {
-                        continue;
-                    }
-                    if ident_ref(x) != ident_ref(y) {
-                        same_idents = false;
-                        break;
-                    }
                     if *fuel == 0 { return false }
                     *fuel -= 1;
                     match (x, y) {
@@ -668,10 +642,15 @@ fn diff_plain<'a>(
                         (Value::Object(u), Value::Object(v)) if u.is_empty() && v.is_empty() => continue,
                         _ => {}
                     }
+                    let elem_ops = ops.len();
                     *fuel += 1;
                     at.push(StepRef::At(i));
                     if !diff_plain(x, y, at, ops, fuel) { return false }
                     at.pop();
+                    if ops.len() != elem_ops && ident_ref(x) != ident_ref(y) {
+                        same_idents = false;
+                        break;
+                    }
                 }
                 if same_idents {
                     return true;
@@ -695,9 +674,6 @@ fn diff_plain<'a>(
                 ops.push(Op::Rebuild(materialize_path(at), specs));
                 for (i, j) in reused {
                     let (ox, ny) = (&a[i], &b[j]);
-                    if value_eq_ordered_fuel(ox, ny, fuel) == Some(true) {
-                        continue;
-                    }
                     at.push(StepRef::At(j));
                     if !diff_plain(ox, ny, at, ops, fuel) { return false }
                     at.pop();
@@ -1058,9 +1034,6 @@ fn diff_node<'a>(
                 ops.push(Op::Rebuild(materialize_path(at), specs));
                 for (i, j) in reused {
                     let (ox, ny) = (&a[i], &b[j]);
-                    if value_eq_ordered_fuel(ox, ny, fuel) == Some(true) {
-                        continue;
-                    }
                     at.push(StepRef::At(j));
                     if !diff_plain(ox, ny, at, ops, fuel) { return false }
                     at.pop();
@@ -1374,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn value_eq_ordered_respects_key_order_and_sidebar_miss_diff_bench() {
+    fn value_eq_ordered_respects_key_order_and_a_sidebar_miss_diffs_exactly() {
         // 1. Key-order sensitivity check (serde_json preserve_order ignores key order in PartialEq)
         let a: Value = serde_json::from_str(r#"{"a":1,"b":2}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
@@ -1470,13 +1443,42 @@ mod tests {
         let ops_full = diff(&old_full, &new_full).unwrap();
         assert_eq!(ops_snap, ops_full, "SnapFields diff must match full diff bit-for-bit");
         assert_eq!(apply(&ops_snap, &old_full), new_full, "applied ops must reconstruct new body exactly");
+    }
 
-        let iters = 20;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            let _ = std::hint::black_box(diff_with_snaps(&old_body, &new_body, &ctx).unwrap());
-        }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-        eprintln!("VIEW_DELTA_BENCH (106 projects + 1000 jump, sidebar miss): {ms:.3}ms/diff");
+    #[test]
+    fn diff_plain_deep_nested_sections_edit_reorder_and_fuel_parity() {
+        let base = json!({
+            "shown": {
+                "sections": [
+                    {"id": "needs", "rows": [{"id": "t1", "ago": "1m", "menu": [{"id": "pin", "label": "Pin"}]}]},
+                    {"id": "active", "rows": [
+                        {"key": "p1", "threads": [{"id": "a1", "ago": "2m"}, {"id": "a2", "ago": "3m"}]},
+                        {"key": "p2", "threads": [{"id": "b1", "ago": "4m"}, {"id": "b2", "ago": "5m"}]}
+                    ]}
+                ]
+            }
+        });
+        // 1. Identical produces 0 ops
+        assert_eq!(diff(&base, &base).unwrap(), vec![]);
+        // 2. Single deep field edit emits exactly 1 Set op at exact path
+        let mut edited = base.clone();
+        edited["shown"]["sections"][1]["rows"][1]["threads"][1]["ago"] = json!("now");
+        let ops = diff(&base, &edited).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(apply(&ops, &base), edited);
+        // 3. Keyed reorder of same-length array falls back to Rebuild + field diff cleanly
+        let mut reordered = base.clone();
+        let p0 = reordered["shown"]["sections"][1]["rows"][0].clone();
+        let mut p1 = reordered["shown"]["sections"][1]["rows"][1].clone();
+        p1["threads"][0]["ago"] = json!("just now");
+        reordered["shown"]["sections"][1]["rows"] = json!([p1, p0]);
+        let ops_r = diff(&base, &reordered).unwrap();
+        assert!(matches!(ops_r.first(), Some(Op::Rebuild(_, _))));
+        assert_eq!(apply(&ops_r, &base), reordered);
+        // 4. Exhausted fuel returns None cleanly
+        let mut at = Vec::new();
+        let mut out_ops = Vec::new();
+        let mut tiny_fuel = 3usize;
+        assert!(!diff_plain(&base, &edited, &mut at, &mut out_ops, &mut tiny_fuel));
     }
 }

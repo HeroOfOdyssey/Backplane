@@ -3,6 +3,12 @@ import Foundation
 /// Pure scroll-stick, anchor-preservation, and directional swipe-gesture decisions for iOS conversation feeds.
 /// Kept free of SwiftUI/UIKit so unit tests can verify every edge case directly via `swiftc`.
 enum ThreadScrollLogic {
+    static func unread<Row: Identifiable>(_ prior: Int, old: String?, rows: [Row], atEnd: Bool) -> Int where Row.ID == String {
+        guard !atEnd, !rows.isEmpty else { return 0 }
+        guard let old, let index = rows.lastIndex(where: { $0.id == old }) else { return prior }
+        return prior + rows.count - index - 1
+    }
+
     /// Tighter detach threshold while the user is actively dragging up (prevents 33-50ms streaming chunks from
     /// snapping them back before they travel 80pt).
     static let userDetachThreshold: Double = 18
@@ -28,6 +34,30 @@ enum ThreadScrollLogic {
         } else {
             return distanceFromBottom <= reattachThreshold
         }
+    }
+
+    /// The offset a list may have at most: its last row on the bottom edge (a list that does not fill the screen: its top).
+    static func maxOffset(contentHeight: Double, viewportHeight: Double, topInset: Double, bottomInset: Double) -> Double {
+        max(-topInset, contentHeight + bottomInset - viewportHeight)
+    }
+
+    /// A list that nothing has moved for a moment, with no finger on it: where it goes, if it has to, and whether its reader is at its end.
+    ///
+    /// Until then nothing is concluded. While bars, the composer, the keyboard and rows are laid out, the list is short of its end for a frame or more,
+    /// and taking that for the reader leaving it left a thread opened with the keyboard coming up stuck far above its newest message.
+    ///
+    /// Past its end it goes back, whoever put it there: `isAtEnd` takes such a list to be at its end, so nothing else would, and the last message
+    /// stays at the top edge over an empty screen. `wanted`: the end is where it was going (a message came in, the room changed, the thread opened) for a
+    /// reader who was there. Short of it for any other reason (a run was opened, a message was gone to) it stays, and `atEnd` says where that is.
+    static func settled(
+        offset: Double, contentHeight: Double, viewportHeight: Double, topInset: Double, bottomInset: Double, atEnd: Bool, wanted: Bool
+    ) -> (offset: Double?, atEnd: Bool) {
+        guard viewportHeight > 0, contentHeight > 0 else { return (nil, atEnd) }
+        let end = maxOffset(contentHeight: contentHeight, viewportHeight: viewportHeight, topInset: topInset, bottomInset: bottomInset)
+        if offset > end + 1 { return (end, true) }
+        if atEnd, wanted, end > -topInset { return (offset < end - 1 ? end : nil, true) }
+        return (nil, isAtEnd(contentHeight: contentHeight, visibleMaxY: offset + viewportHeight - bottomInset,
+                             visibleHeight: viewportHeight - topInset - bottomInset, previouslyAtEnd: atEnd, userScrolling: false))
     }
 
     /// Whether programmatic auto-scroll to the bottom is allowed right now.
@@ -139,12 +169,23 @@ enum ThreadScrollLogic {
     }
 
     /// Where a list is: `visible` is what is left of the screen between its insets.
-    struct Place: Equatable { var offset, height, viewport, visible: Double }
+    struct Place: Equatable {
+        var offset, height, viewport, visible: Double
+        func sameRoom(_ o: Place) -> Bool { abs(viewport - o.viewport) < 0.5 && abs(visible - o.visible) < 0.5 }
+    }
     /// Whether the list went up by itself, as with a scroll of VoiceOver's or a keyboard's: up, with all else as it was. A page landing changes the
     /// content; the bars and the composer settling as a thread opens change the room; and a list that fits on the screen has nowhere to go.
     static func movedUp(_ now: Place, from: Place?) -> Bool {
         guard let from, now.height > now.visible + 1 else { return false }
-        return abs(now.height - from.height) < 0.5 && abs(now.viewport - from.viewport) < 0.5 && abs(now.visible - from.visible) < 0.5 && now.offset < from.offset - 1
+        return abs(now.height - from.height) < 0.5 && now.sameRoom(from) && now.offset < from.offset - 1
+    }
+
+    /// Whether such a scroll took its reader away from the end. A finger is known to be theirs from its first point; here only the way up tells, and just
+    /// after the room changed (the thread opened, the keyboard came) it is as likely the layout. `roomFor`: the seconds it has been as it is, which a reply
+    /// coming in does not change (no matter, where UIKit says it is a scroll); `below`: what is under the bottom edge now. The first point counts: a reply's next words come 50 ms later and would
+    /// end the scroll there. Whether they are still near enough to be at the end is said once it is over (`settled`).
+    static func leftEnd(_ now: Place, from: Place?, roomFor: Double, below: Double) -> Bool {
+        roomFor > 0.5 && movedUp(now, from: from) && below > 1
     }
 
     /// Maximum automatic older-page fetches on thread open to fill an under-full viewport (#2425).

@@ -78,7 +78,10 @@ pub fn profile_toml(a: &ArgsIn) -> String {
     // a long kicad_edit (a route, a plan_apply) runs past Codex's 60 s default for one tool call: the hub's tools bound themselves
     lines.push(format!("mcp_servers.backplane.tool_timeout_sec = {}", TOOL_TIMEOUT_SEC));
     if !a.pcbparts.is_empty() {
-        lines.push(format!("mcp_servers.pcbparts.url = {}", Value::String(a.pcbparts.into())));
+        // at the hub's own address it takes the thread's key, as `backplane` does: by the env var, never written here
+        let (url, key) = split_key(a.pcbparts);
+        lines.push(format!("mcp_servers.pcbparts.url = {}", Value::String(url.into())));
+        if !key.is_empty() { lines.push(format!("mcp_servers.pcbparts.bearer_token_env_var = \"{BEARER_VAR}\"")); }
         lines.push(format!("mcp_servers.pcbparts.default_tools_approval_mode = \"{}\"", backplane_mcp_approval(a.runtime)));
     }
     let mut i = 0;
@@ -315,14 +318,25 @@ fn told_fold(earlier: usize, xs: &[String]) -> String {
     format!("{TOLD_HEAD}{more}\n\n{}", xs[skip..].iter().map(|x| format!("- {}", one(x))).collect::<Vec<_>>().join("\n\n"))
 }
 
+/// The ride without the message `id`.
+pub fn ride_drop(v: &str, id: &str) -> String { let mut xs = ride_entries(v); xs.retain(|(i, _, _)| i != id); ride_show_entries(&xs) }
 pub fn ride_input(v: &str) -> String { ride_read(v).into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n") }
 pub fn ride_block(v: &str) -> String {
     format!("[Backplane] Incoming messages, sent to you while this turn ran. Each is shown to you once; take them into account now:\n\n{}", ride_read(v).into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n---\n\n"))
 }
+/// Ride.done: the ride emptied (when `clear_setting` is true), and the log told how much went where.
+pub fn ride_done_events(th: &str, v: &str, into: &str, at: u64, clear_setting: bool) -> Vec<Value> {
+    let xs = ride_read(v); let last = xs.last().map(|x| x.0.clone()).unwrap_or_default();
+    let act = json!({"$":"ActivityLogged","thread":th,"act":format!("ride:{last}"),"tone":"info","kind":"ride","summary":format!("Delivered {into}: {} waiting message(s)", xs.len()),"at":at});
+    if clear_setting {
+        vec![setting(format!("ride.{th}"), String::new(), at), act]
+    } else {
+        vec![act]
+    }
+}
 /// Ride.done: the ride emptied, and the log told how much went where.
 pub fn ride_done(th: &str, v: &str, into: &str, at: u64) -> Vec<Value> {
-    let xs = ride_read(v); let last = xs.last().map(|x| x.0.clone()).unwrap_or_default();
-    vec![setting(format!("ride.{th}"), String::new(), at), json!({"$":"ActivityLogged","thread":th,"act":format!("ride:{last}"),"tone":"info","kind":"ride","summary":format!("Delivered {into}: {} waiting message(s)", xs.len()),"at":at})]
+    ride_done_events(th, v, into, at, true)
 }
 pub fn ride_last(v: &str) -> String { ride_read(v).last().map(|x| x.0.clone()).unwrap_or_default() }
 
@@ -435,5 +449,22 @@ mod laws {
         let mixed = ride_add_k(&q2, "room:r1:p1", "peer post", false);
         assert!(ride_wakes(&mixed), "adding a wake-worthy entry flips ride_wakes to true");
         assert_eq!(ride_read(&mixed).len(), 3);
+    }
+    #[test] fn room_ride_entries_wake_normally_and_become_quiet_on_stop() {
+        assert_eq!(ride_stop_rooms(""), None);
+        let q = ride_add_k("", "note-1", "fyi", true);
+        assert_eq!(ride_stop_rooms(&q), None);
+        let r = ride_add_room(&q, "p1", "peer 1");
+        let r = ride_add_room(&r, "p2", "peer 2");
+        assert!(ride_wakes(&r));
+        let held = ride_stop_rooms(&r).expect("room entries downgraded on stop");
+        assert!(!ride_wakes(&held), "stopped room entries do not immediately wake");
+        assert_eq!(ride_read(&held).len(), 3, "unread room entries stay preserved in order");
+        assert_eq!(ride_stop_rooms(&held), None, "already quiet");
+        // Normal wakes keep their priority even when room entries are downgraded.
+        let both = ride_add_room(&ride_add("", "w1", "urgent wake"), "p3", "peer 3");
+        let kept = ride_stop_rooms(&both).expect("room entry downgraded");
+        assert!(ride_wakes(&kept), "normal wake still wakes after stop");
+        assert_eq!(ride_read(&kept).len(), 2);
     }
 }

@@ -15,7 +15,7 @@ import kotlin.math.sqrt
 // is decided here: which chunks, their order, colour and opacity come from
 // the hub, which piece a tap picks from , the fade and zoom range from
 // the screen. A plot lists each chunk as the index of one this app holds
-// (the last plot applied) or the chunk itself; applying it is Plot.apply
+// (of the plot it names, `base`) or the chunk itself; applying it is Plot.apply
 // (law plot_delta_exact), so `held` always mirrors what the hub thinks
 // this connection holds, index for index (a tap names a chunk by it).
 
@@ -589,7 +589,14 @@ private class PlotMeshAssets {
     @Synchronized fun put(key: String, n: Int, bytes: ByteArray, mesh: PlotMesh, ticket: Long) {
         if (!current(key, ticket)) return
         entries[key] = Entry(n, bytes, MeshFrame(key, mesh, "", System.currentTimeMillis()))
-        fun size() = entries.values.sumOf { it.bytes.size.toLong() + (it.frame.mesh?.verts?.size ?: 0) * 4L + (it.frame.mesh?.colors?.size ?: 0) * 4L }
+        fun size() = entries.values.sumOf { e ->
+            val m = e.frame.mesh
+            e.bytes.size.toLong() +
+                (m?.verts?.size ?: 0) * 4L +
+                (m?.colors?.size ?: 0) * 4L +
+                (m?.packed?.size ?: 0) * 4L +
+                (m?.edges?.size ?: 0) * 4L
+        }
         while (entries.size > 4 || (size() > (64L shl 20) && entries.size > 1)) entries.remove(entries.keys.first())
     }
 }
@@ -610,12 +617,25 @@ class ViewGate<T>(private val same: (T, T) -> Boolean = { _, _ -> true }) {
     fun shown(keys: Collection<String>, of: Int = serial): List<T> { if (of != serial) return emptyList(); val a = keys.toSet(); accept = a; val out = parked.filter { it.first in a }.map { it.second }; parked.clear(); return out }
 }
 
+/** The pieces the hub counts on this connection holding, per picture: a change lists a piece by its place in the picture the frame names
+ *  (`base`; none named is the last one applied). Split shows two pictures at once, so the last one received is not always that one. */
+internal class HeldPieces<T>(private val most: Int = 4) {
+    private val pictures = LinkedHashMap<String, List<T>>()
+    private var last = ""
+    fun of(base: String): List<T> = pictures[base.ifEmpty { last }].orEmpty()
+    fun keep(key: String, all: List<T>) {
+        pictures.remove(key); pictures[key] = all; last = key
+        while (pictures.size > most) pictures.remove(pictures.keys.first())
+    }
+    fun clear() { pictures.clear(); last = "" }
+}
+
 class PlotStore {
     var frame by mutableStateOf<PlotFrame?>(null)
         private set
     var mesh by mutableStateOf<MeshFrame?>(null)
         private set
-    private var held: List<PlotChunk> = emptyList()
+    private val held = HeldPieces<PlotChunk>()
     // Content-addressed 2D chunk cache (keptChunks) surviving board/tab switches.
     private val chunkCache = LinkedHashMap<String, PlotChunk>(64, 0.75f, true)
     fun keptChunkHashes(): List<String> = chunkCache.keys.toList()
@@ -668,12 +688,14 @@ class PlotStore {
     }
     private fun showDisk(o: Map<String, Any?>, key: String) {
         val bytes = o["mesh"] as ByteArray
+        val n = o.int("n")
         val ticket = assets.issue(key, assets.epoch()) ?: return
         val gen = generation
         meshQueue.execute {
             if (!assets.current(key, ticket)) return@execute
-            val m = runCatching { PlotMesh.decode(o) { !assets.current(key, ticket) } }.getOrNull() ?: return@execute
-            assets.put(key, o.int("n"), bytes, m, ticket)
+            val cached = assets.same(key, n, bytes)
+            val m = cached ?: runCatching { PlotMesh.decode(o) { !assets.current(key, ticket) } }.getOrNull() ?: return@execute
+            if (cached == null) assets.put(key, n, bytes, m, ticket)
             main.post { if (gen == generation && assets.current(key, ticket)) mesh = MeshFrame(key, m, "", System.currentTimeMillis()) }
         }
     }
@@ -695,7 +717,7 @@ class PlotStore {
     fun reset() {
         generation += 1
         assets.reset()
-        held = emptyList()
+        held.clear()
         parts.reset()
         splitFrames.clear()
         frame = null
@@ -719,6 +741,7 @@ class PlotStore {
                 main.post { if (gen == generation) route(o) }
                 return@execute
             }
+            val base = o["base"] as? String ?: ""
             val refs = o["cs"] as? List<Any?> ?: emptyList()
             val hashes = refs.mapIndexedNotNull { i, r ->
                 ((r as? Map<String, Any?>)?.get("h") as? String)?.takeIf { it.isNotEmpty() }?.let { i to it }
@@ -739,14 +762,15 @@ class PlotStore {
                         while (chunkCache.size > 1024) chunkCache.remove(chunkCache.keys.first())
                     }
                 }
+                val from = held.of(base)
                 val all = ArrayList<PlotChunk>(refs.size)
                 for (i in refs.indices) {
                     val c = decoded[i]
-                        ?: (refs[i] as? Long)?.let { k -> held.getOrNull(k.toInt()) }
+                        ?: (refs[i] as? Long)?.let { k -> from.getOrNull(k.toInt()) }
                         ?: (refs[i] as? String)?.let { h -> chunkCache[h] }
                     if (c != null) all.add(c)
                 }
-                held = all // the hub's deltas count on what it sent, shown or not
+                held.keep(key, all) // the hub's deltas count on what it sent, shown or not
                 val f = PlotFrame(key, box, edge, thick, all, decoded.keys, "", System.currentTimeMillis(), fam)
                 when (wanted(key)) { true -> { frame = f; keepFrame() }; null -> park(key, null, f); false -> {} }
             }
@@ -766,7 +790,7 @@ class PlotStore {
         val why = o["none"] as? String
         if (why != null) {
             if (solid) { mesh = MeshFrame(key, previous, if (previous == null) why else Msg.android_mesh_previous(why), System.currentTimeMillis()); return }
-            held = emptyList()
+            held.keep(key, emptyList())
             frame = PlotFrame(key, FloatArray(0), FloatArray(0), 0f, emptyList(), emptySet(), why, System.currentTimeMillis(), fam)
             keepFrame(); return
         }
@@ -795,9 +819,12 @@ class PlotStore {
         fun isModel(o: Map<String, Any?>?): Boolean = o != null && o["mesh"] != null && !isPart(o)
         /** Two parked frames of one key the later replaces: two models (parts all wait, in order). */
         fun sameKind(a: Map<String, Any?>?, b: Map<String, Any?>?): Boolean = isModel(a) && isModel(b)
+        private fun isAbsPath(p: String): Boolean =
+            p.startsWith("/") || p.startsWith("\\\\") ||
+                (p.length >= 3 && ((p[0] in 'A'..'Z') || (p[0] in 'a'..'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
         /** The keys a view shows by the hub's rule (kicad/watch.rs `key`), for a hub that does not answer them. */
         fun keys(kind: String, root: String, path: String): List<String> {
-            val p = if (path.isEmpty() || path.startsWith("/")) path else "$root/$path"
+            val p = if (path.isEmpty() || isAbsPath(path)) path else "$root/$path"
             fun k(n: Int, q: String) = "$n|$root|$q"
             return when (kind) {
                 "board" -> listOf(k(0, p)); "schematic" -> listOf(k(1, p))

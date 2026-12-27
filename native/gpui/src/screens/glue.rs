@@ -166,6 +166,17 @@ impl Backplane {
             self.input.update(cx, |i, cx| i.set_with_caret(d, caret, cx));
         }
     }
+    /// The hub holds the box's newer text and nothing else changed (`Event::DraftSeen`): kept in the picture, where the popup, the pills and a picked
+    /// row's completion compare it with the box. True when one of those is on screen and has to be drawn again.
+    pub(crate) fn draft_seen(&mut self, seen: crate::delta::DraftSeen, cx: &mut Context<Self>) -> bool {
+        let Some(thread) = self.data.get_mut("thread").and_then(Value::as_object_mut).filter(|t| t.get("id") == Some(&seen.thread)) else { return false };
+        thread.insert("draft".into(), seen.draft);
+        if seen.caret.is_null() { thread.remove("draftCaret"); } else { thread.insert("draftCaret".into(), seen.caret); }
+        let rows = |k: &str| thread.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let drawn = rows("skills") || rows("draftRefs") || !self.screens.draft_skills.1.is_empty();
+        self.draft_from_hub(cx);
+        drawn
+    }
     /// Flush any coalesced pending draft immediately before sending a popup pick (`skill`) so the hub sees the latest text and caret.
     pub(crate) fn flush_pending_draft(&mut self) {
         if let Some((t, c)) = self.screens.pending_draft.take() {
@@ -312,7 +323,7 @@ impl Backplane {
     fn timeline_seek(&mut self) {
         let Some((id, off)) = self.screens.seeking.clone() else { return };
         if self.timeline.logical_scroll_top().item_ix < self.timeline.item_count() { self.screens.seeking = None; return; }
-        if let Some(ix) = self.data["thread"]["entries"].as_array().and_then(|r| r.iter().position(|e| e["id"].as_str() == Some(&id))) {
+        if let Some(ix) = self.data["thread"]["entries"].as_array().and_then(|r| history::seek_row(r, &id)) {
             self.timeline.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(off) });
             self.screens.seeking = None;
         }
@@ -393,17 +404,8 @@ impl Backplane {
             "y": -f32::from(self.timeline.scroll_px_offset_for_scrollbar().y), "max": f32::from(self.timeline.max_offset_for_scrollbar().height),
             "seeking": self.screens.seeking.is_some(), "paging": self.screens.paging.is_some(), "older": !crate::string(&self.data["thread"], "historyOlder").is_empty()}));
     }
-    /// Whether the reader is far from the end of the thread (more than about a screen of rows below): the "Latest" chip shows then. Kept here,
-    /// one window per process, so the timeline's part can show it without a field of its own.
-    pub(crate) fn far_from_end(&self) -> bool { LATEST_FAR.load(std::sync::atomic::Ordering::Relaxed) }
-    /// The newest reading of the list: true when what is below the screen is more than FAR px. Answers whether it changed.
-    pub(crate) fn note_far(&self) -> bool {
-        let (max, y) = (f32::from(self.timeline.max_offset_for_scrollbar().height), -f32::from(self.timeline.scroll_px_offset_for_scrollbar().y));
-        let far = far_from(max, y);
-        LATEST_FAR.swap(far, std::sync::atomic::Ordering::Relaxed) != far
-    }
     /// The end of the thread, and following it again. (Past the last row: the list takes it for its end.)
-    pub(crate) fn timeline_to_end(&self) { self.timeline.scroll_to(ListOffset { item_ix: self.timeline.item_count(), offset_in_item: px(0.) }); LATEST_FAR.store(false, std::sync::atomic::Ordering::Relaxed); }
+    pub(crate) fn timeline_to_end(&self) { self.timeline.scroll_to(ListOffset { item_ix: self.timeline.item_count(), offset_in_item: px(0.) }); }
     /// Scroll the timeline up (`dir < 0`) or down (`dir > 0`) by ~85% of one viewport (PageUp / PageDown),
     /// proactively triggering older-history prefetch when scrolling up and resuming stick-to-bottom at the end.
     pub(crate) fn timeline_page(&mut self, dir: i32, cx: &mut Context<Self>) {
@@ -415,7 +417,6 @@ impl Backplane {
             self.timeline_to_end();
         } else {
             self.timeline.scroll_by(px(dir.signum() as f32 * step));
-            let _ = self.note_far();
             if dir < 0 { self.history_want(cx); }
         }
         cx.notify();
@@ -424,7 +425,6 @@ impl Backplane {
     pub(crate) fn timeline_to_top(&mut self, cx: &mut Context<Self>) {
         if self.data["thread"]["entries"].as_array().map_or(true, |a| a.is_empty()) { return; }
         self.timeline.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
-        let _ = self.note_far();
         self.history_want(cx);
         cx.notify();
     }
@@ -475,7 +475,11 @@ impl Backplane {
         // Reconcile outbox items whose `msg` id has already landed in the hub's picture (e.g. committed just before a restart).
         self.screens.unsent.ack_seen(&id, &fresh);
         let prev_id = crate::string(&prev, "id");
-        let held = if attach::raw_id(&prev_id) == raw && prev["loading"] != true { match prev["entries"].take() { Value::Array(a) => a, _ => vec![] } } else { vec![] };
+        let mut held = if attach::raw_id(&prev_id) == raw && prev["loading"] != true { match prev["entries"].take() { Value::Array(a) => a, _ => vec![] } } else { vec![] };
+        for (old, new) in history::land(&mut held, &fresh) {
+            if let Some(t) = self.screens.born.remove(&old) { self.screens.born.insert(new.clone(), t); }
+            self.screens.reg.borrow_mut().rename(&old, &new);
+        }
         // the window's own echo of a message just sent: kept at the end until a picture has the hub's row for it (a picture made before
         // the hub took the message, by the draft's last change or a turn's progress, would take it away again for a second or two)
         let has_echo = self.screens.born.keys().any(|id| id.starts_with(ECHO));
@@ -904,12 +908,6 @@ pub fn browser_owner(data: &serde_json::Value, selected: &str) -> String {
 pub fn start_page(data: &serde_json::Value) -> String {
     data["browserStart"].as_str().filter(|s| !s.is_empty()).unwrap_or("https://www.google.com").to_string() /* i18n-ok: an address */
 }
-
-/// How far below the screen the thread may go on before "Latest" is offered (about a screen of rows).
-pub const FAR: f32 = 600.0;
-static LATEST_FAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// `max` the list's scroll range, `y` how far down it is (both px): far when more than FAR is left below.
-pub fn far_from(max: f32, y: f32) -> bool { max - y > FAR }
 
 #[cfg(test)]
 mod tests {
