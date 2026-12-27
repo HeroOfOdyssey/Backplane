@@ -135,6 +135,36 @@ async function ok(p: Promise<any>, what: string) {
   const seqs = byPage("bot-1").map((e) => e.n);
   check("bot-1 n increases", seqs.every((n, i) => i === 0 || n > seqs[i - 1]), seqs);
 
+  // Phone takeover should sharpen the page at rest, not between keystrokes.
+  // Sample both the initial paint and the gap before each edit.
+  const page = "detail";
+  await ok(call("open", { page, url: `${base}/detail` }), "detail page");
+  await ok(call("resize", { page, width: 520, height: 360, dpr: 2, phone: true }), "high-DPI phone viewport");
+  await ok(call("cast", { page, ms: 10000 }), "detail cast");
+  await Bun.sleep(1300); // let initial and resize paints settle
+  const width = () => {
+    const jpg = readFileSync(join(shots, "detail.jpg"));
+    const sof = jpg.indexOf(Buffer.from([0xff, 0xc0]));
+    return sof < 0 ? 0 : jpg.readUInt16BE(sof + 7);
+  };
+  const widths: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const before = byPage(page).length;
+    await ok(call("evaluate", { page, expression: `document.body.textContent = "change ${i}"` }), "edit");
+    for (let n = 0; n < 50 && byPage(page).length === before; n++) await Bun.sleep(20);
+    check("edit reached the viewer", byPage(page).length > before);
+    widths.push(width());
+    await Bun.sleep(350);
+    widths.push(width());
+  }
+  check("one resolution throughout edits", widths[0] > 0 && new Set(widths).size === 1, widths);
+  const edits = byPage(page).length;
+  for (let n = 0; n < 100 && byPage(page).length === edits; n++) await Bun.sleep(20);
+  await Bun.sleep(1300);
+  check("device pixels restored at rest", width() === 1040, width());
+  check("one sharp still without a repeat cast", byPage(page).length === edits + 1, byPage(page).length - edits);
+  await ok(call("close", { page }), "close detail page");
+
   // ops on one owner leave the other alone
   await ok(call("navigate", { page: "bot-1", url: `${base}/form` }), "bot-1 navigate");
   const s0b = await ok(call("status"), "shared status again");

@@ -106,6 +106,7 @@ type Shot = {
   pending: Buffer | null;
   timer: ReturnType<typeof setTimeout> | null;
   sharp?: ReturnType<typeof setTimeout>;
+  refining?: { latest?: Buffer };
   castHash?: bigint;
   // the screencast runs (only while some client shows the page)
   casting: boolean;
@@ -795,14 +796,9 @@ async function startShots(o: Owner): Promise<void> {
     // Chrome casts at CSS resolution even at DPR 2. Keep motion cheap, then
     // replace the resting frame with a device-resolution still for reading.
     if (o.beforePhone) {
-      const hash = Bun.hash(jpeg) as bigint;
-      if (hash === o.shot.castHash) return;
-      o.shot.castHash = hash;
-      if (o.shot.sharp) clearTimeout(o.shot.sharp);
-      o.shot.sharp = setTimeout(() => {
-        o.shot.sharp = undefined;
-        if (o.shot.cdp === s && watched(o) && o.beforePhone) void shotNow(o.name, hash);
-      }, 145);
+      if (o.shot.refining) o.shot.refining.latest = jpeg;
+      else phoneFrame(o, jpeg);
+      return;
     }
     o.shot.pending = jpeg;
     scheduleShot(o);
@@ -845,6 +841,8 @@ function castCheck(o: Owner): Promise<void> {
     } else {
       if (o.shot.casting && process.env.BACKPLANE_BROWSER_DEBUG) log(`screencast off ${o.name}`);
       o.shot.casting = false;
+      o.shot.castHash = undefined;
+      cancelStill(o);
       const release = o.shot.capture; o.shot.capture = null;
       await s.send("Page.stopScreencast").catch(() => {});
       if (release) await release();
@@ -877,7 +875,7 @@ async function stopShots(o: Owner): Promise<void> {
   const s = o.shot.cdp;
   o.shot.cdp = null;
   o.shot.castHash = undefined;
-  if (o.shot.sharp) clearTimeout(o.shot.sharp);
+  cancelStill(o);
   o.shot.pending = null;
   o.shot.casting = false;
   const release = o.shot.capture; o.shot.capture = null;
@@ -891,7 +889,7 @@ async function stopShots(o: Owner): Promise<void> {
 function clearShot(o: Owner): void {
   o.shot.cdp = null;
   o.shot.castHash = undefined;
-  if (o.shot.sharp) clearTimeout(o.shot.sharp);
+  cancelStill(o);
   o.shot.pending = null;
   o.shot.casting = false;
   const release = o.shot.capture; o.shot.capture = null;
@@ -904,14 +902,51 @@ function clearShot(o: Owner): void {
   o.shot.lastHash = 0n;
 }
 
-// a page that painted before its screencast began sends nothing until it
-// paints again: after a navigation its frame is taken once by hand
-async function shotNow(name: string, afterCast?: bigint): Promise<void> {
+function phoneFrame(o: Owner, jpeg: Buffer): void {
+  const hash = Bun.hash(jpeg) as bigint;
+  if (hash === o.shot.castHash) return;
+  o.shot.castHash = hash;
+  deferStill(o);
+  o.shot.pending = jpeg;
+  scheduleShot(o);
+}
+
+function cancelStill(o: Owner): void {
+  if (o.shot.sharp) clearTimeout(o.shot.sharp);
+  o.shot.sharp = undefined;
+  o.shot.refining = undefined;
+}
+
+// Allow short pauses between edits. The timer identifies an in-flight
+// screenshot too, so a stale capture cannot replace a newer frame.
+function deferStill(o: Owner): void {
+  cancelStill(o);
+  const timer = setTimeout(async () => {
+    if (o.beforePhone && watched(o)) await shotNow(o.name, timer);
+    if (o.shot.sharp === timer) o.shot.sharp = undefined;
+  }, 1000);
+  o.shot.sharp = timer;
+}
+
+// Navigation may need a snapshot before the screencast's first paint.
+async function shotNow(name: string, timer?: Shot["sharp"]): Promise<void> {
   const o = owners.get(name);
   const s = o?.shot.cdp;
-  if (!o || !s) return;
-  const r: any = await s.send("Page.captureScreenshot", { format: "jpeg", quality: o.beforePhone ? 86 : 70 }).catch(() => null);
-  if (afterCast !== undefined && (o.shot.castHash !== afterCast || !o.beforePhone)) return;
+  if (!o || !s || o.shot.sharp !== timer) return;
+  const capture = s.send("Page.captureScreenshot", { format: "jpeg", quality: o.beforePhone ? 86 : 70 }).catch(() => null);
+  if (timer) {
+    // Chrome may briefly repaint at another scale during capture. Compare
+    // the last repaint with the prior cast. User input ends this wait early.
+    const refining: NonNullable<Shot["refining"]> = {};
+    o.shot.refining = refining;
+    await Promise.race([capture, Bun.sleep(200)]);
+    await Bun.sleep(80);
+    if (o.shot.refining !== refining) return;
+    o.shot.refining = undefined;
+    if (refining.latest && watched(o)) phoneFrame(o, refining.latest);
+  }
+  const r: any = await capture;
+  if (o.shot.sharp !== timer || (timer && (!o.beforePhone || !watched(o)))) return;
   if (!r?.data || o.shot.cdp !== s) return;
   o.shot.pending ??= Buffer.from(r.data, "base64");
   scheduleShot(o);
@@ -1084,7 +1119,13 @@ const TEXT_SCRIPT = `(() => {
 // after input the next frame goes out at once, not in its slot
 function quick(name: string): void {
   const o = owners.get(name);
-  if (o) o.shot.last = 0;
+  if (!o) return;
+  o.shot.last = 0;
+  if (o.beforePhone && o.shot.sharp) {
+    const latest = o.shot.refining?.latest;
+    deferStill(o);
+    if (latest && watched(o)) phoneFrame(o, latest);
+  }
 }
 
 
@@ -1256,6 +1297,7 @@ const handlers: Record<string, (a: Json, name: string) => Promise<any>> = {
     // Attached desktop pages own their geometry. Fit the frame on the phone instead.
     if (a.phone && (engine === "cef" || (o.active && externalPages.has(o.active)))) return {};
     o.shot.castHash = undefined;
+    cancelStill(o);
     if (a.phone) o.beforePhone ??= { ...o.viewport, dpr: o.dpr };
     else delete o.beforePhone;
     o.viewport = { width, height };
