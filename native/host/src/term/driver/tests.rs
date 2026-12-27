@@ -352,3 +352,20 @@ async fn teaching_checkpoints_waits_and_downloads_survive_replay() {
     for tool in teach::replay_tools() { assert!(teach::TOOLS.contains(&tool["name"].as_str().unwrap())); }
 }
 
+
+#[tokio::test]
+async fn held_browser_frames_respect_limits_and_leave_plain_requests_unchanged() {
+    let mut request = Req {
+        method: "GET".into(), target: "/bots/b1/screen.jpg?newer=1&c=test".into(),
+        headers: vec![], body: vec![], peer: None, trusted: false,
+    };
+    let mut bytes = Vec::new();
+    let image = image::RgbImage::from_pixel(640, 360, image::Rgb([20, 180, 50]));
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode_image(&image).unwrap();
+    assert_eq!(held_frame(&request, bytes.clone()).await.as_ref(), Some(&bytes));
+    request.target.push_str("&quality=65&max_width=320&max_height=180&max_bytes=16000");
+    let frame = held_frame(&request, bytes).await.unwrap();
+    let decoded = frame_jpeg::decode(&frame).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (320, 180));
+    assert!(frame.len() <= 16000);
+}

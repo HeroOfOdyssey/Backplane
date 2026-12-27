@@ -74,19 +74,26 @@ extension DataClient {
     }
     /// A viewer (tab, file, thread) opens: the last one's plots go at once and late ones for it are dropped (PlotStore.begin/shown);
     /// a 3D view shows its own cached model once the hub names that model's file among the view's.
-    func watch(_ thread: String, kind: String, path: String = "", board: String = "", tree: String = "") async throws {
+    /// `whole`: every piece of the 2D plots comes, none is named as held.
+    func watch(_ thread: String, kind: String, path: String = "", board: String = "", tree: String = "", whole: Bool = false) async throws {
         var p: [String: Any] = ["thread": thread, "kind": kind]; if !path.isEmpty { p["path"] = path }; if !board.isEmpty { p["board"] = board }; if !tree.isEmpty { p["tree"] = tree }
         if kind == "schematic" { p["sheets"] = true }
         let slot = kind.hasPrefix("3d") ? [hubName, thread, kind, path].joined(separator: "|") : ""
         // (a stop changes nothing here: it may come after the next viewer has begun, and that one drops the last one's plots itself)
         var serial = 0
         if !kind.isEmpty { let b = plots.begin(slot); serial = b.serial; if !b.kept.isEmpty { p["kept"] = b.kept } }
-        if has("keptChunks") && (kind == "board" || kind == "schematic" || kind == "gerbers" || kind == "split") {
-            p["keptChunks"] = plots.keptChunkHashes()
+        if !kind.isEmpty { plots.watchWhole = nil }
+        let pages = PlotStore.pages(kind: kind, project: threads.first { $0.id == thread }?.project ?? thread, path: path, board: board)
+        if has("keptChunks") && !whole && PlotStore.shows2D(kind: kind, path: path) {
+            let names = plots.keptChunkHashes(pages); p["keptChunks"] = names
+            if !names.isEmpty { plots.watchWhole = { [weak self] in Task { try? await self?.watch(thread, kind: kind, path: path, board: board, tree: tree, whole: true) } } }
         }
         do {
             let r: DWatch = try await call("viewer.watch", p)
-            if !kind.isEmpty { plots.shown(r.keys.isEmpty ? PlotStore.keys(kind: kind, root: r.root, path: path) : r.keys, of: serial) }
+            if !kind.isEmpty {
+                let keys = r.keys.isEmpty ? PlotStore.keys(kind: kind, root: r.root, path: path) : r.keys
+                plots.opened(pages, keys); plots.shown(keys, of: serial)
+            }
         } catch { if !kind.isEmpty { plots.failed(of: serial) }; throw error }
     }
     func layers(_ kind: String, present: UInt32, own: UInt32, focus: String, action: String = "", value: String = "") async -> DLayers? {

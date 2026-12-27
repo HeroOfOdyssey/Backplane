@@ -88,6 +88,7 @@ private fun Map<String, Any?>.int(k: String, d: Int = 0) = (this[k] as? Long)?.t
 // is asked), its capsules and triangles, and its box.
 // own: file-authored ink or a tint (fill with a width)
 class PlotChunk(val layer: Int, val color: Int, val alpha: Float, val own: Boolean = false) {
+    var name = "" // the hash of what is in it, when the hub gave one
     class Piece(val info: Int, val caps: IntRange, val tris: IntRange, val box: FloatArray)
 
     var caps = FloatArray(0)
@@ -630,6 +631,29 @@ internal class HeldPieces<T>(private val most: Int = 4) {
     fun clear() { pictures.clear(); last = "" }
 }
 
+/** 2D pieces by the hash of what is in them (`keptChunks`): a watch names them, and the hub sends a piece it was named as its hash alone.
+ *  Names go up the line, 19 bytes each: a watch names only what the last picture of its own page had. */
+internal class KeptPieces<T : Any>(private val most: Int = 1024) {
+    private val all = LinkedHashMap<String, T>(64, 0.75f, true)
+    private val pictures = LinkedHashMap<String, List<String>>(16, 0.75f, true) // by the hub's key of the plot
+    private val opened = LinkedHashMap<String, String>(16, 0.75f, true)         // the plot a page showed last
+    fun picture(key: String, names: List<String>) { pictures[key] = names; while (pictures.size > 16) pictures.remove(pictures.keys.first()) }
+    /** The hub answered a page's watch with the keys of its plots. */
+    fun opened(pages: List<String>, keys: List<String>) {
+        for (p in pages) keys.firstOrNull { it.startsWith(p.substringBefore('|') + "|") }?.let { opened[p] = it }
+        while (opened.size > 64) opened.remove(opened.keys.first())
+    }
+    fun names(pages: List<String>): List<String> = pages.flatMap { p -> opened[p]?.let { pictures[it] }.orEmpty() }.distinct().filter { all.containsKey(it) }
+    /** One picture: its new pieces are kept, and the ones it only names are answered. Those are looked up first: a big board's new pieces
+     *  may push out the very ones it names. */
+    fun take(fresh: List<Pair<String, T>>, named: List<String>): Map<String, T> {
+        val found = HashMap<String, T>()
+        for (h in named) all[h]?.let { found[h] = it }
+        for ((h, piece) in fresh) { all[h] = piece; while (all.size > most) all.remove(all.keys.first()) }
+        return found
+    }
+}
+
 class PlotStore {
     var frame by mutableStateOf<PlotFrame?>(null)
         private set
@@ -637,8 +661,11 @@ class PlotStore {
         private set
     private val held = HeldPieces<PlotChunk>()
     // Content-addressed 2D chunk cache (keptChunks) surviving board/tab switches.
-    private val chunkCache = LinkedHashMap<String, PlotChunk>(64, 0.75f, true)
-    fun keptChunkHashes(): List<String> = chunkCache.keys.toList()
+    private val kept2D = KeptPieces<PlotChunk>()
+    fun keptChunkHashes(pages: List<String>): List<String> = kept2D.names(pages)
+    fun opened(pages: List<String>, keys: List<String>) = kept2D.opened(pages, keys)
+    /** Watches the view on show again without naming pieces: set by a watch that named some, used once when one of them is not here after all. Main thread. */
+    var watchWhole: (() -> Unit)? = null
     val parts = PartsStore()
     /** A 3D model's frames other than the model (`parts`, `part`: kicad's native board mesher streams the parts after the board), already
      *  gated to the view on show (route), to the parts store. A `parts` frame may come alone when the phone's kept model was the board. */
@@ -756,21 +783,20 @@ class PlotStore {
             // the main thread keeps arrival order: each plot applies to the one before
             main.post {
                 if (gen != generation) return@post
-                for ((i, h) in hashes) {
-                    decoded[i]?.let { ch ->
-                        chunkCache[h] = ch
-                        while (chunkCache.size > 1024) chunkCache.remove(chunkCache.keys.first())
-                    }
-                }
+                for ((i, h) in hashes) decoded[i]?.name = h
+                val named = kept2D.take(hashes.mapNotNull { (i, h) -> decoded[i]?.let { h to it } }, refs.filterIsInstance<String>())
                 val from = held.of(base)
                 val all = ArrayList<PlotChunk>(refs.size)
                 for (i in refs.indices) {
                     val c = decoded[i]
                         ?: (refs[i] as? Long)?.let { k -> from.getOrNull(k.toInt()) }
-                        ?: (refs[i] as? String)?.let { h -> chunkCache[h] }
+                        ?: (refs[i] as? String)?.let { h -> named[h] }
                     if (c != null) all.add(c)
                 }
+                val whole = watchWhole
+                if (all.size < refs.size && whole != null && wanted(key) != false) { watchWhole = null; held.keep(key, emptyList()); whole(); return@post } // never drawn with a piece left out
                 held.keep(key, all) // the hub's deltas count on what it sent, shown or not
+                kept2D.picture(key, all.mapNotNull { c -> c.name.ifEmpty { null } })
                 val f = PlotFrame(key, box, edge, thick, all, decoded.keys, "", System.currentTimeMillis(), fam)
                 when (wanted(key)) { true -> { frame = f; keepFrame() }; null -> park(key, null, f); false -> {} }
             }
@@ -822,6 +848,18 @@ class PlotStore {
         private fun isAbsPath(p: String): Boolean =
             p.startsWith("/") || p.startsWith("\\\\") ||
                 (p.length >= 3 && ((p[0] in 'A'..'Z') || (p[0] in 'a'..'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
+        /** Whether a view has a 2D plot: a board's 3D model comes with the board beside it, a part's (a STEP) with none. */
+        fun shows2D(kind: String, path: String): Boolean = when (kind) {
+            "board", "schematic", "gerbers", "split" -> true
+            "3d", "3d-bare", "3d-full" -> path.isEmpty() || path.endsWith(".kicad_pcb")
+            else -> false
+        }
+        /** The pages whose last picture a watch may name pieces of: the first part of the plot's key (0 board, 1 schematic), the project (its
+         *  threads show the same boards) and the file. A board's page and its 3D are one; the hub shows Gerbers as a board, on a page of their own. */
+        fun pages(kind: String, project: String, path: String, board: String): List<String> = when (kind) {
+            "split" -> listOf("1|$project|", "0|$project|$board")
+            "schematic" -> listOf("1|$project|$path"); "gerbers" -> listOf("0|$project|$path|gerbers"); else -> listOf("0|$project|$path")
+        }
         /** The keys a view shows by the hub's rule (kicad/watch.rs `key`), for a hub that does not answer them. */
         fun keys(kind: String, root: String, path: String): List<String> {
             val p = if (path.isEmpty() || isAbsPath(path)) path else "$root/$path"

@@ -7172,6 +7172,9 @@ settings.memory.resume	Resume after a memory stop	メモリ不足で停止した
 settings.memory.resume.note	When the memory all agents share was full, a stopped thread goes on by itself once there is room. This uses your agent allowance.	すべてのエージェントで共有するメモリがいっぱいで停止したスレッドは、空きができると自動で続行します。エージェントの利用枠を消費します。	Si la memoria que comparten todos los agentes estaba llena, el hilo detenido sigue por sí solo cuando haya espacio. Esto consume tu cuota de agentes.
 gpui.c.solid.large.lettering	This board is very large: its lettering is left out in 3D	この基板は非常に大きいため、3Dでは文字を省いています	Esta placa es muy grande: en 3D se omiten sus textos
 gpui.c.solid.large.silkscreen	This board is very large: its silkscreen is left out in 3D	この基板は非常に大きいため、3Dではシルクスクリーンを省いています	Esta placa es muy grande: en 3D se omite su serigrafía
+signin.checking	The sign-in went through. The account is being checked now; on a slow computer this can take a minute.	サインインは完了しました。いまアカウントを確認しています。遅いコンピューターでは1分ほどかかることがあります。	El inicio de sesión se completó. Ahora se está comprobando la cuenta; en un equipo lento puede tardar un minuto.
+signin.noanswer	The last check got no answer. The sign-in is kept as it was.	前回の確認では応答がありませんでした。サインインはそのまま保持されています。	La última comprobación no obtuvo respuesta. El inicio de sesión se conserva como estaba.
+accounts.default.outdated	New threads do not start on this account: it was signed in again since.	このアカウントは後からサインインし直されたため、新しいスレッドはこのアカウントでは開始されません。	Los hilos nuevos no empiezan en esta cuenta: se ha vuelto a iniciar sesión en ella desde entonces.
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

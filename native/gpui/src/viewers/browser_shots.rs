@@ -127,9 +127,7 @@ impl Asker {
         let answer = read_answer(&mut line.s, asked)?;
         if answer.code == 200 {
             let elapsed = answer.shot.map_or_else(|| asked.elapsed(), |(_, trip)| trip + answer.down);
-            let changed = { let st = lock(&self.asks.st); st.hash != 0 && st.hash != fnv(&answer.body) };
-            lock(&self.asks.policy).received(Instant::now(), elapsed, answer.body.len(), changed);
-            if changed { self.asks.motion.store(true, SeqCst); }
+            lock(&self.asks.policy).received(Instant::now(), elapsed, answer.body.len(), false);
         }
         Ok(answer)
     }
@@ -144,6 +142,10 @@ impl Asker {
         let mut st = lock(&self.asks.st);
         if stale(&st) { return Ok(0) }
         if let Some(n) = n { (st.shown, st.of) = (n, cut); }
+        if st.hash != 0 && !same {
+            lock(&self.asks.policy).background(Instant::now());
+            self.asks.motion.store(true, SeqCst);
+        }
         st.hash = hash;
         // waits when the window is behind (it draws the two it has): a picture is never thrown away, the last one least of all
         let (msg, ticket) = match msg { Some(Ok(Some((i, _)))) => { let mut p = lock(&self.asks.pace); p.0 += 1; (Some(Ok(Some((i, p.0)))), p.0) } m => (m, 0) };
@@ -287,7 +289,7 @@ fn first(a: Arc<Asker>, hub_open: tokio::sync::mpsc::Sender<crate::hub::Command>
             /* i18n-ok: drawn through trs */ Ok((_, r)) => { disconnected = true; Some(format!("hub answered {}", r.code)) }
             /* i18n-ok: drawn through trs */ Err(e) => { disconnected = true; Some(format!("hub unreachable: {e}")) }
         };
-        if let Some(e) = out { failing = true; if a.tx.try_send(Err(e)).is_err() && a.tx.is_closed() { return } }
+        if let Some(e) = out { lock(&a.asks.policy).failed(); failing = true; if a.tx.try_send(Err(e)).is_err() && a.tx.is_closed() { return } }
         if let Some((prefs, _)) = settings {
             let plan = lock(&a.asks.policy).next(&prefs, true, Instant::now());
             if let Some(plan) = plan {
@@ -295,7 +297,6 @@ fn first(a: Arc<Asker>, hub_open: tokio::sync::mpsc::Sender<crate::hub::Command>
                     let _ = wake_rx.recv_timeout(wait);
                 }
             }
-            if held && a.asks.acting() { a.until_drawn(ticket, cut); }
             if !held || !a.asks.acting() { continue }
         }
         if held && a.asks.acting() {
@@ -388,6 +389,19 @@ mod tests {
         fn two(&mut self) { self.shows(9); self.asks.act(); let mut n = 9; while self.hub.kept.load(SeqCst) < 2 || self.asks.open() < 2 { n += 1; assert!(n < 80, "no second question"); self.draw(n); self.shows(n); } }
     }
     impl Drop for Rig { fn drop(&mut self) { self.stop.store(true, SeqCst); self.asks.end(); let _ = self.wake.try_send(()); } }
+
+    #[test]
+    fn browser_limits_survive_long_polling_and_can_change_while_open() {
+        use super::super::stream_policy::{StreamPreferences, StreamPreset};
+        let mut r = rig(true, 0, 0);
+        r.shows(9);
+        r.asks.configure(StreamPreferences::default(), &r.wake);
+        r.asks.configure(StreamPreferences { preset: StreamPreset::DataSaver, ..Default::default() }, &r.wake);
+        r.draw(10);
+        r.shows(10);
+        assert!(lock(&r.hub.asked).iter().any(|h| h.contains("?newer=") && h.contains("&quality=")
+            && h.contains("&max_width=960&max_height=540&max_bytes=")));
+    }
 
     #[test] fn a_page_left_alone_has_one_question_open_and_asks_again_only_for_a_new_picture() {
         let mut r = rig(true, 0, 0); r.shows(9); r.until("the next question", |r| lock(&r.hub.asked).len() == 2); let asked = 2;
