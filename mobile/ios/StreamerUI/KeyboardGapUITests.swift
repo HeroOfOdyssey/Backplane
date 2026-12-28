@@ -15,7 +15,7 @@ final class KeyboardGapUITests: XCTestCase {
         guard env["HISTORY_LINK"] != nil, env["HISTORY_CTL"] != nil else { throw XCTSkip("Requires HISTORY_LINK and HISTORY_CTL") }
         continueAfterFailure = true
     }
-    override func tearDown() async throws { if ["keys3", "keys7"].contains(thread) { try? await ctl("mode/") } }
+    override func tearDown() async throws { if ["keys3", "keys7", "r2"].contains(thread) { try? await ctl("mode/") } }
 
     @discardableResult private func ctl(_ path: String) async throws -> String {
         String(decoding: try await URLSession.shared.data(from: URL(string: env["HISTORY_CTL"]! + path)!).0, as: UTF8.self)
@@ -91,6 +91,38 @@ final class KeyboardGapUITests: XCTestCase {
     @MainActor private func pull(_ from: CGFloat, _ to: CGFloat, _ v: CGFloat, hold: TimeInterval = 0) {
         func at(_ y: CGFloat) -> XCUICoordinate { screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: y)) }
         at(from).press(forDuration: 0.02, thenDragTo: at(to), withVelocity: XCUIGestureVelocity(v), thenHoldForDuration: hold)
+    }
+
+    @MainActor func testRoomResumesWithoutBlanking() async throws {
+        thread = "r2"
+        app.launchEnvironment = ["BACKPLANE_LINK": env["HISTORY_LINK"]!, "BACKPLANE_OPEN_URL": "backplane://room/r2"]
+        if env["HISTORY_SCROLL17"] == "1" { app.launchEnvironment["BACKPLANE_SCROLL17"] = "1" }
+        app.launchArguments = ["-alerts.later.at", "9999999999"]
+        app.launch()
+        let composer = app.descendants(matching: .any).matching(identifier: "data.room.composer").firstMatch
+        let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Room message 40'")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 25))
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText("34567")
+        XCUIDevice.shared.press(.home)
+        try await ctl("mode/cut")
+        try await Task.sleep(for: .milliseconds(500))
+        app.activate()
+        XCTAssertTrue(last.exists)
+        XCTAssertFalse(last.waitForNonExistence(timeout: 3.5), "a failed poll erased the room")
+        XCTAssertEqual(composer.value as? String, "34567")
+        let before = try await ctl("room-reads")
+        try await ctl("mode/")
+        var after = before
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(250))
+            after = try await ctl("room-reads")
+            if after != before { break }
+        }
+        XCTAssertNotEqual(after, before, "the room did not refresh on reconnect")
+        XCTAssertTrue(last.exists)
+        XCTAssertEqual(composer.value as? String, "34567")
     }
 
     /// The keyboard up, turns short and long; messages that go away; the composer growing and shrinking.

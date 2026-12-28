@@ -10,6 +10,7 @@ live = set()
 phones = set()   # the sockets of phones past their handshake
 playing = set()
 asked = {}   # the older-page requests on their way: request id, thread
+room_reads = 0
 
 
 def mode():
@@ -32,6 +33,7 @@ async def frame(r):
 
 async def up(r, w):
     """The phone's side: the handshake as it is, then frame by frame."""
+    global room_reads
     # no compression: a deflated reply cannot be read here, so "tail" never saw the page it goes with
     head = re.sub(rb"&z=[^& ]*|(?<=\?)z=[^& ]*&?", b"", await r.readuntil(b"\r\n\r\n"), count=1); w.write(head)
     if b"upgrade: websocket" not in head.lower(): return await pipe(r, w)
@@ -39,6 +41,8 @@ async def up(r, w):
         h, ext, mask, body = await frame(r)
         if mask and b"" != body:
             plain = bytes(b ^ mask[i & 3] for i, b in enumerate(body))
+            if b'"room.posts"' in plain:
+                room_reads += 1
             if b'"thread.open"' in plain:
                 t = json.loads(plain).get("p", {}).get("thread")
                 while mode() == f"open:{t}": await asyncio.sleep(0.05)
@@ -100,6 +104,7 @@ async def control(r, w):
     elif path.startswith("/mode/"): open(os.path.join(d, "mode"), "w").write(path[6:])
     elif path == "/clear": open(pages, "w").close()
     out = open(pages).read().encode() if path == "/pages" and os.path.exists(pages) else b""
+    if path == "/room-reads": out = str(room_reads).encode()
     while (await r.readline()).strip(): pass
     w.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(out) + out); await w.drain(); w.close()
 
