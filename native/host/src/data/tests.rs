@@ -640,6 +640,66 @@ impl RpcHandler for Refuses {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crew_recovers_turns_missed_offline_without_opening_chats() {
+    let (hub, port) = up_with("crew-reconnect", r#"{"$":"ThreadCreated","id":"ta","project":"","title":"A","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000040}
+{"$":"ThreadCreated","id":"tb","project":"","title":"B","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000041}
+{"$":"BotSet","id":"a","name":"A","thread":"ta","persona":"Reviewer","at":1700000042}
+{"$":"BotSet","id":"b","name":"B","thread":"tb","persona":"Reviewer","at":1700000043}
+"#).await;
+    let _bots = crate::bots::start_recording(hub.hub.clone()).await;
+    async fn directory(ws: &mut Ws) {
+        let directory = ask(ws, 2, "bots.list", json!({})).await;
+        assert_eq!(directory["ok"], true, "{directory}");
+    }
+    async fn crew(ws: &mut Ws, sub: &Value) -> HashMap<String, Value> {
+        let mut rows = HashMap::new();
+        while rows.len() < 2 {
+            let frame = next(ws).await;
+            if frame["k"] != "thread" { continue }
+            assert_eq!(&frame["sub"], sub);
+            assert!(frame.get("seq").is_none());
+            let row = &frame["thread"];
+            assert!(rows.insert(s(row, "id").to_owned(), row.clone()).is_none());
+        }
+        rows
+    }
+    for id in ["ta", "tb"] {
+        hub.commit(&json!({"$":"TurnChanged","thread":id,"state":"running","at":1700000044})).await.unwrap();
+    }
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "working");
+    drop(ws);
+
+    hub.commit(&json!({"$":"TurnChanged","thread":"ta","state":"completed","at":1700000045})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":shell["result"]["h"]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "working");
+    drop(ws);
+
+    hub.commit(&json!({"$":"TurnChanged","thread":"tb","state":"completed","at":1700000046})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let cold = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    let held = &cold["result"];
+    drop(ws);
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    directory(&mut ws).await; // the web client asks in the other order
+    let warm = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":held["h"],"sinceSeq":held["seq"],"epoch":held["epoch"]})).await;
+    assert_eq!(warm["result"]["unchanged"], true, "{warm}");
+    let rows = crew(&mut ws, &warm["result"]["sub"]).await;
+    assert_eq!(rows["tb"]["state"], "idle");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn far_pushes_bot_history_reads() {
     use crate::model::{Page, Row};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -688,6 +748,10 @@ async fn far_pushes_bot_history_reads() {
     for _ in 0..10 { assert!(far_pushes(&h.hub, &mut subs).await.is_empty()); }
     let unchanged = reads();
     h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"running","at":4})]);
+    let rows = crew_rows(&h.hub, &[TH.into()]).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], TH);
+    assert_eq!(rows[0]["state"], "working");
     assert_eq!(far_pushes(&h.hub, &mut subs).await, vec![d(1, "turn", json!({"thread":TH,"state":"working"}))]);
     let turn = reads();
     view.extra.store(1, Relaxed); // repeated warning
