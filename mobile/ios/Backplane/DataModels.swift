@@ -553,6 +553,21 @@ struct DRoom: Codable, Equatable, Hashable, Identifiable {
     var delete: Bool = false // the hub offers Delete room for it (a room of this hub)
     enum CodingKeys: String, CodingKey { case id, name, mark, delete }
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); name = c.str(.name); mark = try? c.decode(DMark.self, forKey: .mark); delete = c.bool(.delete) }
+
+    /// Room posts carry a name only. A shared room labels a remote sender as name@machine.
+    func senderThread(_ from: String, bots: [DBot]) -> String? {
+        let parts = from.split(separator: "@", omittingEmptySubsequences: false).map(String.init)
+        guard let name = parts.first, parts.count <= 2 else { return nil }
+        let reserved = ["", "you", "person", "user", "hub", "system"]
+        guard !reserved.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else { return nil }
+        let machine = parts.count == 2 ? parts[1] : nil
+        guard machine != "" else { return nil }
+        let matches = bots.filter { $0.name == name && (machine == nil || $0.mark?.name == machine) }
+        guard matches.count == 1, let bot = matches.first, !bot.thread.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // A bare name belongs to the machine hosting this room. Never fall back to a namesake elsewhere.
+        guard bot.mark?.name == (machine ?? mark?.name) else { return nil }
+        return bot.thread
+    }
 }
 struct DDirectory: Decodable { var bots: [DBot]; var rooms: [DRoom]
     enum CodingKeys: String, CodingKey { case bots, rooms }

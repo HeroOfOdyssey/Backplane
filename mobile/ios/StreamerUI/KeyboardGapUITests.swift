@@ -93,6 +93,27 @@ final class KeyboardGapUITests: XCTestCase {
         at(from).press(forDuration: 0.02, thenDragTo: at(to), withVelocity: XCUIGestureVelocity(v), thenHoldForDuration: hold)
     }
 
+    @MainActor func testRoomSenderOpensChatAndBackKeepsDraft() async throws {
+        app.terminate()
+        app.launchEnvironment = ["BACKPLANE_LINK": env["HISTORY_LINK"]!, "BACKPLANE_OPEN_URL": "backplane://room/r2"]
+        if env["HISTORY_SCROLL17"] == "1" { app.launchEnvironment["BACKPLANE_SCROLL17"] = "1" }
+        app.launchArguments = ["-alerts.later.at", "9999999999"]
+        app.launch()
+        let composer = app.descendants(matching: .any).matching(identifier: "data.room.composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 25))
+        let sender = app.buttons["data.room.sender.r2-p40"]
+        XCTAssertTrue(sender.waitForExistence(timeout: 10))
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText("56789")
+        sender.tap()
+        XCTAssertTrue(box.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars.staticTexts["ada"].waitForExistence(timeout: 10))
+        app.buttons["data.back"].tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "56789")
+    }
+
     /// The keyboard up, turns short and long; messages that go away; the composer growing and shrinking.
     @MainActor func testRepliesWithTheKeyboardUp() async throws {
         open("keys1"); try settled(); XCTAssertEqual(room, 57, accuracy: 12)

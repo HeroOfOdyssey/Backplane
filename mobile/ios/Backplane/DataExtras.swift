@@ -383,6 +383,16 @@ struct DataRoomView: View {
     let room: DRoom
     @State private var posts: [DPost] = []
     @State private var deleting: DPost?   // Delete post (feature `delete`), pressed: its confirm is up
+
+    @ViewBuilder private func sender(_ post: DPost) -> some View {
+        let label = Text(post.from).dmono(11, bold: true).foregroundStyle(BackplaneDesign.accent)
+        if let thread = room.senderThread(post.from, bots: client.bots) {
+            Button { client.linkTarget = DLinkTarget(kind: .thread, id: thread) } label: {
+                label.frame(minWidth: 44, minHeight: 24, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("data.room.sender." + post.id)
+        } else { label }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ChatFeed(items: posts, tag: "room") {
@@ -402,7 +412,7 @@ struct DataRoomView: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(p.from).dmono(11, bold: true).foregroundStyle(BackplaneDesign.accent)
+                                        sender(p)
                                         Spacer(minLength: 0)
                                         if p.at > 0 { Text(dAgo(Swarm.ms(p.at))).dmono(10).foregroundStyle(BackplaneDesign.faint) }
                                     }

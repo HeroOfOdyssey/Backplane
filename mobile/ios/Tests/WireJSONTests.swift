@@ -103,6 +103,24 @@ check(byWord.values.allSatisfy { !$0.missing && !$0.isSkill && $0.sigil == Strin
 check(DWordRef(word: ">gone", kind: "thread", label: "Gone").opens == false && DWordRef(word: "@x", kind: "bot").shown == "x", "a ref without an id does not open; without a label it is its word", "")
 check(DWordRef(word: "$odd", kind: "thread", id: "t1", state: "missing").missing == false, "only a skill is ever missing", "")
 check(["@", ">", "%", "#", "&", "~", "$", "!"].map(DWordRef.kind(sigil:)) == ["bot", "thread", "project", "room", "model", "machine", "skill", ""], "the kind a sigil names", "")
+// A room post has only a display name. Resolve it against the current bots.list, including mirrored names.
+let directory = WireJSON.decode(frame(#"{"rooms":[{"id":"r1"},{"id":"L~r2","mark":{"name":"Desk"}}],"bots":[{"id":"b1","name":"Ada","thread":"t1","delete":true},{"id":"L~b2","name":"Ada","thread":"L~t2","mark":{"name":"Desk"}}]}"#), as: DDirectory.self)!
+let localRoom = directory.rooms[0], linkedRoom = directory.rooms[1]
+let localBot = directory.bots[0], linkedBot = directory.bots[1]
+check(localRoom.senderThread("Ada", bots: [localBot]) == "t1", "a live bot with Delete available still opens its chat", "")
+check(localRoom.senderThread("Ada", bots: directory.bots) == nil, "ambiguous sender", "")
+check(localRoom.senderThread("Ada@Desk", bots: directory.bots) == "L~t2", "qualified sender opens the chat on its machine", "")
+check(linkedRoom.senderThread("Ada", bots: [linkedBot]) == "L~t2", "a linked room's own bot", "")
+check(localRoom.senderThread("Ada", bots: [linkedBot]) == nil, "a deleted bot's namesake elsewhere is not its chat", "")
+check(localRoom.senderThread("Ada", bots: []) == nil, "deleted or unknown sender", "")
+var noThread = localBot; noThread.thread = ""
+check(localRoom.senderThread("Ada", bots: [noThread]) == nil, "missing chat", "")
+check(localRoom.senderThread("Ada", bots: [localBot, noThread]) == nil, "a missing chat does not resolve a name collision", "")
+for name in ["", "you", "person", "user", "hub", "system"] {
+    var reserved = localBot; reserved.name = name
+    check(localRoom.senderThread(name, bots: [reserved]) == nil, "reserved sender", name)
+}
+
 // the entry as the phone keeps it (its cache) carries the refs
 let kept = said.flatMap { try? JSONEncoder().encode($0) }.flatMap { try? JSONDecoder().decode(DEntry.self, from: $0) }
 check(kept?.refs == said?.refs && kept?.refs.isEmpty == false, "refs survive the cache", "")
