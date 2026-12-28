@@ -93,6 +93,30 @@ final class KeyboardGapUITests: XCTestCase {
         at(from).press(forDuration: 0.02, thenDragTo: at(to), withVelocity: XCUIGestureVelocity(v), thenHoldForDuration: hold)
     }
 
+    /// The same pull works over the empty room and over a full history, without sending or clearing the draft.
+    @MainActor func testPullDownInRoomKeepsDraft() async throws {
+        for id in ["r1", "r2"] {
+            app.terminate()
+            app.launchEnvironment = ["BACKPLANE_LINK": env["HISTORY_LINK"]!, "BACKPLANE_OPEN_URL": "backplane://room/\(id)"]
+            if env["HISTORY_SCROLL17"] == "1" { app.launchEnvironment["BACKPLANE_SCROLL17"] = "1" }
+            app.launchArguments = ["-alerts.later.at", "9999999999"]
+            app.launch()
+            let composer = app.descendants(matching: .any).matching(identifier: "data.room.composer").firstMatch
+            XCTAssertTrue(composer.waitForExistence(timeout: 25), "\(id) did not open")
+            if id == "r2" {
+                let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Room message 40'")).firstMatch
+                XCTAssertTrue(last.waitForExistence(timeout: 10))
+            }
+            composer.tap()
+            let keyboard = app.keyboards.firstMatch
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+            app.typeText("12345")
+            pull(0.3, 0.92, 900)
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "keyboard stayed up in \(id)")
+            XCTAssertEqual(composer.value as? String, "12345")
+        }
+    }
+
     /// The keyboard up, turns short and long; messages that go away; the composer growing and shrinking.
     @MainActor func testRepliesWithTheKeyboardUp() async throws {
         open("keys1"); try settled(); XCTAssertEqual(room, 57, accuracy: 12)
