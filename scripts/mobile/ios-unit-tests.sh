@@ -94,6 +94,7 @@ S=$ROOT/mobile/ios/Shared; run web-cache WebCacheTests.swift "" WebCache.swift; 
 run browser-input BrowserInputTests.swift "$ROOT/test/mobile/browser_input_cases.json" BrowserInput.swift
 run google-loop GoogleLoopTests.swift "" GoogleLoopLogic.swift
 run swarm-model SwarmModelTests.swift "" SwarmModel.swift Copyable.swift
+run room-delivery RoomDeliveryTests.swift "" RoomDelivery.swift
 run working-square WorkingSquareTests.swift "$ROOT/native/gpui/src" WorkingSquare.swift
 run usage-chart UsageChartTests.swift "" UsageChartModel.swift
 run section-menu SectionMenuTests.swift "" SectionMenu.swift

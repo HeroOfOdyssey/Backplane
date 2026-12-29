@@ -541,6 +541,7 @@ final class DataClient {
     func forgetHub(_ key: String) {
         let current = Pairing.key(link ?? "") == key
         uploads.forget(key); sentPhotos.forget(key)
+        roomEditors = roomEditors.filter { $0.key.hub != key }
         for b in BoxDraft.of(key, drafts.keys) { putDraft(b, "") }
         try? FileManager.default.removeItem(at: Self.outboxURL(key))
         try? FileManager.default.removeItem(at: Self.cacheURL(for: key))
@@ -2711,6 +2712,19 @@ final class DataClient {
     func roomDelete(_ room: String) async { _ = try? await call("room.delete", ["room": room]) as DEmpty; await loadBots() }
     // A failed read during reconnect tells us nothing about whether the room is empty,
     // whereas an explicit `ROOM_DELETED` reply confirms the room was deleted.
+    // Keep the pending post and next draft together when navigating away and back.
+    @ObservationIgnored private var roomEditors: [RoomDelivery.Key: RoomDelivery] = [:]
+    func roomEditor(_ room: String) -> RoomDelivery {
+        let key = RoomDelivery.Key(hub: hubName, room: room)
+        if let editor = roomEditors[key] { return editor }
+        let slot = box("room/" + room)
+        let editor = RoomDelivery(key: key, draft: drafts[slot] ?? "") { [weak self] editor in
+            guard let self, !key.hub.isEmpty, self.roomEditors[key] === editor else { return }
+            self.putDraft(slot, editor.draft)
+        }
+        roomEditors[key] = editor
+        return editor
+    }
     func roomPosts(_ room: String) async -> RoomRefresh.Outcome<DPost> {
         do {
             return .posts(try await call("room.posts", ["room": room, "limit": 60], as: DPosts.self).posts)
@@ -2720,11 +2734,25 @@ final class DataClient {
             return .transientFailure
         }
     }
-    func roomPost(_ room: String, _ text: String, images: [Data] = [], swarm: Bool = false) async throws {
-        var params: [String: Any] = ["room": room, "text": text, "clientId": UUID().uuidString]
+    func post(_ attempt: RoomDelivery.Attempt, in editor: RoomDelivery) async {
+        guard editor.claim(attempt) else { return }
+        let key = editor.key
+        guard !key.hub.isEmpty, hubName == key.hub, roomEditors[key] === editor, conn == .online else {
+            editor.finish(attempt, error: Tr.t("Offline"))
+            return
+        }
+        do {
+            let post = attempt.post
+            try await roomPost(key.room, post.text, images: post.images, clientId: post.id)
+            editor.finish(attempt)
+        } catch {
+            editor.finish(attempt, error: error.localizedDescription)
+        }
+    }
+    private func roomPost(_ room: String, _ text: String, images: [Data], swarm: Bool = false, clientId: String = UUID().uuidString) async throws {
+        var params: [String: Any] = ["room": room, "text": text, "clientId": clientId]
         if !images.isEmpty { params["attachments"] = Self.attachmentsParam(images) }
         _ = try await call(swarm ? "swarm.post" : "room.post", params, as: DEmpty.self)
-        if !swarm { roomPostsMoved += 1 }
     }
 
     // MARK: swarms (feature swarm, docs/SWARM.md Client data)

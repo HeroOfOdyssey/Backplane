@@ -173,10 +173,10 @@ struct DataSwarmView: View {
     }
 
     private var composer: some View {
-        RoomComposer(client: client, room: route.id, hint: Tr.k("ios.swarm.post"), tag: "swarm") { text, images in
+        RoomComposer(client: client, room: route.id, hint: Tr.k("ios.swarm.post"), swarm: { text, images in
             try await client.swarmPost(route.id, text, images: images)
             await read()
-        }.id(route.id)
+        }).id(route.id)
     }
 
     /// The board: whole at first and after a reconnect, else only what came after the newest post shown (`since`).
@@ -503,11 +503,40 @@ struct RoomComposer: View {
     let client: DataClient
     let room: String
     let hint: String
-    let tag: String
-    let send: (String, [Data]) async throws -> Void
-    @State private var draft = ""
-    @State private var box = "" // the words are on disk as they are typed, as a thread's draft
-    @State private var pending: [Data] = []
+    private enum Destination {
+        case room(RoomDelivery)
+        case swarm((String, [Data]) async throws -> Void)
+    }
+    private let destination: Destination
+    init(hint: String, client: DataClient, editor: RoomDelivery) {
+        self.hint = hint
+        self.client = client
+        room = editor.key.room
+        destination = .room(editor)
+    }
+    init(client: DataClient, room: String, hint: String, swarm: @escaping (String, [Data]) async throws -> Void) {
+        self.hint = hint
+        self.client = client
+        self.room = room
+        destination = .swarm(swarm)
+    }
+    @State private var box = ""
+    @State private var swarmText = ""
+    @State private var swarmImages: [Data] = []
+    @State private var discarding: UUID?
+    private var editor: RoomDelivery? {
+        if case .room(let editor) = destination { return editor }
+        return nil
+    }
+    private var tag: String { editor == nil ? "swarm" : "room" }
+    private var draft: Binding<String> {
+        guard let editor else { return $swarmText }
+        return Binding(get: { editor.draft }, set: { editor.draft = $0 })
+    }
+    private var pending: Binding<[Data]> {
+        guard let editor else { return $swarmImages }
+        return Binding(get: { editor.images }, set: { editor.images = $0 })
+    }
     @State private var picked: [PhotosPickerItem] = []
     @State private var library = false
     @State private var camera = false
@@ -516,10 +545,44 @@ struct RoomComposer: View {
     @State private var busy = false
     @State private var notice = ""
 
+    @ViewBuilder private var deliveryStatus: some View {
+        if case .room(let editor) = destination, let attempt = editor.outstanding {
+            Group {
+                if let failure = editor.failure {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if !attempt.post.text.isEmpty {
+                                Text(verbatim: attempt.post.text).lineLimit(2).textSelection(.enabled)
+                            }
+                            if !attempt.post.images.isEmpty {
+                                Label(String(attempt.post.images.count), systemImage: "photo")
+                            }
+                            Text(verbatim: failure.isEmpty ? Tr.k("surface.not.sent") : failure)
+                                .foregroundStyle(BackplaneDesign.bad).lineLimit(3)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Button(Tr.t("Retry")) {
+                            guard let retry = editor.retry(attempt.token) else { return }
+                            Task { await client.post(retry, in: editor) }
+                        }.accessibilityIdentifier("data.room.retry")
+                        Button(Tr.t("Discard"), role: .destructive) { discarding = attempt.token }
+                    }.font(.footnote)
+                } else {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(Tr.k("native.thread.sending")).font(.footnote)
+                        Text(verbatim: attempt.post.text).font(.footnote).lineLimit(1)
+                        Spacer(minLength: 0)
+                    }.accessibilityIdentifier("data.room.sending")
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 6) {
+            deliveryStatus
             if !notice.isEmpty { Text(notice).dmono(12).foregroundStyle(BackplaneDesign.bad) }
-            DataPendingPics(pending: $pending)
+            DataPendingPics(pending: pending)
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
                     Button(Tr.k("native.attach.paste"), systemImage: "doc.on.clipboard") {
@@ -535,17 +598,26 @@ struct RoomComposer: View {
                 } label: {
                     Image(systemName: "paperclip").frame(width: 40, height: 40).dbox(fill: BackplaneDesign.panel)
                 }
-                .disabled(pending.count >= 4).accessibilityLabel(Tr.t("Attach pictures")).accessibilityIdentifier("data.\(tag).attach")
-                TextField(hint, text: $draft, axis: .vertical).dmono(13).lineLimit(1...6).padding(10).dbox(BackplaneDesign.accent)
+                .disabled(pending.wrappedValue.count >= 4).accessibilityLabel(Tr.t("Attach pictures")).accessibilityIdentifier("data.\(tag).attach")
+                TextField(hint, text: draft, axis: .vertical).dmono(13).lineLimit(1...6).padding(10).dbox(BackplaneDesign.accent)
                     .accessibilityIdentifier("data.\(tag).composer")
-                    .onAppear { if box.isEmpty { box = client.box("room/" + room); draft = client.drafts[box] ?? "" } }
-                    .onChange(of: draft) { _, t in client.putDraft(box, t) }
+                    .onAppear {
+                        if editor == nil && box.isEmpty {
+                            box = client.box("room/" + room)
+                            swarmText = client.drafts[box] ?? ""
+                        }
+                    }
+                    .onChange(of: swarmText) { _, text in if editor == nil { client.putDraft(box, text) } }
                 Button(Tr.t("Post")) { post() }.buttonStyle(DButton(primary: true))
-                    .disabled(!Swarm.canPost(draft, images: pending.count))
+                    .disabled(editor?.outstanding != nil || !Swarm.canPost(draft.wrappedValue, images: pending.wrappedValue.count))
                     .accessibilityIdentifier(tag == "room" ? "data.room.post" : "data.swarm.send")
             }
         }
         .padding(12).chatSurface(BackplaneDesign.panel).disabled(busy)
+        .confirmationDialog(Tr.t("Discard"), isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }), presenting: discarding) { token in
+            Button(Tr.t("Discard"), role: .destructive) { editor?.discardFailed(token) }
+            Button(Tr.t("Cancel"), role: .cancel) {}
+        }
         .fullScreenCover(isPresented: $drawing) { DataPadView { add([$0]) } }
         .fullScreenCover(isPresented: $camera) { DCamera { data in camera = false; if let data { add([data]) } }.ignoresSafeArea() }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.image]) { result in
@@ -560,7 +632,7 @@ struct RoomComposer: View {
                 add(data.map { [$0] } ?? [])
             }
         }
-        .photosPicker(isPresented: $library, selection: $picked, maxSelectionCount: max(1, 4 - pending.count), matching: .images)
+        .photosPicker(isPresented: $library, selection: $picked, maxSelectionCount: max(1, 4 - pending.wrappedValue.count), matching: .images)
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             busy = true
@@ -579,23 +651,30 @@ struct RoomComposer: View {
         busy = true
         Task {
             let images = await Task.detached { raw.compactMap { DataClient.prepared($0) } }.value
-            pending = Array((pending + images).prefix(4))
+            pending.wrappedValue = Array((pending.wrappedValue + images).prefix(4))
             notice = images.isEmpty || images.count != raw.count ? Tr.k("android.picture.bad") : ""
             busy = false
         }
     }
 
     private func post() {
-        busy = true
+        guard !busy else { return }
         notice = ""
-        Task {
-            do {
-                try await send(draft.trimmingCharacters(in: .whitespacesAndNewlines), pending)
-                client.boxSent(box, draft)
-                draft = ""
-                pending = []
-            } catch { notice = error.localizedDescription }
-            busy = false
+        switch destination {
+        case .room(let editor):
+            guard let attempt = editor.begin() else { return }
+            Task { await client.post(attempt, in: editor) }
+        case .swarm(let send):
+            busy = true
+            Task {
+                do {
+                    try await send(swarmText.trimmingCharacters(in: .whitespacesAndNewlines), swarmImages)
+                    client.boxSent(box, swarmText)
+                    swarmText = ""
+                    swarmImages = []
+                } catch { notice = error.localizedDescription }
+                busy = false
+            }
         }
     }
 }

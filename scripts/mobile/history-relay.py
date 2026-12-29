@@ -10,6 +10,8 @@ live = set()
 phones = set()   # the sockets of phones past their handshake
 playing = set()
 asked = {}   # the older-page requests on their way: request id, thread
+room_sends = []
+room_modes = ("hold-room-post", "fail-room-post", "ack-room-post")
 room_reads = {}   # completed room.posts replies, per room
 room_extra = {}   # synthetic post appended to room.posts replies, per room (for reconnect assertions)
 
@@ -32,7 +34,19 @@ async def frame(r):
     return h, ext, mask, await r.readexactly(n)
 
 
-async def up(r, w, room_asked):
+# Hold only the post reply so the same connection can keep polling the seeded room.
+async def room_reply(phone, request_id):
+    while mode() == "hold-room-post":
+        await asyncio.sleep(0.05)
+    if phone.is_closing(): return
+    ok = mode() == "ack-room-post"
+    reply = {"t": "reply", "id": request_id, "ok": ok}
+    if not ok: reply["error"] = {"code": "REFUSED", "message": "Fixture refused post"}
+    phone.write(text(reply))
+    await phone.drain()
+
+
+async def up(r, w, room_asked, phone):
     """The phone's side: the handshake as it is, then frame by frame."""
     # no compression: a deflated reply cannot be read here, so "tail" never saw the page it goes with
     head = re.sub(rb"&z=[^& ]*|(?<=\?)z=[^& ]*&?", b"", await r.readuntil(b"\r\n\r\n"), count=1); w.write(head)
@@ -45,6 +59,14 @@ async def up(r, w, room_asked):
                 q = json.loads(plain)
                 if q.get("m") == "room.posts" and q.get("id") is not None:
                     room_asked[q["id"]] = q.get("p", {}).get("room", "")
+            if b'"room.post"' in plain and mode() in room_modes:
+                q = json.loads(plain)
+                if q.get("m") == "room.post" and q.get("p", {}).get("room") == "r2":
+                    room_sends.append(q["p"].get("clientId"))
+                    job = asyncio.create_task(room_reply(phone, q["id"]))
+                    playing.add(job)
+                    job.add_done_callback(playing.discard)
+                    continue
             if b'"thread.open"' in plain:
                 t = json.loads(plain).get("p", {}).get("thread")
                 while mode() == f"open:{t}": await asyncio.sleep(0.05)
@@ -104,7 +126,7 @@ async def handle(r, w):
     rr, rw = await asyncio.open_connection("127.0.0.1", rp)
     live.update((w, rw))
     room_asked = {}
-    jobs = [asyncio.ensure_future(up(r, rw, room_asked)), asyncio.ensure_future(down(rr, w, room_asked))]
+    jobs = [asyncio.ensure_future(up(r, rw, room_asked, w)), asyncio.ensure_future(down(rr, w, room_asked))]
     await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
     for j in jobs: j.cancel()
     await asyncio.gather(*jobs, return_exceptions=True)
@@ -128,7 +150,8 @@ async def control(r, w):
         else:
             room_extra.pop(room, None)
     out = open(pages).read().encode() if path == "/pages" and os.path.exists(pages) else b""
-    if path == "/room-reads": out = str(sum(room_reads.values())).encode()
+    if path == "/room-sends": out = f"{len(room_sends)} {len(set(filter(None, room_sends)))}".encode()
+    elif path == "/room-reads": out = str(sum(room_reads.values())).encode()
     elif path.startswith("/room-reads/"): out = str(room_reads.get(path[len("/room-reads/"):], 0)).encode()
     while (await r.readline()).strip(): pass
     w.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(out) + out); await w.drain(); w.close()

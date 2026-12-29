@@ -524,7 +524,7 @@ struct DataThreadsView: View {
         .navigationDestination(for: String.self) { DataThreadView(client: client, id: $0, onOpenProject: { path.append($0) }).id($0).environment(\.dataSubThread, client.has("subview") ? $0 : "") }
         .navigationDestination(for: DSubRoute.self) { DataSubView(client: client, route: $0) }
         .navigationDestination(for: DThreadAt.self) { DataThreadView(client: client, id: $0.id, at: $0.msg, onOpenProject: { path.append($0) }).id($0.id).environment(\.dataSubThread, client.has("subview") ? $0.id : "") }
-        .navigationDestination(for: DRoom.self) { DataRoomView(client: client, room: $0).id($0.id) }
+        .navigationDestination(for: DRoom.self) { DataRoomView(client: client, room: $0).id(RoomDelivery.Key(hub: client.hubName, room: $0.id)) }
         .navigationDestination(for: DSwarmRoute.self) { DataSwarmView(client: client, route: $0, onOpenProject: { path.append($0) }) }
         .navigationDestination(for: DViewerRoute.self) { r in
             if let t = client.threads.first(where: { $0.id == r.id }) { DataViewerView(client: client, thread: t, openFile: r.file, line: r.line, tab: r.tab) }

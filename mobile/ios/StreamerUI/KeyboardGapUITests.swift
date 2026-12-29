@@ -15,7 +15,10 @@ final class KeyboardGapUITests: XCTestCase {
         guard env["HISTORY_LINK"] != nil, env["HISTORY_CTL"] != nil else { throw XCTSkip("Requires HISTORY_LINK and HISTORY_CTL") }
         continueAfterFailure = true
     }
-    override func tearDown() async throws { if ["keys3", "keys7"].contains(thread) { try? await ctl("mode/") } }
+    override func tearDown() async throws {
+        if ["keys3", "keys7", "r2"].contains(thread) { try? await ctl("mode/") }
+        if thread == "r2" { try? await ctl("room-extra/r2/") }
+    }
 
     @discardableResult private func ctl(_ path: String) async throws -> String {
         String(decoding: try await URLSession.shared.data(from: URL(string: env["HISTORY_CTL"]! + path)!).0, as: UTF8.self)
@@ -91,6 +94,52 @@ final class KeyboardGapUITests: XCTestCase {
     @MainActor private func pull(_ from: CGFloat, _ to: CGFloat, _ v: CGFloat, hold: TimeInterval = 0) {
         func at(_ y: CGFloat) -> XCUICoordinate { screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: y)) }
         at(from).press(forDuration: 0.02, thenDragTo: at(to), withVelocity: XCUIGestureVelocity(v), thenHoldForDuration: hold)
+    }
+
+    @MainActor func testRoomTypesThroughDelayedPostAndRetry() async throws {
+        thread = "r2"
+        app.terminate()
+        app.launchEnvironment = ["BACKPLANE_LINK": env["HISTORY_LINK"]!, "BACKPLANE_LINK_KEEP": "1", "BACKPLANE_OPEN_URL": "backplane://room/\(thread)"]
+        if env["HISTORY_SCROLL17"] == "1" { app.launchEnvironment["BACKPLANE_SCROLL17"] = "1" }
+        app.launchArguments = ["-BackplaneLang", "en", "-AppleLanguages", "(en)", "-alerts.later.at", "9999999999", "-data.drafts", "{}"]
+        app.launch()
+        let composer = app.descendants(matching: .any).matching(identifier: "data.room.composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 25), "\(thread) did not open")
+        let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Room message 40'")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        let post = app.buttons["data.room.post"].firstMatch
+        let retry = app.buttons["data.room.retry"]
+        func counts() async throws -> [Int] {
+            try await ctl("room-sends").split(separator: " ").compactMap { Int($0) }
+        }
+        let before = try await counts()
+        guard before.count == 2 else { return XCTFail("Missing room relay counters") }
+        composer.tap()
+        app.typeText("11111")
+        try await ctl("mode/hold-room-post")
+        post.tap()
+        XCTAssertTrue(composer.isEnabled)
+        app.typeText("22222")
+        try await ctl("room-extra/r2/New%20while%20posting")
+        let incoming = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'New while posting'")).firstMatch
+        XCTAssertTrue(incoming.waitForExistence(timeout: 8), "polling stopped behind a send")
+        XCTAssertEqual(composer.value as? String, "22222")
+        XCTAssertFalse(post.isEnabled)
+        XCTAssertTrue(last.exists)
+        let held = try await counts()
+        XCTAssertEqual(held, [before[0] + 1, before[1] + 1])
+        try await ctl("mode/fail-room-post")
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, "22222")
+        XCTAssertFalse(post.isEnabled)
+        try await ctl("mode/ack-room-post")
+        retry.tap()
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(post.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        XCTAssertEqual(composer.value as? String, "22222")
+        XCTAssertTrue(incoming.exists)
+        let sent = try await counts()
+        XCTAssertEqual(sent, [before[0] + 2, before[1] + 1], "retry must reuse the same post ID")
     }
 
     /// The same pull works over the empty room and over a full history, without sending or clearing the draft.

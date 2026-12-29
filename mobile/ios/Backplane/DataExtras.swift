@@ -384,13 +384,14 @@ struct DataRoomView: View {
     @Environment(\.scenePhase) private var phase
     @State private var posts: [DPost] = []
     @State private var deleting: DPost?   // Delete post (feature `delete`), pressed: its confirm is up
+    private var editor: RoomDelivery { client.roomEditor(room.id) }
     private var refresh: RoomRefresh? {
         RoomRefresh.token(
             room: room.id,
             active: phase == .active,
             online: client.conn == .online,
             connection: client.connection,
-            revision: client.roomPostsMoved
+            revision: client.roomPostsMoved + editor.revision
         )
     }
     var body: some View {
@@ -430,9 +431,8 @@ struct DataRoomView: View {
                 }.padding()
             }.id(room.id)
             DLine()
-            RoomComposer(client: client, room: room.id, hint: Tr.ios_room_post_to(room: room.name), tag: "room") { text, images in
-                try await client.roomPost(room.id, text, images: images)
-            }.id(room.id)
+            RoomComposer(hint: Tr.ios_room_post_to(room: room.name), client: client, editor: editor)
+                .id(editor.key)
         }
         .background(BackplaneDesign.background)
         .dataBar("#" + room.name)
@@ -441,12 +441,17 @@ struct DataRoomView: View {
         .toolbar { ToolbarItem(placement: .topBarTrailing) { DChatTermButton(client: client, chat: ChatTerm.key(room: room.id), title: "#" + room.name) } }
         // Resume immediately on foreground, reconnect, send or delete. Keep the last page
         // while offline and never let an older response overwrite a more recent refresh.
-        .task(id: refresh) { [refresh] in
+        .task(id: refresh) { [refresh, editor] in
             guard let refresh else { return }
-            while !Task.isCancelled {
+            while !Task.isCancelled, editor.key.hub == client.hubName, refresh == self.refresh {
                 let outcome = await client.roomPosts(refresh.room)
-                guard !Task.isCancelled, refresh == self.refresh else { return }
-                posts = RoomRefresh.apply(existing: posts, outcome: outcome, started: refresh, current: self.refresh)
+                guard !Task.isCancelled, editor.key.hub == client.hubName, refresh == self.refresh else { return }
+                let page = RoomRefresh.apply(existing: posts, outcome: outcome, started: refresh, current: self.refresh)
+                if case .posts = outcome, let id = editor.outstanding?.post.id,
+                   page.contains(where: { $0.id == id && Swarm.isRoomPostMine($0.from) }) {
+                    editor.received(id, in: editor.key)
+                }
+                if page != posts { posts = page }
                 if case .deleted = outcome { return }
                 try? await Task.sleep(for: .seconds(2.5))
             }

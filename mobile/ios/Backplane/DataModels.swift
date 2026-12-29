@@ -579,7 +579,7 @@ struct DRoom: Codable, Equatable, Hashable, Identifiable {
 struct DDirectory: Decodable { var bots: [DBot]; var rooms: [DRoom]
     enum CodingKeys: String, CodingKey { case bots, rooms }
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); bots = (try? c.decode([DBot].self, forKey: .bots)) ?? []; rooms = (try? c.decode([DRoom].self, forKey: .rooms)) ?? [] } }
-struct DPost: Decodable, Identifiable {
+struct DPost: Decodable, Identifiable, Equatable {
     var id: String; var from: String; var text: String; var at: Int
     var copy: [DCopyPiece]?   // its code to copy, as the hub lists it; nil: the phone's own rules (Copyable.spans)
     var images: [String]
