@@ -88,6 +88,10 @@ pub trait Driver: Send {
     /// Whether this driver keeps its process alive across turns (reading subsequent turns from stdin)
     /// when the thread's launch key (model, effort, runtime, interaction, MCP, CLI, account) is unchanged.
     fn persistent(&self) -> bool { false }
+    /// Only an idle, clean Codex child can replace the cold launch prepared by the actor.
+    fn warm_session(&self) -> Option<&str> { None }
+    fn park_codex(&mut self) -> bool { false }
+    fn warm_request(&mut self) -> Option<String> { None }
     /// Only the one-turn Codex stdio driver can accept a native turn/steer.
     fn codex_steering(&mut self) -> Option<&mut codex::steer::Lane> { None }
     /// Reset per-turn state and return stdin line(s) for a follow-up turn on an already-live persistent process.

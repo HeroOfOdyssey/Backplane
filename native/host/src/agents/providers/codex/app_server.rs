@@ -1,5 +1,5 @@
-//! Opt-in Codex v2 stdio transport. One child per turn, like exec. In particular,
-//! the MCP bearer and generation, account, workspace and sandbox are per launch.
+//! Opt-in Codex v2 stdio transport. A driver owns one turn. An eligible
+//! process can serve a later driver after a fresh launch check.
 //! Never replay a prompt through exec after an ambiguous RPC failure.
 use super::{c, CodexDriver, Driver, Reaction, TurnIn};
 use crate::agents::providers::AskInfo;
@@ -31,6 +31,10 @@ pub(super) struct AppServer {
     previous: String,
     turn: String,
     usage: Value,
+    warm: bool,
+    clean_completion: bool,
+    tainted: bool,
+    idle_slot: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
 fn rpc(id: u64, method: &str, params: Value) -> String {
@@ -75,7 +79,7 @@ impl AppServer {
             Phase::Starting => 3,
             _ => return out,
         };
-        if line["id"] != expected {
+        if if self.warm { line["id"] != format!("warm-{}", self.generation) } else { line["id"] != expected } {
             return out;
         }
         if let Some(message) = line["error"]["message"].as_str() {
@@ -140,6 +144,9 @@ impl AppServer {
                     return self.fail("Codex did not return a turn ID.");
                 }
                 self.turn = id.into();
+                if self.warm {
+                    out.shapes.push(json!({"type":"thread.started","thread_id":self.thread}));
+                }
                 self.steering.activate(&self.generation, &self.thread, &self.turn);
                 self.phase = Phase::Running;
             }
@@ -185,6 +192,7 @@ impl AppServer {
                         .unwrap_or("Codex turn interrupted"),
                 );
             }
+            self.clean_completion = !self.tainted && self.steering.unused();
             out.shapes
                 .push(json!({"type":"turn.completed","usage":self.usage.take()}));
             return out;
@@ -257,6 +265,29 @@ impl AppServer {
 }
 
 impl Driver for AppServer {
+    fn park_codex(&mut self) -> bool {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        if self.warm_session().is_none() { return false }
+        self.idle_slot = SLOTS.try_acquire().ok();
+        self.idle_slot.is_some()
+    }
+
+    fn warm_session(&self) -> Option<&str> {
+        (self.clean_completion && !self.tainted).then_some(self.thread.as_str())
+    }
+
+    fn warm_request(&mut self) -> Option<String> {
+        // start() has prepared the new input; initialize and thread/resume
+        // are unnecessary only when the actor retained the identical session.
+        if self.phase != Phase::Initialize || self.thread.is_empty() || self.generation.is_empty() {
+            return None;
+        }
+        self.phase = Phase::Starting;
+        self.warm = true;
+        self.input["threadId"] = json!(self.thread);
+        Some(json!({"id":format!("warm-{}",self.generation),"method":"turn/start","params":self.input.take()}).to_string())
+    }
+
     fn codex_steering(&mut self) -> Option<&mut super::steer::Lane> {
         Some(&mut self.steering)
     }
@@ -335,6 +366,13 @@ impl Driver for AppServer {
     }
 
     fn on_line(&mut self, line: &Value) -> Reaction {
+        if let Some(method) = line["method"].as_str() {
+            if line.get("id").is_some() || method == "error"
+                || (matches!(method, "item/started" | "item/completed")
+                    && !matches!(s(&line["params"]["item"], "type"), "userMessage" | "agentMessage" | "reasoning")) {
+                self.tainted = true;
+            }
+        }
         if self.phase == Phase::Done {
             return Reaction::default();
         }

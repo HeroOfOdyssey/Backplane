@@ -47,6 +47,9 @@ impl From<Launch> for Scope {
 }
 
 impl Scope {
+    pub(super) fn warm_candidate(&self) -> bool {
+        self.verified && self.posted == 0 && !self.launch.recall && self.launch.fallback.is_empty()
+    }
     // Route selection may wait for a login check. In the meantime the
     // thread may have been rebound or changed projects. Do not mistake
     // a snapshot taken after that wait for the child's launch identity.
@@ -107,7 +110,7 @@ impl Agents {
     // Bind before enqueue. A message delayed behind a stop or switch must
     // never become input to a replacement child.
     pub(super) async fn for_running_turn(&self, thread: &str, cmd: Cmd) -> Cmd {
-        if let Some(gen) = self.gen_of(thread).filter(|g| g.starts_with(RPC_GEN)) {
+        if let Some(gen) = self.steer_gen(thread).filter(|g| g.starts_with(RPC_GEN)) {
             if matches!(&cmd, Cmd::Steer { .. })
                 || self
                     .world()
@@ -252,7 +255,7 @@ impl Actor {
             || self.ag.stopped.load(Relaxed)
             || self.interrupt_deadline.is_some()
             || scope.generation != target
-            || self.ag.gen_of(&self.th).as_deref() != Some(target)
+            || self.ag.steer_gen(&self.th).as_deref() != Some(target)
         {
             return Err(steer::INACTIVE);
         }
@@ -332,7 +335,7 @@ impl Actor {
             || w.cwd(&self.th) != current.cwd
             || !self.same_rpc_modes(live)
             || self.hist_ends.stop_gen() != current.stop
-            || self.ag.gen_of(&self.th).as_deref() != Some(target)
+            || self.ag.steer_gen(&self.th).as_deref() != Some(target)
         {
             return Err(steer::INACTIVE);
         }

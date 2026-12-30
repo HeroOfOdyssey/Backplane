@@ -9,6 +9,7 @@ import base64
 import ctypes
 import json
 import math
+import resource
 import shutil
 import signal
 import socket
@@ -428,7 +429,7 @@ def summarize(rows):
 
 HUB_CASES = ("direct", "queue", "phone", "image", "lost-ack", "busy-ack", "wrong-turn", "late-ack",
              "rejected", "unsupported", "error-after-send", "effort", "speed", "sandbox",
-             "restart", "recall", "recall-steer", "interrupt")
+             "restart", "recall", "recall-steer", "interrupt", "warm", "cold", "warm-steer", "warm-expire", "exec")
 
 
 def hub_steering(args, port):
@@ -460,18 +461,30 @@ def hub_steering(args, port):
             env = dict(PATH="/usr/bin:/bin", HOME=d, TMPDIR=d, NO_SCOPE="1", BACKPLANE_NO_SCOPE="1",
                        BACKPLANE_VAULT_KEYRING="file")
             continuity = mode in ("restart", "recall", "recall-steer")
+            lifecycle = mode in ("cold", "warm", "warm-steer", "warm-expire", "exec")
+            if lifecycle:
+                release_reply.set()
+                if mode not in ("cold", "exec"):
+                    env["BACKPLANE_CODEX_WARM"] = "1"
             if continuity and mode != "recall-steer":
                 release_reply.set()
-            script = "codex_restart_e2e.mjs" if continuity or mode == "interrupt" else "codex_steer_e2e.mjs"
+            script = "codex_restart_e2e.mjs" if continuity or lifecycle or mode == "interrupt" else "codex_steer_e2e.mjs"
             cmd = [bun, str(test / script), str(args.hub_bin), mode]
+            usage = resource.getrusage(resource.RUSAGE_CHILDREN)
             with subprocess.Popen(cmd, cwd=d, env=env) as driver:
                 try:
-                    deadline = time.monotonic() + 35
+                    deadline = time.monotonic() + (55 if mode == "warm-expire" else 35)
                     while driver.poll() is None:
                         if time.monotonic() > deadline:
                             raise TimeoutError("Hub steering fixture exceeded its deadline")
                         if first_request.is_set() and not (path / "ready").exists():
                             (path / "ready").touch()
+                        if mode == "warm-steer":
+                            if (path / "pause").exists() and not (path / "paused").exists():
+                                release_reply.clear()
+                                (path / "paused").touch()
+                            if len(requests) == 2:
+                                (path / "steer-ready").touch()
                         if (path / "release").exists():
                             if mode == "interrupt":
                                 stop_requested.set()
@@ -485,6 +498,24 @@ def hub_steering(args, port):
                     if driver.poll() is None:
                         driver.kill()
                         driver.wait()
+            if lifecycle:
+                end_usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                elapsed_cpu = (end_usage.ru_utime - usage.ru_utime) + (end_usage.ru_stime - usage.ru_stime)
+                print("fixture CPU seconds", mode, round(elapsed_cpu, 3))
+                payloads = [json.dumps(req["input"]) for req in requests]
+                if mode == "exec":
+                    assert len(payloads) == 5
+                    assert all(f"fixture-warm-{i}" in row for i, row in enumerate(payloads))
+                    print("PASS hub CLI baseline")
+                    continue
+                assert len(payloads) == (6 if mode == "warm-steer" else 5), (mode, len(payloads))
+                for i in range(5):
+                    assert f"fixture-warm-{i}" in payloads[i + int(mode == "warm-steer" and i > 1)]
+                if mode == "warm-steer":
+                    assert payloads[2].count("fixture-steer-on-warm") == 1
+                assert all(f"fixture-warm-{i}" not in payloads[-1] for i in range(4))
+                print("PASS hub", mode, "turns and permission boundary")
+                continue
             if mode == "interrupt":
                 assert len(requests) == 1
                 print("PASS hub interrupt, one native stop with no foreign control messages")

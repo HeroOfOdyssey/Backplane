@@ -418,6 +418,10 @@ impl Sessions {
         self.pending.as_ref()?.floor
     }
 
+    pub fn verified_process(&self) -> bool {
+        self.lease.is_some() && self.pending.as_ref().is_some_and(|p| p.app && p.scope.is_some() && p.floor.is_none())
+    }
+
     pub fn recall_guarded(&self) -> bool {
         self.prior.recall_guarded
     }

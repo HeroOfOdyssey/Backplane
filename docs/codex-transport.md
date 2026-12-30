@@ -10,7 +10,7 @@ Both modes use the hub's selected Codex executable, login, working directory, sa
 - The app-server driver starts `codex app-server --listen stdio://`, initializes v2 and checks the server version before sending a prompt. App server rejects CLI profiles. The driver converts Backplane's profile to structured configuration for `thread/start` or `thread/resume`. Bearer values remain in the child environment. Images are local-image inputs. An unexpected thread or a non-idle thread stops the launch.
 - Each `turn/start` carries the effective model speed. Normal sends `serviceTierForTurn: "default"`, Fast sends `"priority"` and UltraFast sends `"ultrafast"`. Omission or null would inherit the saved tier. This driver never edits the transcript or sets a saved tier. If you return to CLI, that driver may again inherit the old tier.
 - Only matching thread and turn events produce output. The driver translates streamed text, final messages, tool activity, plan updates, reasoning summaries, usage and completion into the same shapes as CLI. Supported command and file approvals use the existing Backplane approval flow. Unsupported server requests get an explicit error. Interrupt targets the active turn, with normal process cleanup as the backstop.
-- The actor owns a separate child per turn. Keeping a child alive would also keep its account, environment, tool authorization and MCP generation. A persistent driver needs a way to refresh or invalidate these and reconcile a lost connection before safely accepting the next turn.
+- Each turn has its own driver. The Hub starts a new child by default. The optional reuse experiment below retains an idle process for short text conversations.
 
 ## Steering a running turn
 
@@ -35,7 +35,16 @@ Codex can restore earlier developer instructions when it resumes a session. Befo
 * Resume requires a matching session ID, resolved managed login and sign-in epoch, executable, account arguments and environment, Codex home, thread, project, root, working directory, model, developer instructions, MCP configuration, tool grants and permissions. Speed, effort and new message text may change. New children always receive the current Hub bearer. Only the exact generated loopback URL, its matching bearer and derived parts URL are normalized.
 * A matching managed login can resume across actor and Hub restarts. An interrupted launch, a changed or unverifiable binding, or an unavailable record starts a new provider conversation within the same Backplane thread. Unmanaged default logins cannot prove identity. Guarded threads surface a writer conflict or missing session instead of automatically retrying with a blank conversation or unverified history.
 * The server must confirm the expected idle thread, directory, approval policy and sandbox before receiving input. Session-wide tool approvals do not carry over to another RPC process. Active timed and project grants are still checked by the Hub when tools run.
-* No Codex process is reused by the Hub. A future warm mode must prove that the running server has replaced the previous MCP generation, credentials, tool catalogue and instructions, or discard the process. A matching digest alone cannot prove that.
+
+### Short-lived process reuse experiment
+
+Set `BACKPLANE_CODEX_WARM=1` in a disposable Hub's environment and choose App server. Leave it unset for one child per turn. The Hub can hold two idle Codex processes for up to 30 seconds each. They stay with the original actor and never transfer to another thread. Retaining an idle process costs memory and holds its session writer until shutdown.
+
+Reuse requires the same verified provider session and launch configuration. The actor still runs account routing, policy, prompt, sandbox and permission checks before sending anything. Infinite Context, unverified or fallback logins, external MCP entries, an intervening tool call or a posted steer prevent reuse. The Hub discards the process when the launch no longer matches. An out-of-band edit of a CLI configuration file is not a supported way to refresh a running process. Leave reuse off when changing those files.
+
+The local MCP bearer stays with its process. The Hub deactivates its generation while parked and restores it only after validating the next launch. The new turn gets a separate steering identifier and a fresh driver. A full stdin queue can cause a cold launch before dispatch. Once a warm request is enqueued the Hub never resends it automatically.
+
+For a paired measurement use the Hub benchmark below with `--hub-case cold --hub-case warm`. Each case submits four text messages, then changes a project grant before the fifth. The output includes process IDs, milliseconds to the client's terminal event, and retained process RSS in KiB. The fourth-to-fifth transition must start a fresh provider session. `--hub-case warm-steer` checks steering on the reused child. `--hub-case warm-expire` waits for idle cleanup.
 
 ### Infinite Context
 
@@ -117,6 +126,18 @@ of the current one. This tests the phone protocol. It does not run the iOS UI
 or use a production model, account or Hub.
 
 Four additional Hub cases exercise process lifecycle. `--hub-case restart` and `--hub-case recall` use a synthetic managed profile and restart the Hub between turns. The second request must include the first message and the third must exclude earlier messages after a project grant changes. `--hub-case recall-steer` additionally checks an accepted and a refused follow-up, then verifies neither is injected into later prompts. `--hub-case interrupt` checks the actual stdio methods sent during Stop.
+
+### Hub measurements with process reuse
+
+Linux, Codex CLI 0.180.0, local model and synthetic account. Six rounds ran all six orderings of `--hub-case exec`, `--hub-case cold` and `--hub-case warm`. Times include the Hub and client WebSocket. The first four messages are identical in each case. The fifth exercises a grant change in both native modes. CLI receives an ordinary fifth message. CPU includes the complete five-message fixture and its startup and shutdown, so use the native pair for the CPU comparison.
+
+| Driver | Median opening (6) | Median follow-up (18) | Median four-turn total | Median fixture CPU |
+|---|---:|---:|---:|---:|
+| CLI | 1033 ms | 556 ms | 2720 ms | 5.81 s |
+| App server, fresh child | 978 ms | 599 ms | 2647 ms | 6.14 s |
+| App server, reused child | 1009 ms | 244 ms | 1728 ms | 4.75 s |
+
+The retained process had a median RSS of 158 MiB. RSS includes shared pages. These measurements exercise short, tool-free turns. They exclude real inference, account network latency and token costs. The tests require a fresh process and session after the grant change and verify that the old history stays out of the request.
 
 ## Offline comparison
 

@@ -110,7 +110,7 @@ pub fn handle() -> Option<Arc<Agents>> { HANDLE.get().cloned() }
 pub struct Agents { pub hist_ends: StdMutex<HashMap<String, Arc<HistEnds>>>, pub guards: locks::Guards, renewed: locks::Renewed, /** a lock was granted (locks.rs `until_held`) */ lock_woke: tokio::sync::Notify, stopped: std::sync::atomic::AtomicBool, carry_gone: std::sync::atomic::AtomicBool, carrying: std::sync::atomic::AtomicUsize, pub copy_point: StdMutex<(Vec<(String, String, bool)>, Vec<String>)>, pub works: StdMutex<HashMap<String, work::Ctl>>, pub work_lock: tokio::sync::Mutex<()>, pub tool_sets: StdMutex<Vec<Arc<dyn mcp::ToolSet>>>, pub stopped_by: StdMutex<HashMap<String, String>>, pub hub: Arc<Hub>, pub cli: Cli, pub host: host::HostInfo, world: RwLock<World>, world_seen: AtomicUsize, preloading: std::sync::atomic::AtomicBool, preload_done: tokio::sync::Notify, #[cfg(test)] pub(crate) preload_calls: AtomicUsize, actors: StdMutex<HashMap<String, mpsc::Sender<Cmd>>>, pub stats: Stats, n: AtomicU64,
     /// threads whose Claude process holds a message it has not read (`mail_waits`)
     mail: StdMutex<std::collections::HashSet<String>>,
-    pub driver_asks: StdMutex<HashMap<String, String>>, pub mcp: std::sync::OnceLock<Arc<mcp::Mcp>>, gens: StdMutex<HashMap<String, String>>, pub parked: StdMutex<HashMap<String, mcp::Parked>>, pub order_asks: StdMutex<HashMap<String, crate::settings::order::Asked>>, pub mailroom: std::sync::OnceLock<Arc<dyn mailroom::Mailroom>>, /** the memory tree (bots/recall): a thread with infinite context starts each turn fresh with its view */ pub recall: std::sync::OnceLock<Arc<dyn recall::Recall>>, /** the account manager (set by the accounts mod): a thread bound to a named account is launched through it */ pub accounts: std::sync::OnceLock<Arc<crate::settings::accounts_io::Accounts>>, cut: StdMutex<Vec<String>>, /** the selected KiCad's env for the turn being started (kicadsel.rs), set with its prompt */ pub kicad_env: StdMutex<Vec<(String, String)>>,
+    pub driver_asks: StdMutex<HashMap<String, String>>, pub mcp: std::sync::OnceLock<Arc<mcp::Mcp>>, gens: StdMutex<HashMap<String, (String, String)>>, pub parked: StdMutex<HashMap<String, mcp::Parked>>, pub order_asks: StdMutex<HashMap<String, crate::settings::order::Asked>>, pub mailroom: std::sync::OnceLock<Arc<dyn mailroom::Mailroom>>, /** the memory tree (bots/recall): a thread with infinite context starts each turn fresh with its view */ pub recall: std::sync::OnceLock<Arc<dyn recall::Recall>>, /** the account manager (set by the accounts mod): a thread bound to a named account is launched through it */ pub accounts: std::sync::OnceLock<Arc<crate::settings::accounts_io::Accounts>>, cut: StdMutex<Vec<String>>, /** the selected KiCad's env for the turn being started (kicadsel.rs), set with its prompt */ pub kicad_env: StdMutex<Vec<(String, String)>>,
     /** locks.rs: background lock ticks done; with lock_tick_manual set (tests that drive locks_tick themselves) the timer loop only counts */ pub lock_ticks: AtomicU64, pub lock_tick_manual: std::sync::atomic::AtomicBool,
     /** snapguard.rs: each running turn's snapshot and review mode */ pub turn_guards: StdMutex<HashMap<String, snapguard::TurnGuard>>,
     /** idle persistent-process reap timeouts in ms (0 disables): normal threads (default 15m) vs ephemeral mailcoord-/run* threads (default 60s) (#2258) */
@@ -2191,8 +2191,17 @@ impl Actor {
         let Some(made) = providers::driver(&t.provider) else { self.fail(format!("{} threads are not run by the Rust hub yet", t.provider), "spawn", &format!("spawn-{now}")).await; return };
         let mut prog = match (if self.person { self.person_prog(made.cli) } else { self.ag.cli.resolve(made.cli) }) { Ok(p) => p, Err(e) => { let hint = made.driver.install_hint().map(|h| format!(". {h}")).unwrap_or_default(); self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(format!("could not start {}: {e}{hint}", made.cli), "spawn", &format!("spawn-{now}")).await; return } };
         self.finish_steers().await;
-        self.queue_stop(); self.wait_pending_stop().await;
-        self.lines = None; self.exit = None; self.driver = None; self.resumed.clear(); self.spawn_in = None;
+        // Keep an idle candidate only while the ordinary account, sandbox, tool
+        // and continuity checks run. The process cannot authorize its own reuse.
+        let parked = t.provider == "codex" && !self.person && !fresh && !self.steering
+            && self.live_proc.as_ref().is_some_and(|p| p.key.starts_with(providers::codex::isolation::RPC_GEN))
+            && self.driver.as_ref().is_some_and(|d| d.warm_session().is_some())
+            && self.interrupt_deadline.is_some_and(|(_, until)| until > Instant::now());
+        if !parked {
+            self.queue_stop(); self.wait_pending_stop().await;
+            self.lines = None; self.exit = None; self.driver = None;
+        }
+        self.resumed.clear(); self.spawn_in = None;
         // as for Claude (`spawn`): a thread bound to a named account runs under that profile's own home, after its identity is rechecked; one that cannot start goes on another login (`account_route`)
         let mut codex_account = None;
         let mut selected_account = String::new();
@@ -2308,6 +2317,42 @@ impl Actor {
                 .at_launch(&root, &bot2, &selected_account, routed_account.as_ref(), &selected_box, scoped))
         } else { None };
         let (mut args, start) = (driver.argv(&a), driver.start(&a));
+        let warm = rpc && !fresh && !self.person && !self.steering
+            && std::env::var("BACKPLANE_CODEX_WARM").as_deref() == Ok("1")
+            && rpc_scope.as_ref().is_some_and(|s| s.warm_candidate())
+            && self.codex_sessions.verified_process() && a.mcp.ids.is_empty()
+            && self.asked.is_empty() && !self.mcp_disconnected
+            && !self.ag.stopped.load(Relaxed);
+        if parked {
+            let eligible = warm && !a.session.is_empty()
+                && self.driver.as_ref().and_then(|d| d.warm_session()) == Some(a.session.as_str())
+                && self.interrupt_deadline.is_some_and(|(_, until)| until > Instant::now())
+                && self.exit.as_mut().is_some_and(|rx| matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            if eligible {
+                // Acquire capacity before changing state. Once sent there is no
+                // further fallback, even if this process disappears before ACK.
+                if let Some(p) = self.live_proc.as_mut() {
+                    if let Ok(slot) = p.input.clone().try_reserve_owned() {
+                        if let Some(request) = driver.warm_request() {
+                            self.ag.bind_process(&th, &p.key, &gen);
+                            p._busy = busy;
+                            self.interrupt_deadline = None;
+                            self.next_ride = false;
+                            self.rpc_scope = rpc_scope;
+                            self.driver = Some(driver);
+                            self.cmds = cmds::Cmds::new(); self.wait.clear();
+                            self.spawn_n += 1;
+                            self.heard = Instant::now();
+                            self.given.sent("", true);
+                            slot.send(request);
+                            return
+                        }
+                    }
+                }
+            }
+            self.queue_stop(); self.wait_pending_stop().await;
+            self.driver = None;
+        }
         if !acct_args.is_empty() { acct_args.extend(args); args = acct_args }
         let keep = driver.take_files();
         let spawned = if self.person { match self.person_child() { Ok(pc) => proc::spawn_boxed(boxed.as_ref(), Some(&pc), &prog, &args, std::path::Path::new(cwd), None, &env, keep), Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)) } } else { proc::spawn_boxed(boxed.as_ref(), None, &prog, &args, std::path::Path::new(cwd), self.ag.cli.dir(), &env, keep) };
@@ -2318,7 +2363,7 @@ impl Actor {
                 self.driver = None;
         self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed = resumed_session; self.spawn_in = Some((String::new(), orig_text.clone(), orig_text)); self.spawn_n += 1;
                 self.given.sent("", true); for l in start { let _ = p.input.try_send(l); }
-                let live_key = if driver.persistent() { reuse_key } else { String::new() };
+                let live_key = if warm { gen.clone() } else if driver.persistent() { reuse_key } else { String::new() };
                 if driver.closes_stdin() { p.input = mpsc::channel(1).0 } /* the writer ends once what was queued is written, and the process reads EOF */ self.driver = Some(driver); self.live_proc = Some(Live { input: p.input, pid: p.pid, key: live_key, speed: "", person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit);
                 if turn_timing_on() { eprintln!("turn-timing: {th} {} cold_spawn total={:.2}ms ctx+mcp={ctx_ms:.2}ms prepare={prep_ms:.2}ms skip_prompt={skip_prompt}", t.provider, t_start.elapsed().as_secs_f64() * 1000.0); } }
             Err(e) => {
@@ -2563,6 +2608,20 @@ impl Actor {
         let kill_now = ended && (self.driver.as_ref().map_or(false, |d| d.ends_on_turn_end()) || (failed_turn && self.driver.as_ref().map_or(false, |d| d.persistent())));
         if kill_now { self.queue_stop(); self.lines = None; self.exit = None; self.asked.clear(); self.live_proc = None; self.driver = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed); } // Grok.stop / failed persistent turn: SIGTERM after the turn's events
         if ended {
+            if !failed_turn && !dropped && self.is_idle() && !self.mcp_disconnected
+                && self.rpc_scope.as_ref().is_some_and(|s| s.warm_candidate())
+                && self.live_proc.as_ref().is_some_and(|p| p.key.starts_with(providers::codex::isolation::RPC_GEN))
+                && self.driver.as_mut().is_some_and(|d| d.park_codex())
+            {
+                if let Some(p) = self.live_proc.as_mut() {
+                    // Revoke tools while idle. A fresh turn ID is issued even if
+                    // the same supervised process is selected again.
+                    self.ag.set_gen(&self.th, "");
+                    self.interrupt_deadline = Some((p.pid, Instant::now() + Duration::from_secs(30)));
+                    self.codex_next().await;
+                    return
+                }
+            }
             // A stdio server needs EOF after the last event to flush its session and release the writer lock.
             if self.driver.as_ref().is_some_and(|d| d.closes_stdin()) {
                 if let Some(p) = self.live_proc.as_mut() {
@@ -3091,6 +3150,12 @@ impl Actor {
         if self.cx.running { return }
         let Some(cur_pid) = self.live_proc.as_ref().map(|p| p.pid) else { return };
         if let Some(pid) = expected { if cur_pid != pid { return } }
+        if self.codex && !self.next_ride && self.live_proc.as_ref().is_some_and(|p| p.key.starts_with(providers::codex::isolation::RPC_GEN)) {
+            self.queue_stop();
+            self.driver = None;
+            self.ag.stats.procs_exited.fetch_add(1, Relaxed);
+            return
+        }
         if self.codex && self.next_ride {
             self.ag.stats.procs_exited.fetch_add(1, Relaxed);
             self.queue_stop();

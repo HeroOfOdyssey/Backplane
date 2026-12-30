@@ -19,6 +19,7 @@ writeFileSync(registry+"/profiles.json", JSON.stringify({version:1,
   profiles:[{id, provider:"codex", label:"Fixture", epoch:1}]}), {mode:0o600});
 const settings = {"codex.transport":"app-server", ["account.thread."+thread+".codex"]:JSON.stringify({id,epoch:1})};
 const recall = mode==="recall" || mode==="recall-steer";
+if (mode==="exec") settings["codex.transport"]="cli";
 if (recall) Object.assign(settings, {"recall.bots":"on", ["recall.thread."+thread]:"on"});
 if (mode==="recall-steer") settings["effort."+thread]="high";
 const seed = [
@@ -29,6 +30,60 @@ const seed = [
 ];
 writeFileSync(log,seed.map(e=>JSON.stringify(e)).join("\n")+"\n",{flag:"wx"});
 const history = ()=>readFileSync(log,"utf8").split("\n").slice(seed.length,-1).map(line=>JSON.parse(line));
+async function lifecycle() {
+  const hub = await startHub({bin,home,port:40193,host:"127.0.0.1",standins:dir+"/bin",log:dir+"/hub.log"});
+  let c;
+  const times=[], pids=[], rss=[];
+  try {
+    c = await client(hub);
+    for (let i=0;i<5;i++) {
+      if (i===4 && mode!=="exec") {
+        mkdirSync(home+"/bots",{recursive:true});
+        writeFileSync(home+"/bots/approval_grants.jsonl",JSON.stringify({
+          id:"fixture-only",thread,project,tool:"fixture_dummy",scope:"this_project",created_at_ms:Date.now(),
+        })+"\n",{flag:"ax",mode:0o600});
+      }
+      const steer=mode==="warm-steer" && i===1;
+      if (steer) {
+        writeFileSync("pause","");
+        assert.ok(await c.until(2000,()=>existsSync("paused")));
+      }
+      const begin=performance.now();
+      assert.ok((await c.rpc("turn.start",{thread,text:"fixture-warm-"+i,msg:"m-warm-"+i}))?.o.ok);
+      if (steer) {
+        assert.ok(await c.until(7000,()=>existsSync("steer-ready")));
+        assert.ok((await c.rpc("turn.start",{thread,text:"fixture-steer-on-warm",msg:"m-steer"}))?.o.ok);
+        assert.ok(await c.until(3000,()=>history().some(e=>e.kind==="steer" && e.summary.includes("Codex accepted"))));
+        writeFileSync("release","");
+      }
+      const terminal=await c.until(9000,()=>c.seen.filter(e=>e.$==="TurnChanged" && e.thread===thread && e.state!=="running")[i]);
+      times.push(Math.round(performance.now()-begin));
+      if (terminal?.state!=="completed") console.error({i,times,pids},history().slice(-12).map(e=>[e.$,e.state,e.kind,e.summary]));
+      assert.equal(terminal?.state,"completed");
+      const pid=Number(readFileSync("last-pid","utf8"));
+      pids.push(pid);
+      if (mode!=="cold" && mode!=="exec" && !steer) {
+        const status=readFileSync("/proc/"+pid+"/status","utf8");
+        rss.push(Number(status.match(/VmRSS:\s+(\d+)/)?.[1]));
+      }
+      if (i===1 && mode==="warm-expire") {
+        assert.ok(await c.until(36000,()=>!existsSync("/proc/"+pid)));
+      }
+    }
+    console.log(JSON.stringify({mode,times,pids,rss}));
+    const pattern=pids.map(p=>pids.indexOf(p));
+    assert.deepEqual(pattern,["cold","exec"].includes(mode) ? [0,1,2,3,4] : mode==="warm" ? [0,0,0,0,4] : [0,0,2,2,4]);
+    assert.equal(history().filter(e=>e.$==="SessionSet").length,mode==="exec" ? 1 : 2);
+  } finally {
+    c?.ws.close();
+    stopHub(hub);
+    if (hub.proc.exitCode===null && hub.proc.signalCode===null) await new Promise(r=>hub.proc.once("exit",r));
+  }
+}
+if (["warm","cold","warm-expire","warm-steer","exec"].includes(mode)) {
+  await lifecycle();
+  process.exit(0);
+}
 for (const [i,text] of ["fixture-a-7931","fixture-b-2072","fixture-c-8125"].entries()) {
   const hub = await startHub({bin,home,port:40193,host:"127.0.0.1",standins:dir+"/bin",log:dir+"/hub.log"});
   let c;

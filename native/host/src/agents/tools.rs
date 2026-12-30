@@ -192,8 +192,12 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
 
 impl Agents {
     pub fn seq_n(&self) -> u64 { self.seq() }
-    pub fn gen_of(&self, thread: &str) -> Option<String> { self.gens.lock().unwrap().get(thread).cloned() }
-    pub fn set_gen(&self, thread: &str, gen: &str) { self.gens.lock().unwrap().insert(thread.into(), gen.into()); }
+    pub fn gen_of(&self, thread: &str) -> Option<String> { self.gens.lock().unwrap().get(thread).map(|pair| pair.0.clone()) }
+    pub(super) fn steer_gen(&self, thread: &str) -> Option<String> { self.gens.lock().unwrap().get(thread).map(|pair| pair.1.clone()) }
+    pub fn set_gen(&self, thread: &str, gen: &str) { self.bind_process(thread, gen, gen); }
+    pub(super) fn bind_process(&self, thread: &str, process: &str, turn: &str) {
+        self.gens.lock().unwrap().insert(thread.into(), (process.into(), turn.into()));
+    }
     pub async fn commit_events(&self, ev: Vec<Value>) { if let Err(e) = self.hub.commit_many(&ev).await { self.stats.commit_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed); eprintln!("agents: could not write {} events: {e:#}", ev.len()) } }
 
     async fn same_project(&self, a: &str, b: &str) -> bool { if crate::net::far::is(a) { return true } /* a thread of another of the owner's machines (net/rpc.rs vouched for the link) */ if let Some(m) = self.mailroom() { if let Some(v) = m.reach(a, b).await { return v } } let w = self.world().await; match (w.threads.get(a), w.threads.get(b)) { (Some(x), Some(y)) => !y.deleted && x.project == y.project, _ => false } }

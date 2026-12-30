@@ -82,6 +82,7 @@ struct Agents {
     stopped: AtomicBool,
 }
 impl Agents {
+    fn steer_gen(&self, _: &str) -> Option<String> { Some(self.gen.clone()) }
     fn gen_of(&self, _: &str) -> Option<String> {
         Some(self.gen.clone())
     }

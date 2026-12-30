@@ -129,6 +129,57 @@ fn unsupported_busy_or_mismatched_never_sends_prompt() {
 }
 
 #[test]
+fn warm_start_binds_new_input_effort_speed_and_rejects_stale_replies() {
+    let mut a = fixture("app-server", "t", "fast");
+    a.gen = "codex-rpc-next".into();
+    let mut driver = choose(&a);
+    driver.prepare(&a).unwrap();
+    a.text = "second question".into();
+    driver.start(&a);
+    let line: Value = serde_json::from_str(&driver.warm_request().unwrap()).unwrap();
+    assert_eq!(line["method"], "turn/start");
+    assert_eq!(line["params"]["threadId"], "t");
+    assert_eq!(line["params"]["input"][0]["text"], "second question");
+    assert_eq!(line["params"]["effort"], "high");
+    assert_eq!(line["params"]["serviceTierForTurn"], "priority");
+    assert!(driver.warm_request().is_none());
+    assert!(driver.on_line(&json!({"id":3,"result":{"turn":{"id":"old"}}})).shapes.is_empty());
+    let ack = driver.on_line(&json!({"id":line["id"],"result":{"turn":{"id":"new"}}}));
+    assert_eq!(ack.shapes[0]["thread_id"], "t");
+    let end = |id: &str| json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":id,"status":"completed"}}});
+    assert!(driver.on_line(&end("old")).shapes.is_empty());
+    assert!(driver.warm_session().is_none());
+    assert_eq!(driver.on_line(&end("new")).shapes[0]["type"], "turn.completed");
+    assert_eq!(driver.warm_session(), Some("t"));
+}
+
+#[test]
+fn warm_slots_are_bounded_and_tool_or_uncertain_turns_are_discarded() {
+    let end = json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"x","status":"completed"}}});
+    let mut children: Vec<_> = (0..3).map(|_| {
+        let mut child = active();
+        child.on_line(&end);
+        child
+    }).collect();
+    assert!(children[0].park_codex());
+    assert!(children[1].park_codex());
+    assert!(!children[2].park_codex());
+    children.remove(0);
+    assert!(children[1].park_codex());
+    drop(children);
+    for kind in ["commandExecution","fileChange","mcpToolCall","unrecognized"] {
+        let mut child = active();
+        child.on_line(&json!({"method":"item/started","params":{"threadId":"t","turnId":"x","item":{"type":kind}}}));
+        child.on_line(&end);
+        assert!(!child.park_codex());
+    }
+    let mut child = active();
+    steer_request(&mut *child);
+    child.on_line(&end);
+    assert!(!child.park_codex());
+}
+
+#[test]
 fn events_are_scoped_and_final_only_once() {
     let mut d = active();
     let event = |method: &str, mut p: Value| {

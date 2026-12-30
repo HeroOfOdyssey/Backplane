@@ -13,7 +13,7 @@ directory = Path(__file__).resolve().parents[1]
 if [name for _, name in socket.if_nameindex()] != ["lo"] or not (directory / "fixture.json").is_file():
     sys.exit("Run through bench-codex-transport.py in a private network namespace")
 fixture = json.loads((directory / "fixture.json").read_text())
-managed = fixture["mode"] in ("restart", "recall", "recall-steer")
+managed = fixture["mode"] in ("restart", "recall", "recall-steer", "warm", "cold", "warm-expire", "warm-steer", "exec")
 if managed and sys.argv[1:3] == ["-c", 'cli_auth_credentials_store="file"']:
     del sys.argv[1:3]
     if sys.argv[1:3] == ["-c", 'model_provider="openai"']:
@@ -35,7 +35,17 @@ if managed and sys.argv[1:] == [
 if sys.argv[1:] == ["login", "status"]:
     print("API key configured", file=sys.stderr)
     sys.exit(0)
-if sys.argv[1:] == ["app-server", "--listen", "stdio://"]:
+if fixture["mode"] == "exec" and sys.argv[1:3] == ["exec", "-p"]:
+    profile = sys.argv[3]
+    assert profile.startswith("bp-") and Path(profile).name == profile
+    name = profile + ".config.toml"
+    store = directory / "hub/providers/accounts-v1/11111111-1111-4111-8111-111111111111"
+    assert (store / name).is_file() and not (store / name).is_symlink()
+    (directory / "model" / name).write_bytes((store / name).read_bytes())
+    (directory / "last-pid").write_text(str(os.getpid()))
+elif sys.argv[1:] == ["app-server", "--listen", "stdio://"]:
+    if managed:
+        (directory / "last-pid").write_text(str(os.getpid()))
     with (directory / "launches").open("a") as launches:
         print("app-server", file=launches)
 elif sys.argv[1:] != ["--version"]:

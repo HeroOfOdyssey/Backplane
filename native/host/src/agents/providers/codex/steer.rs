@@ -23,6 +23,9 @@ pub struct Lane {
 }
 
 impl Lane {
+    pub(super) fn unused(&self) -> bool {
+        self.sequence == 0 && !self.unsupported && self.outstanding.is_none()
+    }
     pub fn owns_session(&self, session: &str) -> bool {
         !self.turn.is_empty() && self.thread == session
     }
