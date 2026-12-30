@@ -35,7 +35,7 @@ pub struct TurnIn {
     pub codex_home: String,
 }
 /// The settings the actor copies into `TurnIn.settings` (add a key here when a driver needs one).
-pub const SETTINGS: &[&str] = &["agy.auth", "agy.account", "agy.gcp.project", "agy.gcp.location", "agy.oauth.optin"];
+pub const SETTINGS: &[&str] = &["agy.auth", "agy.account", "agy.gcp.project", "agy.gcp.location", "agy.oauth.optin", codex::TRANSPORT];
 impl TurnIn { pub fn setting(&self, k: &str) -> &str { self.settings.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("") } }
 
 /// What a driver answers to one line from its process: lines to write back (a reply, the next request) and Codex-shaped lines for the log.
@@ -78,6 +78,7 @@ pub trait Driver: Send {
     fn ask_info(&self, _request: &Value) -> Option<AskInfo> { None }
     /// Lines to write to stdin for the person's answer to `request`.
     fn answer(&mut self, _request: &Value, _answer: &str) -> Vec<String> { vec![] }
+    /// Checked after startup and on turn end. A stdio RPC driver can return true at completion to let the child flush and exit.
     /// The process reads nothing after its start lines: its stdin is closed once they are written. Codex: `codex exec` (0.167) reads a piped
     /// stdin to its end as more prompt ("Reading additional input from stdin..."), so an open pipe kept every Codex turn waiting forever.
     fn closes_stdin(&self) -> bool { false }
@@ -87,6 +88,8 @@ pub trait Driver: Send {
     /// Whether this driver keeps its process alive across turns (reading subsequent turns from stdin)
     /// when the thread's launch key (model, effort, runtime, interaction, MCP, CLI, account) is unchanged.
     fn persistent(&self) -> bool { false }
+    /// Only the one-turn Codex stdio driver can accept a native turn/steer.
+    fn codex_steering(&mut self) -> Option<&mut codex::steer::Lane> { None }
     /// Reset per-turn state and return stdin line(s) for a follow-up turn on an already-live persistent process.
     fn next_turn(&mut self, _a: &TurnIn) -> Vec<String> { vec![] }
 }

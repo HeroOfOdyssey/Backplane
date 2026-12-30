@@ -219,6 +219,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml",
  "trash",
  "uuid",
  "webpki-roots 0.26.11",

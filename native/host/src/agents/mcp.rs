@@ -28,6 +28,9 @@ pub trait ToolSet: Send + Sync {
     fn list(&self, thread: &str) -> Vec<Value>;
     fn owns(&self, name: &str) -> bool;
     fn call<'a>(&'a self, thread: &'a str, name: &'a str, a: &'a Value) -> crate::api::Fut<'a, (bool, Value)>;
+    fn call_generation<'a>(&'a self, thread: &'a str, _gen: &'a str, name: &'a str, a: &'a Value) -> crate::api::Fut<'a, (bool, Value)> {
+        self.call(thread, name, a)
+    }
 }
 /// What an altium_write result asks next: a sheet written is looked at and checked against KiStack's schematic rules (the tool lays nothing out).
 pub fn altium_next(spec: &Value) -> Option<&'static str> {
@@ -835,7 +838,8 @@ impl Mcp {
                 match gate { Some(why) => fail(&why), None => {
                     let s = ag.tool_sets().into_iter().find(|s| s.owns(n)).unwrap();
                     let (th, tool) = (thread.to_owned(), n.to_owned());
-                    human::interactive(ag, thread, gen, n, async move { s.call(&th, &tool, &a).await }).await
+                    let generation = gen.to_owned();
+                    human::interactive(ag, thread, gen, n, async move { s.call_generation(&th, &generation, &tool, &a).await }).await
                 } }
             }
             _ => fail("unknown tool"),
@@ -875,7 +879,8 @@ impl Mcp {
         };
         let (session_allowed, thread_project) = {
             let w = ag.world().await;
-            let s_ok = !crate::google::tools::never_auto_approve(&tool) && w.sessions.contains(&(thread.to_string(), tool.clone()));
+            let rpc = ag.gen_of(thread).is_some_and(|gen| gen.starts_with(super::providers::codex::isolation::RPC_GEN));
+            let s_ok = !rpc && !crate::google::tools::never_auto_approve(&tool) && w.sessions.contains(&(thread.to_string(), tool.clone()));
             let proj = w
                 .threads
                 .get(thread)

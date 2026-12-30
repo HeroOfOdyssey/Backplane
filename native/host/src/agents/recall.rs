@@ -11,6 +11,13 @@ pub trait Recall: Send + Sync {
     fn on(&self, thread: &str) -> bool;
     /// The block a fresh turn of the thread starts with: how to read the view, then the view in <chat>; "" when it has no conversation yet.
     fn view<'a>(&'a self, thread: &'a str) -> Fut<'a, String>;
+    /// A guarded Codex turn must never fall back to a whole-thread view. Only
+    /// implementations that can scope both the prompt and the tools opt in.
+    fn scoped_view<'a>(&'a self, thread: &'a str, _gen: &'a str, lines: Option<std::ops::Range<u64>>) -> Fut<'a, Option<String>> {
+        Box::pin(async move {
+            if lines.is_some() { None } else { Some(self.view(thread).await) }
+        })
+    }
 }
 
 impl Agents {
@@ -44,7 +51,7 @@ impl Agents {
     }
 }
 
-fn compose(view: &str, machines: &str, tasks: &str, text: &str) -> String {
+pub(super) fn compose(view: &str, machines: &str, tasks: &str, text: &str) -> String {
     [view, machines, tasks, text]
         .into_iter()
         .filter(|s| !s.is_empty())

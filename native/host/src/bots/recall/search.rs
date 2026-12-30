@@ -211,8 +211,11 @@ fn excerpt(line: &str, center: usize) -> String {
 
 impl Recall {
     pub(super) async fn search(&self, th: &str, a: &Value, now: u64) -> Result<Value, String> {
+        self.search_leaves(self.leaves(th).await, a, now).await
+    }
+
+    pub(super) async fn search_leaves(&self, leaves: Vec<Leaf>, a: &Value, now: u64) -> Result<Value, String> {
         let f = Filter::parse(a, now)?;
-        let leaves = self.leaves(th).await;
         let store = self.hub.store.clone();
         let cache = self.leaf_texts.clone();
         tokio::task::spawn_blocking(move || {

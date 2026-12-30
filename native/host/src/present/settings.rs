@@ -472,11 +472,16 @@ fn agents(st: &State, info: &Value) -> Vec<Value> {
     let label = labels[if model.is_empty() { "default" } else { model }].as_str().unwrap_or("");
     let mut model_row = row("Model", if label == model { "" } else { label }, chips(&ids, model, "agent.model"));
     model_row["select"] = model_select("agent-model", "agent.model", model, &ids, labels);
+    let app_server = set(st, crate::agents::providers::codex::TRANSPORT, "cli") == "app-server";
     vec![
         head("New threads"),
         row("Provider", &if !super::keys::is_installed(&models, prov) { format!("{prov} is not installed") } else if cli.contains("--version failed") || cli.starts_with('/') { String::new() } else { cli.to_string() }, chips(PROVIDERS, prov, "agent.provider")),
         model_row,
     ].into_iter().chain(updates).chain([
+        row("Codex connection", "Applies to the next turn on this hub.", vec![
+            btn("CLI", "setting", "codex.transport=cli", !app_server),
+            btn("App server (beta)", "setting", "codex.transport=app-server", app_server),
+        ]),
         row("Bots: infinite context (beta)", "", chips(&["on", "off"], onoff(set(st, "recall.bots", "off") == "on"), "recall.bots")),
         row("Show thinking", "", chips(&["on", "off"], set(st, "agent.thinking", "off"), "agent.thinking")),
     ]).collect()
@@ -2483,6 +2488,16 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
 mod tests {
     use super::*;
     fn st(kv: &[(&str, &str)]) -> State { let mut s = State::new(); for (k, v) in kv { s.settings.insert(k.to_string(), v.to_string()); } s }
+    #[test] fn codex_transport_selects_cli_by_default_and_shows_the_hub_choice() {
+        for (raw, selected) in [("", 0), ("cli", 0), ("app-server", 1)] {
+            let rows = agents(&st(&[("codex.transport", raw)]), &json!({}));
+            let row = rows.iter().find(|r| r["label"] == "Codex connection").unwrap();
+            for (i, v) in ["cli","app-server"].into_iter().enumerate() {
+                assert_eq!(row["buttons"][i]["value"], format!("codex.transport={v}"));
+                assert_eq!(row["buttons"][i]["on"], i == selected);
+            }
+        }
+    }
     #[test] fn settings_menu_has_no_duplicate_pages_and_no_group_repeats_a_submenu_label() {
         let mut ids = std::collections::HashSet::new();
         let mut titles = std::collections::HashSet::new();

@@ -124,7 +124,7 @@ pub struct World { /** a thread's queued hand-overs (`handoff:*`), (msg, text): 
     seen: usize }
 
 const KEYS: &[&str] = &["sandbox.", "halt.", "limits.", "task.budget.", "quota.stop.", "accounts.inventory", "account.thread.", "account.default.", "account.fallback.", "memory.agent.max", "far.launched.", "text.provider", "text.model", "lock.warning.", "locks.lease.minutes", "carry.wait.", "summary.", "rule.", "watch.", "thread.parent.", "bg.", "wait.", "work.timeout.seconds", "allowance.", "effort.", "speed.", "turn.tier.", "buy.", "kicad.ipc", "order.enabled", "agent.lang", "tz.machine", "agent.thinking", "restart.continue", "restart.retry.", "provider.resume.", "tok.epoch", "tok.recount", "tok.basis.", "turn.speed.", "turn.models.", "limit.claude.", "ride.", "agy.", "session.", "launch.n.", "uber.bot", "kicad.main.", "kicad.offer.", "review.ro.", "restore.ask.", "order.pick.", "ask.sel.", "ask.last.", "work.last.", "plan.once.", "plan.ask.once."];
-fn tracked(k: &str) -> bool { KEYS.iter().any(|p| k == *p || (p.ends_with('.') && k.starts_with(p))) || k.starts_with("usage.") || k.starts_with("tok.key.") || k.starts_with("harness.") }
+fn tracked(k: &str) -> bool { super::providers::SETTINGS.contains(&k) || KEYS.iter().any(|p| k == *p || (p.ends_with('.') && k.starts_with(p))) || k.starts_with("usage.") || k.starts_with("tok.key.") || k.starts_with("harness.") }
 
 pub const CARRY_TEXT: &str = "Backplane restarted while you were working. Continue where you left off.";
 
@@ -622,6 +622,13 @@ mod tests {
         for l in [r#"{"$": "ProjectCreated", "id": "p1", "title": "ecc", "root": "/r", "at": 1}"#, r#"{"$": "ThreadCreated", "id": "t1", "project": "p1", "title": "T", "env": "local", "branch": "", "worktree": "", "provider": "claude", "model": "", "at": 1}"#] { w.apply(l) }
         assert!(w.threads.contains_key("t1"), "turn.start for t1 would be answered unknown thread otherwise");
         assert_eq!(w.threads["t1"].provider, "claude");
+    }
+    #[test] fn codex_transport_reaches_the_turn_snapshot() {
+        let mut w = World::default();
+        for value in ["app-server", "cli"] {
+            w.apply(&serde_json::json!({"$":"SettingSet","key":"codex.transport","value":value}).to_string());
+            assert_eq!(w.setting(super::super::providers::codex::TRANSPORT), value);
+        }
     }
     #[test] fn a_provider_switch_keeps_each_providers_session_a_b_a() { // State.switch.n
         let mut w = World::default();

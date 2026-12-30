@@ -2,6 +2,7 @@
 //! V2 numbers only conversational messages, using the model's full archive + hot
 //! log index for the view, compactor, search and zoom. No tool rows are deleted.
 mod search;
+mod codex;
 mod compact;
 mod rebuild;
 pub mod tree;
@@ -56,7 +57,12 @@ pub fn bot_on(w: &World, bot: &str) -> bool { enabled(w) && w.setting(&format!("
 
 /// A message of the conversation: its log line, its line's bytes (fits: at most NODE), its shown bytes (clipped when > NODE), who wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Leaf { pub seq: u32, pub at: u64, pub bytes: u32, pub shown_bytes: u16, pub who: u8 }
+pub struct Leaf {
+    pub seq: u32, pub at: u64, pub bytes: u32, pub shown_bytes: u16, pub who: u8,
+    // Older rows and checkpoints lack a reliable delivery marker. Never
+    // replay those user messages in a guarded Codex view.
+    #[serde(default)] turn_start: bool,
+}
 /// Decode original text for an already selected message pointer.
 fn message_of(line: &str) -> Option<(u8, String, u64)> {
     let v: Value = serde_json::from_str(&crate::store::clean(line)).ok()?;
@@ -100,7 +106,7 @@ fn leaf_of(seq: u32, line: &str, pending: &mut Check, out: &mut Vec<Leaf>, legac
     }
     let Some((who, t, at)) = message(&v) else { return };
     let said = tree::said(WHO[who as usize], &t);
-    let leaf = Leaf { seq, at, bytes: said.len() as u32, shown_bytes: tree::clip(&said).len() as u16, who };
+    let leaf = Leaf { seq, at, bytes: said.len() as u32, shown_bytes: tree::clip(&said).len() as u16, who, turn_start: v["turnStart"] == true };
     if who == 3 && super::uber::restart_wake(&t) { *pending = Check { wake: Some(leaf), interrupted: false }; return }
     let msg = v["msg"].as_str().unwrap_or_default();
     if legacy {
@@ -341,6 +347,7 @@ fn name_len((l, i): Part) -> usize {
 /// The engine: reads conversations, gives views and zooms, and runs the compactor.
 pub struct Recall {
     hub: Arc<Hub>, bots: Weak<Bots>, writer: Arc<dyn Writer>,
+    codex: StdMutex<HashMap<String, codex::Binding>>,
     msgs: tokio::sync::Mutex<HashMap<String, Msgs>>,
     noted_lens: NotedLens,
     noted_texts: NotedTexts,
@@ -671,6 +678,7 @@ impl Recall {
         let (msgs, audit, noted_lens) = load_recall_ckpt(&bots.hub.store).unwrap_or_default();
         let r = Arc::new(Recall {
             hub: bots.hub.clone(),
+            codex: Default::default(),
             bots: Arc::downgrade(bots),
             writer,
             audit: tokio::sync::Mutex::new(audit),
@@ -805,8 +813,13 @@ impl Recall {
     /// memory_zoom: message `id` whole when n = 1 (a page from `at`), else the two lines line id+n was made from; a name that is
     /// no line lists the tree's roots.
     pub async fn zoom(&self, th: &str, id: u64, n: u64, at: usize) -> String {
-        let leaves = self.leaves(th).await; let count = leaves.len() as u64;
+        let leaves = self.leaves(th).await;
         let kept = self.kept(th, &leaves).await;
+        self.zoom_leaves(leaves, Some(kept), id, n, at).await
+    }
+
+    async fn zoom_leaves(&self, leaves: Vec<Leaf>, kept: Option<Arc<rebuild::Snapshot>>, id: u64, n: u64, at: usize) -> String {
+        let count = leaves.len() as u64;
         let zone = match self.bots.upgrade() {
             Some(b) => {
                 let settings = { b.world_read().await.settings.clone() };
@@ -817,7 +830,9 @@ impl Recall {
         }.unwrap_or_else(super::clock::TzRule::utc0);
         let (store, noted_lens, noted_texts, leaf_texts) = (self.hub.store.clone(), self.noted_lens.clone(), self.noted_texts.clone(), self.leaf_texts.clone());
         tokio::task::spawn_blocking(move || {
-            let r = Reader::with_caches(&store, &kept, &leaves, &noted_lens, Some(&noted_texts), Some(&leaf_texts));
+            let scoped = kept.is_none();
+            let kept = kept.unwrap_or_default();
+            let mut r = Reader::with_caches(&store, &kept, &leaves, &noted_lens, Some(&noted_texts), Some(&leaf_texts));
             if n == 1 && id < count {
                 let Some((w, text, t)) = r.message(id) else { return format!("Message {id} could not be read.") };
                 let page: String = text.chars().skip(at).take(PAGE).collect(); let more = text.chars().count() > at + PAGE;
@@ -826,7 +841,9 @@ impl Recall {
             match tree::part(count, id, n) {
                 Some(p) => {
                     let halves = tree::halves(p);
-                    r.preload_parts(&halves);
+                    if scoped {
+                        if !r.extract_scoped(&halves) { return "Memory could not be read.".into() }
+                    } else { r.preload_parts(&halves); }
                     halves.into_iter().map(|h| tree::line(h, &r.shown(h))).collect::<Vec<_>>().join("\n")
                 }
                 None => format!("No line {id}+{n}: n is a power of 2, id a multiple of n, and the conversation has {count} messages. The tree's roots: {}.", tree::roots(count).into_iter().map(tree::name).collect::<Vec<_>>().join(", ")),
@@ -1076,6 +1093,9 @@ pub struct Seam(pub Arc<Recall>);
 impl crate::agents::recall::Recall for Seam {
     fn on(&self, thread: &str) -> bool { self.0.on(thread) }
     fn view<'a>(&'a self, thread: &'a str) -> Fut<'a, String> { Box::pin(async move { let v = self.0.view(thread).await; self.0.kick(); v }) }
+    fn scoped_view<'a>(&'a self, thread: &'a str, gen: &'a str, lines: Option<std::ops::Range<u64>>) -> Fut<'a, Option<String>> {
+        Box::pin(self.0.bind_codex(thread, gen, lines))
+    }
 }
 
 /// memory_zoom on the agents' MCP server: listed in a thread with infinite context only.
@@ -1089,16 +1109,32 @@ impl ToolSet for Tools {
     fn list(&self, thread: &str) -> Vec<Value> { if self.0.on(thread) { defs() } else { vec![] } }
     fn owns(&self, name: &str) -> bool { matches!(name, "memory_zoom" | "memory_search") }
     fn call<'a>(&'a self, thread: &'a str, _name: &'a str, a: &'a Value) -> Fut<'a, (bool, Value)> {
+        self.call_generation(thread, "", _name, a)
+    }
+    fn call_generation<'a>(&'a self, thread: &'a str, gen: &'a str, _name: &'a str, a: &'a Value) -> Fut<'a, (bool, Value)> {
         Box::pin(async move {
             if !self.0.on(thread) { return (false, json!({"error":"this thread has no memory tree (its infinite context is off)"})) }
+            let scope = match self.0.codex_scope(thread, gen) {
+                Ok(scope) => scope,
+                Err(error) => return (false, json!({"error":error})),
+            };
             if _name == "memory_search" {
-                return match self.0.search(thread, a, now_s()).await {
+                let result = match scope {
+                    Some(lines) => self.0.search_leaves(self.0.scoped_leaves(thread, lines).await, a, now_s()).await,
+                    None => self.0.search(thread, a, now_s()).await,
+                };
+                return match result {
                     Ok(hits) => (true, hits), Err(error) => (false, json!({"error":error}))
                 }
             }
             let num = |k: &str| match &a[k] { Value::Number(n) => n.as_u64(), Value::String(s) => s.trim().parse().ok(), _ => None };
             let (Some(id), Some(n)) = (num("id"), num("n")) else { return (false, json!({"error":"memory_zoom needs id and n, the two numbers of a line's name id+n"})) };
-            (true, Value::String(self.0.zoom(thread, id, n, num("at").unwrap_or(0) as usize).await))
+            let at = num("at").unwrap_or(0) as usize;
+            let page = match scope {
+                Some(lines) => self.0.zoom_leaves(self.0.scoped_leaves(thread, lines).await, None, id, n, at).await,
+                None => self.0.zoom(thread, id, n, at).await,
+            };
+            (true, Value::String(page))
         })
     }
 }

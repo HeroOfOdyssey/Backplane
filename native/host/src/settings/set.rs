@@ -24,6 +24,9 @@ impl RpcHandler for SettingSet {
             }
             if p["key"] == "keybinds" { return vec![json!({"t":"reply","id":id,"ok":false,"error":"Use keybinds.set"})] }
             let (key, value) = (p.get("key").and_then(Value::as_str).unwrap_or(""), p.get("value").and_then(Value::as_str).unwrap_or(""));
+            if key == crate::agents::providers::codex::TRANSPORT && !matches!(value, "" | "cli" | "app-server") {
+                return vec![json!({"t":"reply","id":id,"ok":false,"error":"Choose CLI or App server"})]
+            }
             if key == kicad_code::SETTING && !kicad_code::SETTING_VALUES.contains(&value) {
                 return vec![json!({"t":"reply","id":id,"ok":false,"error":"KiCad Code Mode needs on or off and a supported Linux hub"})]
             }
@@ -141,6 +144,15 @@ mod tests {
     async fn call(hub: &Arc<Hub>, m: &'static str, p: Value) -> Value {
         hub.register_rpc(Arc::new(SettingSet { agents: None })); hub.register_rpc(Arc::new(ModelsFavoriteRpc)); hub.register_rpc(Arc::new(telemetry::TelemetryRpc));
         let h = hub.rpc_for(m).unwrap(); h.call(hub, &Caller { gen: "1".into(), client: 1 }, &json!(5), m, &p).await.remove(0)
+    }
+
+    #[tokio::test] async fn codex_transport_rejects_unknown_values_without_overwriting_choice() {
+        let home = crate::plat::tmp::dir("set-codex-transport");
+        let hub = start(&home).await;
+        for (value, ok) in [("cli",true),("app-server",true),("other",false)] {
+            assert_eq!(call(&hub, "setting.set", json!({"key":"codex.transport","value":value})).await["ok"], ok);
+        }
+        assert_eq!(hub.setting("codex.transport").await.as_deref(), Some("app-server"));
     }
 
     // slim's `private` scenario: a client writes a turn's input; the JS hub logs it whole and sends it blank

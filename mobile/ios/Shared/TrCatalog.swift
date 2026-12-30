@@ -7175,6 +7175,9 @@ gpui.c.solid.large.silkscreen	This board is very large: its silkscreen is left o
 signin.checking	The sign-in went through. The account is being checked now; on a slow computer this can take a minute.	サインインは完了しました。いまアカウントを確認しています。遅いコンピューターでは1分ほどかかることがあります。	El inicio de sesión se completó. Ahora se está comprobando la cuenta; en un equipo lento puede tardar un minuto.
 signin.noanswer	The last check got no answer. The sign-in is kept as it was.	前回の確認では応答がありませんでした。サインインはそのまま保持されています。	La última comprobación no obtuvo respuesta. El inicio de sesión se conserva como estaba.
 accounts.default.outdated	New threads do not start on this account: it was signed in again since.	このアカウントは後からサインインし直されたため、新しいスレッドはこのアカウントでは開始されません。	Los hilos nuevos no empiezan en esta cuenta: se ha vuelto a iniciar sesión en ella desde entonces.
+gpui.e.agents.codex.connection	Codex connection	Codex の接続方法	Conexión de Codex
+gpui.e.agents.codex.connection.note	Applies to the next turn on this hub.	このハブの次のターンから適用されます。	Se aplica a partir del siguiente turno en este hub.
+gpui.e.agents.codex.server	App server (beta)	アプリサーバー（ベータ版）	Servidor de aplicaciones (beta)
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

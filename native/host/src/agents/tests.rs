@@ -694,6 +694,73 @@ async fn recovered_when(extra: &str, state: &str, done: Option<fn(&[Value]) -> b
 /// A `codex` stand-in: reads the turn's text from its last argument; "slow" turns wait; every turn says thread.started, a delta, a command and a reply that echoes the text.
 const CODEX_STANDIN: &str = include_str!("../../../../test/agents/standin-codex.sh");
 fn codex_log(work: &Path) -> String { base_log(work, 1, "").replace("\"provider\":\"claude\"", "\"provider\":\"codex\"") }
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_rpc_steers_in_order_without_consuming_deferred_input() {
+    let bin = dir("codex-steer-bin");
+    script(&bin, "codex", r#"#!/usr/bin/python3 -IB
+import json, sys
+def receive(method):
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] == method
+    return request
+def emit(**v):
+    print(json.dumps(v), flush=True)
+def ack(r, **result):
+    emit(id=r["id"], result=result)
+ack(receive("initialize"), userAgent="fixture/0.180.0")
+receive("initialized")
+r = receive("thread/start")
+assert r["params"]["sandbox"] == "read-only"
+ack(r, thread=dict(id="session", status=dict(type="idle")), cwd=r["params"]["cwd"],
+    approvalPolicy="on-request", sandbox=dict(type="readOnly", networkAccess=False))
+ack(receive("turn/start"), turn=dict(id="turn"))
+emit(method="item/agentMessage/delta", params=dict(threadId="session",turnId="turn",delta="working"))
+for needle in ["first follow-up", "selected queue item"]:
+    r = receive("turn/steer")
+    p = r["params"]
+    assert p["threadId"] == "session" and p["expectedTurnId"] == "turn"
+    assert needle in p["input"][-1]["text"] and "deferred fixture" not in str(p)
+    ack(r, turnId="turn")
+    ack(r, turnId="turn")
+emit(method="item/completed", params=dict(threadId="session",turnId="turn",
+     item=dict(id="last",type="agentMessage",text="working done")))
+emit(method="turn/completed", params=dict(threadId="session", turn=dict(id="turn",status="completed")))
+"#);
+    let (hub, ag, _home, _work) = start("codex-steer", |w| {
+        let mut log = codex_log(w);
+        for event in [
+            json!({"$":"ModesSet","id":T1,"runtime":"approval-required","model":"","interaction":"","at":1700000002}),
+            json!({"$":"SettingSet","key":"codex.transport","value":"app-server","at":1700000003}),
+        ] { log.push_str(&format!("{event}\n")); }
+        log
+    }, |_| Cli::standin(&bin)).await;
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub,"turn.start",json!({"thread":T1,"text":"begin"})).await["ok"],true);
+    let end = Instant::now() + Duration::from_secs(15);
+    while ag.stats.deltas.load(Relaxed) == 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ag.stats.deltas.load(Relaxed) > 0);
+    ag.ride_note(T1,"told:later","deferred fixture").await.unwrap();
+    let posted = json!({"thread":T1,"msg":"follow","text":"first follow-up"});
+    for _ in 0..2 { assert_eq!(rpc(&hub,"turn.start",posted.clone()).await["ok"],true); }
+    let accepted = |e: &Value| is(e,"ActivityLogged") && e["kind"] == "steer"
+        && e["summary"].as_str().is_some_and(|s| s.contains("Codex accepted"));
+    let log = until(&hub,from,10,|ev| ev.iter().any(&accepted)).await;
+    assert!(log.iter().any(&accepted),"{log:?}");
+    // queue.steer has already recorded QueueTakenOne when it calls Agents::steer.
+    ag.steer(T1,"selected queue item").await.unwrap();
+    let ev = until(&hub,from,10,|ev| ev.iter().any(|e| turn_is(e,"completed"))).await;
+    assert_eq!(ev.iter().filter(|e| turn_is(e,"completed")).count(),1,"{ev:?}");
+    assert_eq!(ev.iter().filter(|e| turn_is(e,"running")).count(),1);
+    assert_eq!(ev.iter().filter(|e| accepted(e)).count(),2);
+    assert_eq!(ev.iter().filter(|e| is(e,"MessagePosted") && e["msg"] == "follow").count(),1);
+    assert!(!ev.iter().any(|e| e["msg"] == "follow:before"));
+    assert!(ag.world().await.setting(&format!("ride.{T1}")).contains("deferred fixture"));
+    assert_eq!(ag.stats.procs_spawned.load(Relaxed),1);
+    ag.shutdown();
+}
 async fn codex_start(name: &str) -> (Arc<Hub>, Arc<Agents>, crate::plat::tmp::TempDir) {
     let mut sd = dir(&format!("{name}-bin")); script(&sd, "codex", CODEX_STANDIN);
     let (hub, ag, h, w) = start(name, |w| codex_log(w), |_| Cli::standin(&sd)).await; sd.keep(h); sd.keep(w); (hub, ag, sd)

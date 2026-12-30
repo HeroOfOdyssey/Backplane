@@ -7,6 +7,18 @@ use super::{Driver, Made, Reaction, TurnIn};
 use serde_json::Value;
 use crate::agents::{codex as c, proc};
 
+mod app_server;
+pub mod isolation;
+pub mod steer;
+pub const TRANSPORT: &str = "codex.transport";
+
+/// Snapshot the choice at launch. A settings change cannot switch a running driver.
+pub fn for_turn(provider: &str, a: &TurnIn, default: Box<dyn Driver>) -> Box<dyn Driver> {
+    if provider == "codex" && a.setting(TRANSPORT) == "app-server" {
+        Box::new(app_server::AppServer::default())
+    } else { default }
+}
+
 pub struct CodexDriver { profile: Option<String>, profile_file: Option<proc::RunFile> }
 impl CodexDriver {
     pub fn new() -> Self { Self { profile: None, profile_file: None } }

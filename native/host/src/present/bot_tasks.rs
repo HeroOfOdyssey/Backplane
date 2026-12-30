@@ -825,21 +825,40 @@ pub struct PersonalApprovalGrantView {
     pub revoked_at_ms: Option<u64>,
 }
 
-fn load_latest_grants(home: &Path) -> Vec<PersonalApprovalGrant> {
+pub(crate) fn load_latest_grants(home: &Path) -> Vec<PersonalApprovalGrant> {
+    read_grants(home, false).unwrap_or_default()
+}
+
+/// Session reuse needs a complete snapshot. The settings UI still displays
+/// recoverable records from a damaged log.
+pub(crate) fn grants_for_resume(home: &Path) -> std::io::Result<Vec<PersonalApprovalGrant>> {
+    read_grants(home, true)
+}
+
+fn read_grants(home: &Path, strict: bool) -> std::io::Result<Vec<PersonalApprovalGrant>> {
     use std::io::{BufRead, BufReader};
     let path = approval_grants_path(home);
-    let Ok(f) = std::fs::File::open(&path) else {
-        return Vec::new();
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut latest_by_id: std::collections::HashMap<String, PersonalApprovalGrant> =
         std::collections::HashMap::new();
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
+    for line in BufReader::new(f).lines() {
+        let line = match line {
+            Ok(s) => s,
+            Err(e) if strict => return Err(e),
+            Err(_) => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(g) = serde_json::from_str::<PersonalApprovalGrant>(trimmed) {
-            latest_by_id.insert(g.id.clone(), g);
+        match serde_json::from_str::<PersonalApprovalGrant>(trimmed) {
+            Ok(g) => { latest_by_id.insert(g.id.clone(), g); }
+            Err(e) if strict => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Err(_) => {}
         }
     }
     let mut out: Vec<PersonalApprovalGrant> = latest_by_id.into_values().collect();
@@ -848,7 +867,7 @@ fn load_latest_grants(home: &Path) -> Vec<PersonalApprovalGrant> {
             .cmp(&a.created_at_ms)
             .then_with(|| a.id.cmp(&b.id))
     });
-    out
+    Ok(out)
 }
 
 /// Live hub gatherer: list personal time-boxed/project approval grants (Settings › Permissions).

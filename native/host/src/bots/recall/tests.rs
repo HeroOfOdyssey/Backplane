@@ -42,7 +42,7 @@ impl super::super::rpc::Inbox for NoInbox {
 /// Message i of the stand-in conversation: the person and the bot in turn, a tool call now and then, every 7th long.
 fn text(i: usize) -> String { if i % 7 == 3 { format!("long{i} ") .repeat(200) } else { format!("message {i} about item-{i}") } }
 fn msg(i: usize) -> String {
-    json!({"$":"MessagePosted","thread":TH,"msg":format!("m{i}"),"role":if i % 2 == 0 { "user" } else { "assistant" },"text":text(i),"at":1700000000 + i}).to_string()
+    json!({"$":"MessagePosted","thread":TH,"msg":format!("m{i}"),"role":if i % 2 == 0 { "user" } else { "assistant" },"turnStart":i % 2 == 0,"text":text(i),"at":1700000000 + i}).to_string()
 }
 fn base(n: usize) -> String {
     let mut s = format!("{}\n{}\n", json!({"$":"ThreadCreated","id":TH,"project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000000}), json!({"$":"BotSet","id":BOT,"name":"Bub","thread":TH,"look":0,"persona":"","at":1700000000}));
@@ -70,6 +70,91 @@ impl Rig {
     async fn build(&self) -> usize { let mut n = 0; loop { let k = self.rc.round().await; if k == 0 { return n } n += k } }
     async fn kept(&self) -> Kept { self.bots.world().await.recall_v2.get(TH).cloned().unwrap_or_default() }
     fn log(&self) -> Vec<Value> { self.hub.store.range(0, usize::MAX).unwrap().iter().filter_map(|l| serde_json::from_str(l).ok()).collect() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_memory_scopes_the_prompt_search_and_zoom_to_one_generation() {
+    let r = rig("codex-scope", 10, StandIn::default()).await;
+    r.build().await;
+    let leaves = r.rc.leaves(TH).await;
+    let agents = Agents::start_with(r.hub.clone(), crate::agents::proc::Cli::standin(&r.home))
+        .await
+        .unwrap();
+    let tools = Tools(r.rc.clone());
+    let gen = "codex-rpc-first";
+    let lines = u64::from(leaves[4].seq)..u64::from(leaves[8].seq);
+    agents.set_gen(TH, gen);
+    let zoom = json!({"id":0,"n":1});
+    assert!(!tools.call_generation(TH, gen, "memory_zoom", &zoom).await.0);
+    assert!(r.rc.bind_codex(TH, gen, None).await.is_none());
+    let view = r.rc.bind_codex(TH, gen, Some(lines.clone())).await.unwrap();
+    assert!(view.contains("0+1|user: message 4") && view.contains("3+1|you: message 7"), "{view}");
+    assert!(!view.contains("message 0") && !view.contains("message 8"));
+    let (ok, page) = tools.call_generation(TH, gen, "memory_zoom", &zoom).await;
+    assert!(ok && page.as_str().unwrap().contains("message 4"), "{page}");
+    let pair = json!({"id":0,"n":4});
+    let (ok, page) = tools.call_generation(TH, gen, "memory_zoom", &pair).await;
+    assert!(ok && page.as_str().unwrap().contains("message 4"), "{page}");
+    assert!(!page.to_string().contains("message 0"));
+    let (ok, hits) = tools.call_generation(TH, gen, "memory_search", &json!({})).await;
+    assert!(ok && hits.as_array().unwrap().len() == 4, "{hits}");
+    assert_eq!(hits[0]["id"], 3);
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("message 7"));
+    assert!(!tools.call(TH, "memory_zoom", &zoom).await.0);
+
+    let next = "codex-ic-second";
+    agents.set_gen(TH, next);
+    assert!(!tools.call_generation(TH, gen, "memory_zoom", &zoom).await.0);
+    assert!(!tools.call_generation(TH, next, "memory_zoom", &zoom).await.0);
+    let view = r.rc.bind_codex(TH, next, Some(lines.end..lines.end)).await.unwrap();
+    assert!(view.is_empty());
+    let (ok, hits) = tools.call_generation(TH, next, "memory_search", &json!({})).await;
+    assert!(ok && hits == json!([]));
+    assert!(!tools.call_generation(TH, gen, "memory_zoom", &zoom).await.0);
+    assert!(r.rc.view(TH).await.contains("message 0"), "regular tree untouched");
+    agents.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_memory_never_replays_unconfirmed_steers_queued_messages_or_notes() {
+    let r = rig("codex-input", 0, StandIn::default()).await;
+    let start = r.hub.store.len() as u64 + 1;
+    let mut events = vec![];
+    for (id, role, text, direct) in [
+        ("m0", "user", "direct prompt", true),
+        ("m1", "user", "unconfirmed steer", false),
+        ("m2", "user", "held queue item", false),
+        ("m3", "system", "private note", true),
+        ("m4", "assistant", "final answer", false),
+    ] {
+        let mut row = json!({"$":"MessagePosted","thread":TH,"msg":id,"role":role,"text":text,"at":1700000001});
+        if direct { row["turnStart"] = json!(true); }
+        events.push(row);
+    }
+    let end = r.hub.commit_many(&events).await.unwrap() + 1;
+    let leaves = r.rc.scoped_leaves(TH, start..end).await;
+    assert_eq!(leaves.len(), 2);
+    let view = r.rc.scoped_block(TH, start..end).await.unwrap();
+    assert!(view.contains("0+1|user: direct prompt") && view.contains("1+1|you: final answer"), "{view}");
+    assert!(!view.contains("unconfirmed steer") && !view.contains("held queue item") && !view.contains("private note"));
+    let hits = r.rc.search_leaves(leaves.clone(), &json!({}), now_s()).await.unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    let zoom = r.rc.zoom_leaves(leaves, None, 1, 1, 0).await;
+    assert!(zoom.contains("final answer"), "{zoom}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_memory_merges_only_scoped_messages_and_keeps_the_original_index() {
+    let r = rig("codex-merge", 260, StandIn::default()).await;
+    let leaves = r.rc.leaves(TH).await;
+    let lines = u64::from(leaves[4].seq)..(u64::from(leaves[259].seq) + 1);
+    let view = r.rc.scoped_block(TH, lines).await.unwrap();
+    assert!(view.len() <= tree::DOC.len() + HIGH + 100);
+    assert!(view.contains("255+1|you: message 259"), "{view}");
+    assert!(!view.contains("message 0 ") && !view.contains("long3 "));
+    assert!(view.lines().any(|line| line.starts_with("0+") && !line.starts_with("0+1|")));
+    assert_eq!(r.rc.leaves(TH).await, leaves);
+    assert_eq!(r.w.calls.load(Relaxed), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")] async fn the_compactor_builds_every_leaf_and_merge_and_nothing_twice() {
