@@ -853,7 +853,7 @@ impl World {
     pub fn cx(&self, th: &str) -> Cx {
         let u = self.setting(&format!("usage.{th}")); let ps: Vec<u64> = u.split('/').map(num).collect();
         let t = self.threads.get(th).cloned().unwrap_or_default();
-        Cx { thread: th.into(), running: t.turn == "running", session: t.session, model: t.model, think: self.setting("agent.thinking") == "on",
+        Cx { thread: th.into(), running: t.turn == "running", person_reply: None, session: t.session, model: t.model, think: self.setting("agent.thinking") == "on",
             used: *ps.first().unwrap_or(&0), window: *ps.get(1).unwrap_or(&0),
             tok_basis: self.bases.get(&format!("{th}|{}", t.provider)).cloned().unwrap_or_default(), tok_key: self.setting(&format!("tok.key.{th}")).into(), speed: self.setting(&format!("turn.speed.{th}")).into(),
             models: self.setting(&format!("turn.models.{th}")).into(), tok_epoch_set: !self.setting("tok.epoch").is_empty(), tok_recount_set: !self.setting("tok.recount").is_empty(),

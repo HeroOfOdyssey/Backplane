@@ -99,6 +99,8 @@ impl Sched {
 /// The thread's state these rules read and write. `tok_*`, `speed`, `models` are the settings of the same names.
 #[derive(Clone, Debug, Default)]
 pub struct Cx {
+    /// Audience of this bot turn, independent of who sent the latest steer.
+    pub person_reply: Option<bool>,
     pub thread: String, pub running: bool, pub session: String, pub model: String, pub think: bool,
     pub used: u64, pub window: u64,
     pub tok_basis: String, pub tok_key: String, pub speed: String, pub models: String,
@@ -502,7 +504,7 @@ impl Cx {
     /// Claude.line.v.k 6: Claude started a turn by itself (a background task ended, a wakeup): the thread runs again, with an Act saying why.
     /// `newest` is the thread's newest entry (the turn's start mark).
     pub fn wake_start(&mut self, why: &str, newest: &str, seq: u64, at: u64) -> Vec<Value> {
-        let th = self.thread.clone(); self.running = true;
+        let th = self.thread.clone(); self.running = true; self.person_reply = None;
         vec![json!({"$":"TurnChanged","thread":th,"state":"running","at":at}), setting(format!("turn.from.{th}"), format!("@{newest}"), at), setting(format!("restart.retry.{th}"), String::new(), at), setting(format!("provider.resume.{th}"), String::new(), at),
             json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", at, seq),"tone":"info","kind":"wake","summary":why,"at":at})]
     }

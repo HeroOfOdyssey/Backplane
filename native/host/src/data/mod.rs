@@ -1253,7 +1253,28 @@ fn far_entries(hub: &Hub, f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value,
 fn backend_of(thread: &str, rows: &[crate::model::Row], older: Vec<crate::model::Row>) -> HashSet<String> {
     let mut old = older; old.retain(|r| r.thread == thread); old.sort_by(|a, b| b.seq.cmp(&a.seq)); let before = crate::present::thread::last_input_backend(&old);
     let mut rs: Vec<&crate::model::Row> = rows.iter().filter(|r| r.thread == thread).collect(); rs.sort_by_key(|r| r.seq);
-    crate::present::thread::backend_replies(rs.into_iter().map(|r| (r.id.as_str(), r.kind == "msg", r.role.as_str(), r.text.as_str())), before)
+    crate::present::thread::backend_replies(rs.into_iter().filter(|r| r.kind == "msg").map(|r| (r.id.as_str(), r.role.as_str(), r.text.as_str(), crate::model::person_turn(&r.akind))), before)
+}
+#[test]
+fn bot_history_agrees_across_page_cuts() {
+    use crate::model::Row;
+    let row = |seq, id: &str, role: &str, kind: &str| Row {
+        seq, ord: seq, thread: "bot".into(), id: id.into(), role: role.into(), kind: "msg",
+        text: "test".into(), akind: kind.into(), src: String::new(), at: seq,
+    };
+    let rows = [
+        row(1, "q", "user", ""),
+        row(2, "progress", "assistant", ""),
+        row(3, "t:t9:lr-one", "user", "personTurn"),
+        row(4, "answer", "assistant", ""),
+        row(5, "t:t9:lr-two", "user", "backendTurn"),
+        row(6, "private", "assistant", ""),
+        row(7, "tell:person", "assistant", ""),
+    ];
+    for cut in 0..=5 {
+        let hidden = backend_of("bot", &rows[cut..], rows[..cut].to_vec());
+        assert_eq!(hidden, ["private".to_string()].into(), "cut {cut}");
+    }
 }
 /// The backend replies on the newest page of a local thread (what its chat leaves out: `present::thread::backend_replies`)
 #[cfg(test)]
@@ -3228,10 +3249,10 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                     use std::collections::hash_map::Entry;
                     let text = s(&e, "text");
                     let backend = match last_in.entry(th.clone()) {
-                        Entry::Occupied(t) => t.into_mut().step(id, role, text),
+                        Entry::Occupied(t) => t.into_mut().step(id, role, text, e["personTurn"].as_bool()),
                         Entry::Vacant(t) => {
                             let history = bot_turn_before(hub, &th, start);
-                            let turn = crate::present::thread::Turnk::first_step(id, role, text, history).await;
+                            let turn = crate::present::thread::Turnk::first_step(id, role, text, e["personTurn"].as_bool(), history).await;
                             t.insert(turn).backend
                         }
                     };

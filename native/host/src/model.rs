@@ -50,6 +50,7 @@ struct RowEv<'a> {
     #[serde(borrow)] text: Option<Cow<'a, str>>,
     #[serde(borrow)] summary: Option<Cow<'a, str>>,
     #[serde(default)] push: Option<Value>,
+    #[serde(rename = "personTurn")] person_turn: Option<bool>,
     at: Option<u64>,
 }
 
@@ -59,7 +60,7 @@ fn parse_row(ent: Ent, line: &str, cut: bool) -> Result<Row> {
         let at = e.at.unwrap_or(0);
         let (id, kind, role, akind, text) = match &*e.t {
             "MessagePosted" => {
-                let p = e.push.filter(|v| v.is_object()).map(|v| format!("push{v}")).unwrap_or_default();
+                let p = message_kind(e.person_turn, e.push.as_ref());
                 (s(e.msg), "msg", s(e.role), p, s(e.text))
             }
             "ActivityLogged" => (s(e.act), "act", s(e.tone), s(e.kind), s(e.summary)),
@@ -76,7 +77,7 @@ fn parse_row(ent: Ent, line: &str, cut: bool) -> Result<Row> {
     let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
     let (id, kind, role, akind, text) = match v["$"].as_str().unwrap_or("") {
         "MessagePosted" => {
-            let p = v.get("push").filter(|x| x.is_object()).map(|x| format!("push{x}")).unwrap_or_default();
+            let p = message_kind(v["personTurn"].as_bool(), v.get("push"));
             (s("msg"), "msg", s("role"), p, s("text"))
         }
         "ActivityLogged" => (s("act"), "act", s("tone"), s("kind"), s("summary")),
@@ -89,6 +90,32 @@ fn parse_row(ent: Ent, line: &str, cut: bool) -> Result<Row> {
     let src = { let f = link_from(&id).to_string(); if !f.is_empty() && f != th { f } else { String::new() } };
     Ok(Row { seq: ent.seq as u64, ord: ent.ord as u64, id, thread: th, src, kind, role, akind, text, at })
 }
+// Like push cards and voice metadata, carry the audience in the existing
+// message kind slot. Keep the original id, role and private input untouched.
+fn message_kind(person_turn: Option<bool>, push: Option<&Value>) -> String {
+    if let Some(person) = person_turn { return if person { "personTurn" } else { "backendTurn" }.into() }
+    push.filter(|x| x.is_object()).map(|x| format!("push{x}")).unwrap_or_default()
+}
+
+pub(crate) fn person_turn(kind: &str) -> Option<bool> {
+    match kind { "personTurn" => Some(true), "backendTurn" => Some(false), _ => None }
+}
+
+#[test]
+fn bot_report_audience_survives_row_hydration() {
+    for person in [true, false] {
+        let mut event = json!({"$":"MessagePosted","thread":"bot","msg":"t:t9:lr-r","role":"user",
+            "text":"[Backplane] report","personTurn":person});
+        for fallback in [false, true] {
+            if fallback { event["at"] = json!("unknown"); }
+            let row = parse_row(Ent { seq: 1, ord: 1 }, &event.to_string(), false).unwrap();
+            assert_eq!(person_turn(&row.akind), Some(person));
+            assert_eq!(row.text, "[Backplane] report");
+            assert_eq!(row.id, "t:t9:lr-r");
+        }
+    }
+}
+
 
 /// Hydrate a slice of `Ent`s into `Row`s using a single batched `Store` row-cache lock and batched `get_many` for misses.
 pub fn hydrate_rows(store: &Store, ents: &[Ent], cut: bool) -> Result<Vec<Row>> {

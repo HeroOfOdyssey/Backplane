@@ -1424,6 +1424,42 @@ impl UnsavedOutput {
     }
 }
 
+/// Only a direct input can establish a person's audience. Once established it
+/// lasts through intervening private reports until this turn stops running.
+fn bot_reply_audience(posted: &mut Value, running: bool, previous: Option<bool>) -> Option<bool> {
+    let role = posted["role"].as_str().unwrap_or("");
+    let text = posted["text"].as_str().unwrap_or("");
+    let id = posted["msg"].as_str().unwrap_or("");
+    if role == "user" && !crate::present::thread::input_backend(id, role, text) { return Some(true) }
+    // A carry or reattached actor has no reliable opening input in memory.
+    // Leave ownership to the existing history walk in that case.
+    if role == "user" && text.starts_with(crate::present::thread::CARRY) { return None }
+    let person = if running { previous? } else { false };
+    posted["personTurn"] = json!(person);
+    Some(person)
+}
+
+#[test]
+fn bot_audience_requires_a_person_in_this_turn() {
+    let mut question = json!({"role":"user","msg":"q","text":"Compare these"});
+    let report = json!({"role":"user","msg":"t:t9:lr-r","text":"[Backplane] Launched thread report"});
+    let mut active = bot_reply_audience(&mut question, false, None);
+    assert_eq!(active, Some(true));
+    for mut input in [report.clone(), json!({"role":"system","text":"[Backplane] note"})] {
+        active = bot_reply_audience(&mut input, true, active);
+        assert_eq!(input["personTurn"], true);
+    }
+    let mut independent = report.clone();
+    let private = bot_reply_audience(&mut independent, false, active);
+    assert_eq!(independent["personTurn"], false);
+    assert_eq!(bot_reply_audience(&mut report.clone(), true, private), Some(false));
+    assert_eq!(bot_reply_audience(&mut question, true, private), Some(true));
+    let mut carry = json!({"role":"user","text":crate::present::thread::CARRY});
+    assert_eq!(bot_reply_audience(&mut carry, false, active), None);
+    assert!(carry.get("personTurn").is_none());
+    assert_eq!(bot_reply_audience(&mut report.clone(), true, None), None);
+}
+
 struct Actor {
     hist_ends: Arc<HistEnds>, /** the Stops there were when the command being handled began (`HistEnds::stop_gen`) */ stops_then: u64, /** a Stop ended the last start while it chose its login */ cut: bool, /** a Stop stands behind the message being handled */ late: bool, /** its effort and speed, as they were when it was taken in */ dials: Option<(String, String)>, /** the person's messages a Stop took back before an agent got them, and whether each was still in the queue: `interrupt` names them */ back: Vec<(String, bool)>,
     /** the hand-overs the turn being started takes along: put back when a Stop ends its start */ owed: Vec<(String, String)>,
@@ -2132,13 +2168,13 @@ impl Actor {
             return Ok(());
         }
         if !self.stop_said().await { return Err(NOT_STORED.into()) }
-        let (t, cwd, cx, ride, root, has_retry, has_resume) = {
+        let (t, cwd, cx, ride, root, has_retry, has_resume, bot_chat) = {
             let w = self.ag.world().await;
             let Some(t) = w.threads.get(&self.th).cloned() else { return Err("unknown thread".into()) };
             let root = w.roots.get(&t.project).cloned().unwrap_or_default();
             let has_retry = !w.setting(&format!("restart.retry.{}", self.th)).is_empty();
             let has_resume = !w.setting(&format!("provider.resume.{}", self.th)).is_empty();
-            (t, w.cwd(&self.th), w.cx(&self.th), w.setting(&format!("ride.{}", self.th)).to_string(), root, has_retry, has_resume)
+            (t, w.cwd(&self.th), w.cx(&self.th), w.setting(&format!("ride.{}", self.th)).to_string(), root, has_retry, has_resume, !w.bot(&self.th).is_empty())
         };
         // Only a thread that waits for its worktree needs to know of the folder here, and asks it first: looked at for every message on a hub worker, a drive that
         // is gone kept the message out of the thread until it was back, and eight such threads stopped the hub. (The start below says what is wrong with the folder.)
@@ -2208,7 +2244,9 @@ impl Actor {
         }
         if codex && (self.cx.running || t.turn == "running") { // any other provider: posted, and the running turn starts again with it (Steer.go), what it had streamed kept
             let now = now_s(); let mut ev = self.cut_in(&msg, now).await;
-            ev.push(json!({"$":"MessagePosted","thread":self.th,"msg":msg,"role":role,"text":text,"at":now}));
+            let mut posted = json!({"$":"MessagePosted","thread":self.th,"msg":msg,"role":role,"text":text,"at":now});
+            if bot_chat { self.cx.person_reply = bot_reply_audience(&mut posted, self.cx.running, self.cx.person_reply); }
+            ev.push(posted);
             if let Some((from, kind, r)) = &origin { ev.push(json!({"$":"MessageFrom","thread":self.th,"msg":msg,"from":from,"kind":kind,"ref":r,"at":now})) }
             ev.extend(extra); self.give(&msg, &given::by(&role, origin.as_ref()), &text, true).await;
             if !self.commit(ev).await { return self.not_stored(was).await } // the running turn goes on as if nobody had written
@@ -2229,6 +2267,8 @@ impl Actor {
             return self.steer(text).await }
         self.codex = codex; self.prov = t.provider.clone(); self.model = crate::settings::models::sanitize_model_now(&t.provider, &t.model); self.writer_lock_tries = 0;
         let was_running = self.cx.running || t.turn == "running"; // Ride.post: a turn that starts on an idle thread takes the mail waiting for it
+        let continuing = self.cx.running;
+        let previous = self.cx.person_reply;
         self.cx = cx; self.last_user = msg.clone(); self.cwd = cwd.clone();
         if extra.iter().any(|e| e["$"] == "WorkSet" && e["kind"] == "bg" && e["rows"] == "") { let _ = self.cx.bg_clear(now_s()); } // `carry_on` clears them with this message
         let (now, th) = (now_s(), self.th.clone());
@@ -2245,6 +2285,7 @@ impl Actor {
             if !tail.is_empty() { self.live = tail.clone(); let _ = self.ag.hub.live_delta(&th, &tail).await; }
         }
         let mut posted = json!({"$":"MessagePosted","thread":th,"msg":msg,"role":role,"text":text,"at":now});
+        if bot_chat { self.cx.person_reply = bot_reply_audience(&mut posted, continuing, previous); }
         // A silent restart check may have ended without an assistant row.
         // Recall sees MessagePosted but not TurnChanged in the thread index.
         if !was_running && !person { posted["turnStart"] = json!(true); }
@@ -2395,6 +2436,7 @@ impl Actor {
     /// `text` is what the timeline's steer row names; `agent` what the agent gets (the person's mid-turn words with the note ahead of them).
     async fn steer_as(&mut self, text: String, agent: String) -> Result<(), String> {
         if crate::copy::turn_gated(false) { return Err(crate::copy::TURN_LINE.into()) } // Copy.turns: nobody pressed this start
+        if !self.cx.running { self.cx.person_reply = None; }
         let (mut t, mut cwd, ride) = { let w = self.ag.world().await; let Some(t) = w.threads.get(&self.th).cloned() else { return Err("unknown thread".into()) }; (t, w.cwd(&self.th), w.setting(&format!("ride.{}", self.th)).to_string()) };
         let stop_gen = self.hist_ends.stop_gen(); if !self.own_folder(&mut t, &mut cwd, stop_gen).await { return Ok(()) } // a message behind one that a Stop took out of the wait for the worktree
         let (now, th) = (now_s(), self.th.clone());

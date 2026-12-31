@@ -154,7 +154,7 @@ pub fn window_in(page: &Page, ctx: &[Row], epoch: &str, _before: u64, p: &Value,
     if p["bodyPages"].as_u64() == Some(1) { return None }
     let by: HashMap<u64, &Row> = page.rows.iter().map(|r| (r.ord, r)).collect();
     let ids = &page.ids;
-    let backend = if bot { let mut rs: Vec<&Row> = page.rows.iter().collect(); rs.sort_by_key(|r| r.seq); super::thread::backend_replies(rs.into_iter().map(|r| (r.id.as_str(), r.kind == "msg", r.role.as_str(), r.text.as_str())), p["backendBefore"] == true) } else { Default::default() };
+    let backend = if bot { let mut rs: Vec<&Row> = page.rows.iter().filter(|r| r.kind == "msg").collect(); rs.sort_by_key(|r| r.seq); super::thread::backend_replies(rs.into_iter().map(|r| (r.id.as_str(), r.role.as_str(), r.text.as_str(), crate::model::person_turn(&r.akind))), p["backendBefore"] == true) } else { Default::default() };
     let ents: Vec<(u64, E)> = ids.iter().rev().filter_map(|id| by.get(id).map(|r| (r.ord, entry_hid(r, bot, &backend)))).collect(); // oldest first
     let open = |id: &str| fold_choice(p, id);
     // Overlap by half a conversation page. Never page backward one tool at a time.

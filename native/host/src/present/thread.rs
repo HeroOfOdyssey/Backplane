@@ -404,7 +404,7 @@ impl Blocks {
     pub fn len(&self) -> usize { self.0.len() }
 }
 
-pub(super) const CARRY: &str = "Backplane restarted while you were working. Continue where you left off.";
+pub(crate) const CARRY: &str = "Backplane restarted while you were working. Continue where you left off.";
 fn api_err(x: &str) -> bool { x.starts_with("API Error") }
 fn white(s: &str) -> bool { s.chars().all(|c| matches!(c, ' ' | '\n' | '\r' | '\t')) }
 /// A message only the agent reads: the hub's note to a buy thread's agent about the quote it posted (or could not), which the person sees as the
@@ -522,11 +522,11 @@ pub fn input_backend(id: &str, role: &str, text: &str) -> bool {
 /// Bot.told: a message the bot speaks to the person from a backend turn: notify_person's (`tell:<id>`) and the private mailroom's tell_person (`tell:<id>`, and
 /// before Nov 11 `tell<digits>`, which the backend filter hid: those tells reached no one's screen). It always shows.
 pub fn told_row(id: &str) -> bool { id.strip_prefix("tell").map_or(false, |r| r.starts_with(':') || r.starts_with(|c: char| c.is_ascii_digit())) }
-/// The backend replies among `rows` (oldest first: (id, is a message, role, text)); `before`: the turn running when the first row was written was a backend one.
-/// A turn is the person's when any of the inputs that started or steered it since the last reply is (several can run as one turn); a reply of `tell:` always shows.
-pub fn backend_replies<'a>(rows: impl IntoIterator<Item = (&'a str, bool, &'a str, &'a str)>, before: bool) -> std::collections::HashSet<String> {
+/// Message rows, oldest first (id, role, text, known reply audience).
+/// `before` is the previous audience. A reply of `tell:` always shows.
+pub fn backend_replies<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Option<bool>)>, before: bool) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new(); let mut t = Turnk { backend: before, fresh: false };
-    for (id, msg, role, text) in rows { if msg && t.step(id, role, text) && role == "assistant" && !told_row(id) { out.insert(id.to_string()); } }
+    for (id, role, text, person_turn) in rows { if t.step(id, role, text, person_turn) && role == "assistant" && !told_row(id) { out.insert(id.to_string()); } }
     out
 }
 /// The backend replies among `es` (oldest first, with disambiguated ids),
@@ -541,11 +541,11 @@ fn backend_replies_for_page(rows: &[Value], thread: &str, es: &[Ent], before: bo
         let id = r.get(2).and_then(Value::as_str).unwrap_or("");
         let role = r.get(6).and_then(Value::as_str).unwrap_or("");
         let text = r.get(8).and_then(Value::as_str).unwrap_or("");
-        t.step(id, role, text);
+        t.step(id, role, text, r.get(7).and_then(Value::as_str).and_then(crate::model::person_turn));
     }
     let mut out = std::collections::HashSet::new();
     for e in es {
-        if e.msg && t.step(&e.id, &e.role, &e.text) && e.role == "assistant" && !told_row(&e.id) {
+        if e.msg && t.step(&e.id, &e.role, &e.text, crate::model::person_turn(&e.akind)) && e.role == "assistant" && !told_row(&e.id) {
             out.insert(e.id.clone());
         }
     }
@@ -555,26 +555,68 @@ fn backend_replies_for_page(rows: &[Value], thread: &str, es: &[Ent], before: bo
 pub struct Turnk { pub backend: bool, pub fresh: bool }
 impl Turnk {
     /// Only poll the history read if the first message needs the prior state.
-    pub(crate) async fn first_step(id: &str, role: &str, text: &str, history: impl std::future::Future<Output = Self>) -> Self {
-        // A person's input makes both branches of step's backend assignment false.
+    pub(crate) async fn first_step(id: &str, role: &str, text: &str, person_turn: Option<bool>, history: impl std::future::Future<Output = Self>) -> Self {
+        // An explicit audience or a person's input needs no history read.
+        if let (Some(person), "user" | "system") = (person_turn, role) {
+            return Self { backend: !person, fresh: false };
+        }
         if role == "user" && !text.starts_with(CARRY) && !input_backend(id, role, text) {
             return Self { backend: false, fresh: false };
         }
         let mut prior = history.await;
-        prior.step(id, role, text);
+        prior.step(id, role, text, person_turn);
         prior
     }
 
     /// one message; answers whether the turn is a backend one after it. The restart's carry (agents::carry_on) starts no turn of its own: it goes on
     /// with the turn the restart cut, so that turn stays whose it was (Dec 2: a person's turn that had already replied once was cut by a restart, and
     /// the carried turn's reply was hidden from Bub's chat as a backend one).
-    pub fn step(&mut self, id: &str, role: &str, text: &str) -> bool {
-        if role == "user" && text.starts_with(CARRY) { self.fresh = false }
+    pub fn step(&mut self, id: &str, role: &str, text: &str, person_turn: Option<bool>) -> bool {
+        // An automatic input can follow assistant progress in the same turn.
+        // The durable marker works even when the opener is on an older page.
+        if let (Some(person), "user" | "system") = (person_turn, role) { self.backend = !person; self.fresh = false }
+        else if role == "user" && text.starts_with(CARRY) { self.fresh = false }
         else if role == "user" || role == "system" { let b = input_backend(id, role, text); self.backend = if self.fresh { b } else { self.backend && b }; self.fresh = false }
         else if role == "assistant" { self.fresh = true }
         self.backend
     }
 }
+#[test]
+fn worker_steering_after_progress_keeps_the_answer_visible() {
+    let report = "[Backplane] Launched thread \"worker\" (t9) completed:\n\nDone.";
+    let row = |id: &str, role: &str, text: &str, kind: &str|
+        json!([1, 1, id, "bot", "", "msg", role, kind, text, 1]);
+    let rows = [
+        row("private", "assistant", "Worker only", ""),
+        row("t:t9:lr-new", "user", report, "backendTurn"),
+        row("answer", "assistant", "Here is the comparison", ""),
+        row("t:t9:lr-two", "user", report, "personTurn"),
+        row("progress2", "assistant", "Checking", ""),
+        row("t:t9:lr-one", "user", report, "personTurn"),
+        row("progress", "assistant", "I will compare", ""),
+        row("q", "user", "Compare these", ""),
+    ];
+    assert!(bot_private("t:t9:lr-one", "user", report));
+    for n in 2..=rows.len() {
+        let es = page_ents(&rows[..n], "bot").unwrap();
+        let (hidden, backend) = backend_replies_for_page(&rows[n..], "bot", &es, true);
+        assert_eq!(hidden, ["private".to_string()].into(), "page length {n}");
+        assert!(backend);
+    }
+    let private_page = page_ents(&rows[..2], "bot").unwrap();
+    assert!(backend_replies_for_page(&[], "bot", &private_page, false).0.contains("private"));
+}
+
+#[tokio::test]
+async fn bot_report_first_in_live_batch_respects_the_recorded_audience() {
+    for person in [false, true] {
+        let mut turn = Turnk::first_step("t:t9:lr-one", "user", "[Backplane] report", Some(person),
+            async { panic!("known audience needs no history") }).await;
+        assert_eq!(turn.step("reply", "assistant", "Answer", None), !person);
+        assert!(turn.step("t:t9:lr-new", "user", "[Backplane] separate turn", None));
+    }
+}
+
 #[tokio::test]
 async fn bot_batch_first_message_matches_step_from_every_state() {
     let cases = [
@@ -595,14 +637,14 @@ async fn bot_batch_first_message_matches_step_from_every_state() {
         for backend in [false, true] {
             for fresh in [false, true] {
                 let mut old = async { before += 1; Turnk { backend, fresh } }.await;
-                old.step(id, role, text);
+                old.step(id, role, text, None);
                 let count = after;
                 let history = async { after += 1; Turnk { backend, fresh } };
-                let mut new = Turnk::first_step(id, role, text, history).await;
+                let mut new = Turnk::first_step(id, role, text, None, history).await;
                 assert_eq!(after - count, if skip { 0 } else { 1 }, "{id} {role} {text}");
                 assert_eq!((new.backend, new.fresh), (old.backend, old.fresh));
                 for (id, role, text, _) in cases.into_iter().rev() {
-                    assert_eq!(new.step(id, role, text), old.step(id, role, text));
+                    assert_eq!(new.step(id, role, text, None), old.step(id, role, text, None));
                     assert_eq!(new.fresh, old.fresh);
                 }
             }
@@ -616,7 +658,7 @@ pub fn last_input_backend(rows: &[crate::model::Row]) -> bool { turn_of(rows).ba
 /// The walk's state after the newest rows (newest first).
 pub fn turn_of(rows: &[crate::model::Row]) -> Turnk {
     let mut t = Turnk { backend: false, fresh: true };
-    for r in rows.iter().rev().filter(|r| r.kind == "msg") { t.step(&r.id, &r.role, &r.text); }
+    for r in rows.iter().rev().filter(|r| r.kind == "msg") { t.step(&r.id, &r.role, &r.text, crate::model::person_turn(&r.akind)); }
     t
 }
 /// `agent_only`, and in a bot's conversation `bot_private` too
